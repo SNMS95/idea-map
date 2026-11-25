@@ -1,7 +1,12 @@
+import io
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
+import ideamap
 from ideamap_lib.nodes import Node, serialize_node
+
+EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "visual-id"
 
 
 def write_node(
@@ -40,3 +45,11 @@ def make_basic(tmp: Path) -> Path:
     write_node(tmp, "o1", parent="q1", created="2026-01-01T00:00:02")
     write_node(tmp, "o2", parent="q1", created="2026-01-01T00:00:03")
     return Path(tmp)
+
+
+def run_main(argv: List[str]) -> Tuple[int, str, str]:
+    """Run ``ideamap.main(argv)`` capturing output; return (exit code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = ideamap.main([str(a) for a in argv])
+    return code, out.getvalue(), err.getvalue()
