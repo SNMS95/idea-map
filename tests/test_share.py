@@ -484,6 +484,32 @@ class ImportTests(ImportCase):
                 if (target / name).is_file():
                     self.assertEqual((target / name).read_text(encoding="utf-8"), "mine")
 
+    def test_overwrite_never_replaces_a_kept_file_the_filesystem_folds_onto_a_new_name(self):
+        self.target.mkdir(parents=True)
+        kept = self.target / "\u017ftale.md"  # long s: APFS and NTFS fold it onto "stale.md", ext4 does not
+        kept.write_text("MINE", encoding="utf-8")
+        if not (self.target / "stale.md").exists():
+            self.skipTest("this filesystem does not fold U+017F onto 's' (like ext4); the guard is pinned "
+                          "for every platform by ClashGuardTests")
+        data = good_data(nodes=[node_json("root", parent=""), node_json("stale")])
+        before = listing(self.target)
+        with self.assertRaisesRegex(ShareError, "\u017ftale\\.md"):
+            import_file(self.html(data), self.target, overwrite=True)
+        self.assertEqual(listing(self.target), before)
+        self.assertEqual(kept.read_bytes(), b"MINE")
+
+    def test_install_never_replaces_a_file_that_is_not_being_replaced(self):
+        # defense in depth: even if the up-front check missed a name (a race, an odd filesystem),
+        # the swap itself refuses to write onto an existing file and puts everything back
+        self.target.mkdir(parents=True)
+        write_node(self.target, "root", parent="", title="OLD ROOT")
+        before = contents(self.target)
+        with mock.patch.object(share, "_files_to_replace", lambda *args: []):
+            with self.assertRaisesRegex(ShareError, "nothing was changed"):
+                import_file(self.html(good_data()), self.target, overwrite=True)
+        self.assertEqual(contents(self.target), before)
+        self.assertEqual([p.name for p in self.target.iterdir()], ["root.md"])
+
     def test_overwrite_replaces_a_symlinked_idea_file_without_touching_its_target(self):
         self.target.mkdir(parents=True)
         precious = self.tmp / "precious.md"
@@ -713,6 +739,44 @@ class ImportTests(ImportCase):
             self.assertEqual(sorted(p.name for p in target.iterdir()), ["n.md", "root.md"])
         self.assertGreater(accepted, 20)
         self.assertGreater(rejected, 20)
+
+
+class ClashGuardTests(unittest.TestCase):
+    """`_clashing_files` decides with answers from the filesystem, which these tests inject."""
+
+    @staticmethod
+    def clashes(names, stale, new, existing, same=()):
+        """`existing`: names the filesystem says are taken; `same`: pairs it says are one entry."""
+        pairs = {frozenset(pair) for pair in same}
+        return share._clashing_files(
+            names, stale, set(new), lambda n: n in existing, lambda a, b: frozenset((a, b)) in pairs)
+
+    def test_a_name_the_filesystem_folds_onto_a_new_file_is_a_clash_and_is_named(self):
+        self.assertEqual(
+            self.clashes(["root.md", "\u017ftale.md"], ["root.md"], ["root.md", "stale.md"],
+                         existing={"root.md", "stale.md"}, same=[("\u017ftale.md", "stale.md")]),
+            ["\u017ftale.md"])
+
+    def test_the_new_name_itself_is_named_when_the_occupant_cannot_be_found(self):
+        self.assertEqual(self.clashes(["x.md"], [], ["stale.md"], existing={"stale.md"}), ["stale.md"])
+
+    def test_a_filesystem_that_keeps_the_names_apart_sees_no_clash(self):
+        self.assertEqual(self.clashes(["\u017ftale.md", "notes.txt"], [], ["root.md", "stale.md"], existing=set()), [])
+
+    def test_stale_files_are_replaced_on_purpose_so_they_are_not_clashes(self):
+        names = ["root.md", "stale.md", "Readme.md", "notes.txt"]
+        self.assertEqual(
+            self.clashes(names, ["root.md", "stale.md"], ["root.md", "stale.md", "a.md"],
+                         existing={"root.md", "stale.md"}),
+            [])
+
+    def test_names_that_differ_only_in_ascii_case_are_refused_even_where_the_filesystem_keeps_them_apart(self):
+        self.assertEqual(self.clashes(["README.md", "readme.MD"], [], ["readme.md"], existing=set()),
+                         ["README.md", "readme.MD"])
+
+    def test_a_kept_readme_does_not_get_in_the_way_of_unrelated_ideas(self):
+        self.assertEqual(
+            self.clashes(["Readme.md", "notes.txt", "a.md"], ["a.md"], ["root.md", "a.md"], existing={"a.md"}), [])
 
 
 class CliTests(ExportCase):

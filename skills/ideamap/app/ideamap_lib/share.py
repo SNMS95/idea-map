@@ -6,13 +6,14 @@ people, so ``import`` treats it as untrusted: it validates every name and value 
 checks the server applies to edits made in the app, and it replaces nothing until the whole file
 has been validated and written to a staging folder.
 """
+import errno
 import json
 import os
 import re
 import shutil
 import uuid
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ideamap_lib.nodes import (
     BRAINSTORMS_DIR,
@@ -322,8 +323,8 @@ def _files_to_replace(target: Path, new_names: Set[str], overwrite: bool) -> Lis
 
     Removed: ``<id>.md`` files with a valid id (what the app treats as ideas, loadable or not).
     Kept: everything else, such as ``Readme.md``, other files and the server's ``.ideamap-*`` files;
-    a kept name that the filesystem could treat as one of the new files (``Readme.md`` against an
-    idea called ``readme``, on a filesystem that ignores case) refuses the import instead.
+    a kept file that a new file would land on (see `_clashing_files`) refuses the import instead,
+    before anything is changed.
     """
     if not target.exists():
         return []
@@ -338,11 +339,43 @@ def _files_to_replace(target: Path, new_names: Set[str], overwrite: bool) -> Lis
                          % target)
     stale = [n for n in names if n.endswith(".md") and SLUG_RE.match(n[:-3])
              and ((target / n).is_symlink() or (target / n).is_file())]
-    for name in names:
-        if name not in stale and name.lower() in new_names:
-            raise ShareError("%s would be overwritten by an idea of the same name; rename or remove it first"
-                             % (target / name))
+    def same_file(a: str, b: str) -> bool:
+        try:
+            return os.path.samestat(os.lstat(str(target / a)), os.lstat(str(target / b)))
+        except OSError:
+            return False
+
+    clashes = _clashing_files(names, stale, new_names, lambda n: os.path.lexists(str(target / n)), same_file)
+    if clashes:
+        raise ShareError("%s would be overwritten by an idea of the same name; rename or remove it first"
+                         % (target / clashes[0]))
     return stale
+
+
+def _clashing_files(
+    names: Iterable[str],
+    stale: Iterable[str],
+    new_names: Set[str],
+    lexists: Callable[[str], bool],
+    same_file: Callable[[str, str], bool],
+) -> List[str]:
+    """The kept names (existing, not in `stale`) that writing one of `new_names` would overwrite.
+
+    The filesystem decides what counts as the same name, not a guess about its rules: APFS and NTFS fold
+    case and Unicode (``\u017ftale.md`` is ``stale.md``), ext4 does not. So a new name that is not replacing a
+    stale file must not exist (`lexists`); the file in its way is found with `same_file`, or the new
+    name is reported when it cannot be found. Names that differ only in ASCII case are refused too, even
+    where the filesystem keeps them apart, so the folder stays safe to copy to a filesystem that folds.
+    """
+    stale_set = set(stale)
+    kept = [n for n in names if n not in stale_set]
+    clashes = [n for n in kept if n.lower() in new_names]
+    for new in sorted(new_names - stale_set):
+        if lexists(new):
+            occupant = next((n for n in kept if n == new or same_file(n, new)), new)
+            if occupant not in clashes:
+                clashes.append(occupant)
+    return clashes
 
 
 def _write_text(path: Path, text: str) -> None:
@@ -374,6 +407,8 @@ def _install(target: Path, texts: Dict[str, str], stale: List[str]) -> None:
             os.replace(str(target / name), str(stage / "old" / name))
             backed_up.append(name)
         for name in texts:
+            if os.path.lexists(str(target / name)):  # the stale files are gone by now: this one is not ours
+                raise FileExistsError(errno.EEXIST, "a file with that name exists", name)
             os.replace(str(stage / "new" / name), str(target / name))
             installed.append(name)
     except OSError as e:
