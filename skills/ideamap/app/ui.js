@@ -1050,9 +1050,9 @@
   function setConflict(current) {
     ed.conflict = current;
     setBanner("conflict", "“" + shownTitle() + "” changed on disk while you were editing it.",
-      "Reload shows the file and drops your edits. Keep mine writes your edits over the file.", [
+      "Reload shows the file and drops your edits. Keep mine saves your changes and keeps the file’s other changes.", [
         { id: "conflict-reload", label: "Reload", title: "Drop your edits and show the file as it is now", onClick: conflictReload },
-        { id: "conflict-keep", label: "Keep mine", title: "Write your edits over the file", onClick: conflictKeep }
+        { id: "conflict-keep", label: "Keep mine", title: "Save your changes; keep the file’s other changes", onClick: conflictKeep }
       ]);
     showSaveState();
   }
