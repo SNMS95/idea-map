@@ -1,10 +1,15 @@
+import http.client
 import io
-from contextlib import redirect_stderr, redirect_stdout
+import json
+import threading
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 import ideamap
 from ideamap_lib.nodes import Node, serialize_node
+from ideamap_lib.server import create_server
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "visual-id"
 
@@ -53,3 +58,59 @@ def run_main(argv: List[str]) -> Tuple[int, str, str]:
     with redirect_stdout(out), redirect_stderr(err):
         code = ideamap.main([str(a) for a in argv])
     return code, out.getvalue(), err.getvalue()
+
+
+@contextmanager
+def serving(folder: Path) -> Iterator[str]:
+    """Serve `folder` on a free local port in a daemon thread; yield the base URL."""
+    server = create_server(Path(folder))
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield "http://127.0.0.1:%d" % server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def req_raw(
+    base: str,
+    method: str,
+    path: str,
+    body: Any = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Any, bytes]:
+    """Send one request with exactly this path and these headers; return (status, headers, body bytes).
+
+    Uses ``http.client`` so the path is not normalized and a ``Host`` in `headers`
+    replaces the default. `body` (anything JSON-serializable) is sent as JSON.
+    """
+    all_headers = dict(headers or {})
+    payload = None
+    if body is not None:
+        payload = json.dumps(body).encode("utf-8")
+        all_headers.setdefault("Content-Type", "application/json")
+    netloc = urlsplit(base).netloc
+    conn = http.client.HTTPConnection(netloc, timeout=10)
+    try:
+        conn.request(method, path, body=payload, headers=all_headers)
+        resp = conn.getresponse()
+        return resp.status, resp.headers, resp.read()
+    finally:
+        conn.close()
+
+
+def req(
+    base: str,
+    method: str,
+    path: str,
+    body: Any = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Any]:
+    """Like `req_raw`, but return (status, parsed JSON for JSON responses, else text)."""
+    status, resp_headers, raw = req_raw(base, method, path, body, headers)
+    text = raw.decode("utf-8")
+    if resp_headers.get_content_type() == "application/json":
+        return status, json.loads(text)
+    return status, text
