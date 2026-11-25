@@ -393,6 +393,13 @@ class SkillTests(unittest.TestCase):
         self.assertRegex(rule, r"(?is)whose name is not a slug.*changes <folder>")  # the hook skips such names too
         self.assertIn("Read", rule)  # and read the files it lists
 
+    def test_skill_tells_claude_what_to_do_when_import_reports_a_symlink(self):
+        step = next(l for l in self.sections["Open existing"].splitlines() if l.startswith("1. For an `.html` file"))
+        self.assertRegex(step, r"(?is)import.*reports that the folder is a symlink, tell the user and ask for a different folder")
+        self.assertRegex(step, r"(?is)never retry with that same path, with or without `--overwrite`")
+        # the retry that the refusal could invite is not offered anywhere else in the skill either
+        self.assertEqual(len(re.findall(r"(?i)symlink", self.sections["Open existing"])), 1)
+
     def test_skill_says_symlinked_folders_are_not_watched_and_explains_the_more_lines(self):
         rule = self.sections["App edits"]
         # the existing rule is extended, not repeated: one `changes <folder>` instruction covers the symlink case too

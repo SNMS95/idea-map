@@ -1000,6 +1000,39 @@ class FolderLimitTests(HostileRepoCase):
         self.assertEqual(got["brainstorms/aaa"], [("updated", "n%03d" % i) for i in range(12)])
         self.assertEqual(got["brainstorms/bbb"], [("updated", "n%03d" % i) for i in range(3)])
 
+    def test_the_real_run_budget_defers_the_rest_of_a_second_folder_without_loss(self):
+        # no patching: two folders of one full window each are more entry-like lines than the 50000 of one run
+        self.assertEqual(ideamap.MAX_RUN_CANDIDATES, 50000)
+        def short(i):
+            return b'{"action":"updated","id":"n%06d"}\n' % i  # the shortest lines the hook examines: 36 bytes
+
+        per_window = MIB // len(short(0))  # whole lines in the first 1 MiB window of a log (29127)
+        self.assertGreater(2 * per_window, ideamap.MAX_RUN_CANDIDATES)
+        total = 40000  # lines per folder: more than a window, so each folder takes two runs on its own
+        for name in ("aaa", "bbb"):
+            folder = self.root / "brainstorms" / name
+            folder.mkdir()
+            (folder / LOG_NAME).write_bytes(b"".join(short(i) for i in range(total)))
+        first = run_main(["changes"])[1]
+        lines = first.splitlines()
+        more = [l for l in lines if l.startswith("- \u2026and ")]
+        # aaa: one whole window, bbb: cut after the lines that were left of the budget, not a whole window
+        self.assertEqual(more, ["- \u2026and %d more" % (per_window - 50),
+                                "- \u2026and %d more" % (ideamap.MAX_RUN_CANDIDATES - per_window - 50)])
+        got = {"aaa": per_window, "bbb": ideamap.MAX_RUN_CANDIDATES - per_window}
+        for _ in range(6):
+            out = run_main(["changes"])[1]
+            if not out:
+                break
+            for line in out.splitlines():
+                if line.startswith("ideamap:"):
+                    current = "aaa" if "/aaa)" in line else "bbb"
+                elif line.startswith("- \u2026and "):
+                    got[current] += int(line.split()[2])
+                elif line.startswith("- "):
+                    got[current] += 1
+        self.assertEqual(got, {"aaa": total, "bbb": total})  # every line of both logs was reported once, none lost
+
     def test_read_pending_stops_after_the_candidates_it_is_given(self):
         self.make("aaa", 12)
         folder = self.root / "brainstorms" / "aaa"

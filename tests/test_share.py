@@ -488,19 +488,99 @@ class ImportDefaultTargetTests(ImportCase):
             import_file(self.page, None, True)
         self.assertEqual(list(self.outside.iterdir()), [])
 
-    def test_an_explicit_folder_argument_may_be_a_symlink_the_caller_chose_it(self):
+    def test_an_explicit_symlinked_folder_still_works_without_overwrite(self):
+        # chosen: a plain import through a link the caller named is fine (it only adds idea files to an
+        # empty or new target, and refuses a folder that already holds .md files); --overwrite is another matter
         real = self.tmp / "real"
         real.mkdir()
         link = self.tmp / "link"
         symlink_or_skip(real, link)
         self.assertEqual(import_file(self.page, link), link)
         self.assertEqual(sorted(p.name for p in real.iterdir()), ["a.md", "root.md"])
-        (real / "a.md").write_text("changed", encoding="utf-8")
-        self.assertEqual(import_file(self.page, link, overwrite=True), link)
-        self.assertNotEqual((real / "a.md").read_text(encoding="utf-8"), "changed")
-        code, out, err = run_main(["import", self.page, link, "--overwrite"])
+        other_real = self.tmp / "other-real"
+        other_real.mkdir()
+        other_link = self.tmp / "other-link"
+        symlink_or_skip(other_real, other_link)
+        code, out, err = run_main(["import", self.page, other_link])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "%s\n" % other_link)
+        self.assertEqual(sorted(p.name for p in other_real.iterdir()), ["a.md", "root.md"])
+        with self.assertRaisesRegex(ShareError, "overwrite"):  # the existing refusal for a folder with idea files
+            import_file(self.page, link)
+
+    def test_overwrite_never_goes_through_an_explicit_symlinked_folder(self):
+        real = self.tmp / "real"
+        real.mkdir()
+        (real / "keep.md").write_text("keep", encoding="utf-8")
+        (real / "notes.md").write_text("notes", encoding="utf-8")
+        link = self.tmp / "link"
+        symlink_or_skip(real, link)
+        before = self.contents(real)
+        with self.assertRaisesRegex(ShareError, r"refusing to overwrite through a symlink: .*link; pass the real folder"):
+            import_file(self.page, link, overwrite=True)
+        code, out, err = run_main(["import", self.page, "link", "--overwrite"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "error: refusing to overwrite through a symlink: link; pass the real folder\n")
+        self.assertEqual(self.contents(real), before)  # keep.md and notes.md are still there
+
+    def test_overwrite_through_a_dangling_explicit_link_is_refused_and_creates_nothing(self):
+        link = self.tmp / "link"
+        symlink_or_skip(self.tmp / "nowhere", link)
+        with self.assertRaisesRegex(ShareError, "refusing to overwrite through a symlink"):
+            import_file(self.page, link, overwrite=True)
+        self.assertFalse((self.tmp / "nowhere").exists())
+
+    def test_overwrite_into_an_explicit_real_folder_works_as_before(self):
+        real = self.tmp / "real"
+        real.mkdir()
+        (real / "a.md").write_text("old", encoding="utf-8")
+        (real / "notes.txt").write_text("not an idea file", encoding="utf-8")
+        code, out, err = run_main(["import", self.page, real, "--overwrite"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "%s\n" % real)
+        self.assertEqual(sorted(p.name for p in real.iterdir()), ["a.md", "notes.txt", "root.md"])
+        self.assertNotEqual((real / "a.md").read_text(encoding="utf-8"), "old")
+        # a relative path and a trailing slash are still a real folder
+        code, out, err = run_main(["import", self.page, "real/", "--overwrite"])
         self.assertEqual((code, err), (0, ""))
 
+    def test_the_retry_that_the_old_message_suggested_is_refused(self):
+        # the old message said "name the folder to import into explicitly": exactly this command
+        (self.outside / "keep.md").write_text("keep", encoding="utf-8")
+        symlink_or_skip(self.outside, self.brainstorms / "ex")
+        before = self.contents(self.outside)
+        code, out, err = run_main(["import", self.page, "brainstorms/ex", "--overwrite"])
+        self.assertEqual((code, out), (2, ""))  # it used to exit 0 and leave only root.md outside
+        self.assertIn("refusing to overwrite through a symlink: brainstorms/ex", err)
+        self.assertEqual(self.contents(self.outside), before)
+
+    def test_the_default_target_refusal_never_tells_anyone_to_retry_through_the_link(self):
+        wording = (r"^%s is a symlink, so import refuses it \(a repository you did not write could point it anywhere\)\. "
+                   r"Ask the user for a different folder that is not this link\.$")
+        symlink_or_skip(self.outside, self.brainstorms / "ex")
+        dangling_dir = self.tmp / "other-brainstorms"
+        for name, setup in (("slug folder", None), ("dangling slug folder", "dangling"), ("brainstorms", "brainstorms")):
+            with self.subTest(name):
+                if setup == "dangling":
+                    (self.brainstorms / "ex").unlink()
+                    symlink_or_skip(self.tmp / "nowhere", self.brainstorms / "ex")
+                elif setup == "brainstorms":
+                    (self.brainstorms / "ex").unlink()
+                    self.brainstorms.rmdir()
+                    dangling_dir.mkdir()
+                    symlink_or_skip(dangling_dir, self.brainstorms)
+                named = "brainstorms" if setup == "brainstorms" else "brainstorms/ex"
+                for overwrite in (False, True):
+                    with self.assertRaises(ShareError) as caught:
+                        import_file(self.page, None, overwrite)
+                    message = str(caught.exception)
+                    self.assertRegex(message, wording % re.escape(named))
+                    self.assertNotIn("explicitly", message)  # the old wording
+                    self.assertNotIn("name the folder", message)
+                    self.assertNotIn(str(self.tmp), message)  # relative path only
+                code, out, err = run_main(["import", self.page, "--overwrite"])
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err, "error: " + message + "\n")
     def test_a_normal_default_import_still_works_and_overwrites_a_real_folder(self):
         self.assertEqual(import_file(self.page), Path("brainstorms") / "ex")
         self.assertEqual(sorted(p.name for p in (self.brainstorms / "ex").iterdir()), ["a.md", "root.md"])

@@ -191,8 +191,9 @@ def import_file(html: Path, folder: Optional[Path] = None, overwrite: bool = Fal
 
     The default folder is ``./brainstorms/<slug>``, and it is refused when ``./brainstorms`` or that folder is
     a symlink (a cloned repository could use one to send the import, and with `overwrite` the removal of the
-    idea files, to a folder outside the project); a folder given explicitly may be a symlink, the caller chose
-    it. Ideas are never merged into what is there: a folder
+    idea files, to a folder outside the project). A folder given explicitly may be a symlink, the caller chose
+    it, but not together with `overwrite`, which deletes files and so never goes through a link (the refusal
+    shows the path as given). Ideas are never merged into what is there: a folder
     that already holds any ``*.md`` file is refused unless `overwrite`, which replaces every idea file
     (``<id>.md`` with a valid id, whether or not it loads) and leaves other files alone. Nothing is
     created, replaced or removed unless the whole page is valid, and a failure while writing puts
@@ -205,6 +206,8 @@ def import_file(html: Path, folder: Optional[Path] = None, overwrite: bool = Fal
         _refuse_symlink(target)
     else:
         target = Path(folder)
+        if overwrite and _is_symlink(target):
+            raise ShareError("refusing to overwrite through a symlink: %s; pass the real folder" % target)
     texts = {}  # type: Dict[str, str]
     for node in nodes:
         text = serialize_node(node)
@@ -218,14 +221,23 @@ def import_file(html: Path, folder: Optional[Path] = None, overwrite: bool = Fal
     return target
 
 
-def _refuse_symlink(path: Path) -> None:
-    """Raise ``ShareError`` when `path` is a symlink (dangling or not); a path that does not exist is fine."""
+def _is_symlink(path: Path) -> bool:
+    """Whether `path` itself (its last component) is a symlink, dangling or not; False when it does not exist."""
     try:
-        is_link = stat.S_ISLNK(os.lstat(str(path)).st_mode)
+        return stat.S_ISLNK(os.lstat(str(path)).st_mode)
     except OSError:  # missing, or something in the way: the later steps say what is wrong
-        return
-    if is_link:
-        raise ShareError("%s is a symlink: import does not follow it; name the folder to import into explicitly" % path)
+        return False
+
+
+def _refuse_symlink(path: Path) -> None:
+    """Raise ``ShareError`` when `path` (the default import target, relative as ideamap names it) is a symlink.
+
+    The message must not hand the caller the way round it: it does not suggest passing that folder again
+    (explicitly, or with ``--overwrite``), it asks for a different one.
+    """
+    if _is_symlink(path):
+        raise ShareError("%s is a symlink, so import refuses it (a repository you did not write could point it "
+                         "anywhere). Ask the user for a different folder that is not this link." % path)
 
 
 def _read_page(html: Path) -> str:
