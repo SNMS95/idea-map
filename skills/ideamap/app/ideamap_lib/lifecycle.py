@@ -24,13 +24,28 @@ WAIT_SECONDS = 5.0  # how long to wait for a detached server to come up, and for
 IDEAMAP_PY = Path(__file__).resolve().parent.parent / "ideamap.py"
 
 
+def _port_open(port: int, host: str = HOST, timeout: float = 1.0) -> bool:
+    """Whether something accepts a TCP connection on `host`:`port`."""
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+    except OSError:
+        return False
+    return True
+
+
 def pick_port(start: int = DEFAULT_PORT, host: str = HOST, span: int = 100) -> int:
     """The first port in ``[start, start + span)`` that can be bound on `host`.
 
-    The probe sets SO_REUSEADDR like the real server does (``allow_reuse_address``): a port that
-    is only in TIME_WAIT after a stop is bindable for the server, so it must not be skipped.
+    A port counts as busy when something already accepts connections on it, and otherwise when it
+    cannot be bound. The connection check comes first because on macOS a bind to 127.0.0.1:P
+    succeeds next to another process's 0.0.0.0:P or [::]:P listener once SO_REUSEADDR is set, and
+    the new server would then take over that process's loopback traffic. The probe does set
+    SO_REUSEADDR, like the real server (``allow_reuse_address``): a port that is only in
+    TIME_WAIT after a stop is bindable for the server, so it must not be skipped.
     """
     for port in range(start, min(start + span, 65536)):
+        if _port_open(port, host, timeout=0.3):
+            continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
@@ -48,14 +63,6 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:  # it exists, it just is not ours
         return True
-    return True
-
-
-def _port_open(port: int) -> bool:
-    try:
-        socket.create_connection((HOST, port), timeout=1).close()
-    except OSError:
-        return False
     return True
 
 
@@ -110,17 +117,17 @@ def serve(folder: Path, port: Optional[int], foreground: bool, open_browser: boo
     running = live_server(folder)
     if running is not None:
         return _url(running["port"])
+    if port:  # before spawning: the child's stderr goes nowhere, so a busy port is reported here
+        try:
+            pick_port(port, span=1)
+        except RuntimeError:
+            raise RuntimeError("port %d is already in use" % port) from None
     if foreground:
         return _serve_foreground(folder, port, open_browser)
     return _serve_detached(folder, port, open_browser)
 
 
 def _serve_detached(folder: Path, port: Optional[int], open_browser: bool) -> str:
-    if port:  # the child's stderr goes nowhere, so a busy port is reported here, where the user can see it
-        try:
-            pick_port(port, span=1)
-        except RuntimeError:
-            raise RuntimeError("port %d is already in use" % port) from None
     command = [sys.executable, str(IDEAMAP_PY), "serve", str(folder), "--foreground", "--no-browser"]
     if port is not None:
         command += ["--port", str(port)]

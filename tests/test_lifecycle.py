@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -16,14 +17,14 @@ from tests.helpers import make_basic, req, run_main
 IDEAMAP_PY = Path(__file__).resolve().parent.parent / "skills" / "ideamap" / "app" / "ideamap.py"
 
 
-def cli(*args):
+def cli(*args, timeout=30):
     """Run the CLI in its own process; the timeout turns a hung server start into a failure."""
     return subprocess.run(
         [sys.executable, str(IDEAMAP_PY)] + [str(a) for a in args],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=timeout,
     )
 
 
@@ -34,7 +35,11 @@ def free_port():
 
 
 def port_in_time_wait():
-    """A local port with no listener but a connection in TIME_WAIT: the server side closed first, as an HTTP server does."""
+    """A local port with no listener but a connection in TIME_WAIT: the server side closed first, as an HTTP server does.
+
+    Skips the test on a platform where that does not keep the port from a plain bind, since the test
+    would then prove nothing.
+    """
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -44,7 +49,25 @@ def port_in_time_wait():
         conn.close()  # the active close: this side of the connection ends up in TIME_WAIT
         client.recv(1)  # sees the end of the stream, then closes too
         client.close()
-    return port
+    with socket.socket() as plain:  # no SO_REUSEADDR
+        try:
+            plain.bind(("127.0.0.1", port))
+        except OSError:
+            return port
+    raise unittest.SkipTest("this platform leaves no TIME_WAIT port behind")
+
+
+@contextmanager
+def listening(family, address):
+    """A real listening socket (SO_REUSEADDR set, like the stdlib servers) on `address` and an OS-chosen port."""
+    with socket.socket(family, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind((address, 0))
+        except OSError:
+            raise unittest.SkipTest("cannot listen on %s here" % address) from None
+        listener.listen(16)
+        yield listener
 
 
 def accepts_connections(port):
@@ -77,6 +100,20 @@ class PickPortTests(unittest.TestCase):
             self.assertNotEqual(lifecycle.pick_port(p), p)
             with self.assertRaises(RuntimeError):
                 lifecycle.pick_port(p, span=1)
+
+    def test_pick_port_skips_a_port_with_a_wildcard_ipv4_listener(self):
+        with listening(socket.AF_INET, "0.0.0.0") as listener:  # what `python -m http.server` creates
+            port = listener.getsockname()[1]
+            with self.assertRaises(RuntimeError):
+                lifecycle.pick_port(port, span=1)
+            self.assertTrue(port < lifecycle.pick_port(port) < port + 100)
+
+    def test_pick_port_skips_a_port_with_a_wildcard_ipv6_listener(self):
+        with listening(socket.AF_INET6, "::") as listener:
+            port = listener.getsockname()[1]
+            with self.assertRaises(RuntimeError):
+                lifecycle.pick_port(port, span=1)
+            self.assertTrue(port < lifecycle.pick_port(port) < port + 100)
 
     def test_pick_port_accepts_a_port_in_time_wait(self):
         port = port_in_time_wait()  # the real server (SO_REUSEADDR) can bind it, so the probe must say so too
@@ -316,6 +353,21 @@ class ServeTests(unittest.TestCase):
                 self.assertEqual((code, out), (2, ""), extra)
                 self.assertTrue(err.startswith("error: "), err)
                 self.assertIn("in use", err)
+        self.assertFalse(self.pidfile.exists())
+
+    def test_serve_refuses_a_port_held_by_a_wildcard_listener(self):
+        with listening(socket.AF_INET, "0.0.0.0") as listener:  # it would answer on 127.0.0.1 too: do not shadow it
+            code, out, err = run_main(["serve", self.folder, "--no-browser", "--port", listener.getsockname()[1]])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("in use", err)
+        self.assertFalse(self.pidfile.exists())
+
+    def test_foreground_refuses_a_port_held_by_a_wildcard_listener(self):
+        with listening(socket.AF_INET, "0.0.0.0") as listener:
+            result = cli("serve", self.folder, "--foreground", "--no-browser", "--port", listener.getsockname()[1],
+                         timeout=10)  # if it wrongly starts serving, it never returns
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("in use", result.stderr)
         self.assertFalse(self.pidfile.exists())
 
     def test_foreground_serves_and_removes_the_pidfile_on_sigterm(self):
