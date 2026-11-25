@@ -50,7 +50,7 @@ What happens:
 
 Claude never edits the `## Notes` section of an idea and never deletes an idea; it marks it `rejected`.
 
-Keep brainstorms in `brainstorms/<slug>/` in the project directory: the hook only watches `./brainstorms/*/` (the folders directly under `./brainstorms/`). For a brainstorm anywhere else, the skill tells Claude to run `changes <folder>` itself at the start of every turn.
+Keep brainstorms in `brainstorms/<slug>/` in the project directory: the hook only watches `./brainstorms/*/` (the folders directly under `./brainstorms/` whose names are slugs: `a-z`, `0-9` and `-`). For a brainstorm anywhere else, or with another kind of name, the skill tells Claude to run `changes <folder>` itself at the start of every turn.
 
 ## Use without Claude
 
@@ -127,5 +127,5 @@ The JS tests need Node.js. Write `tests/js/*.test.js` as a glob: passing the bar
 
 - Two independently edited copies of a brainstorm cannot be merged: `import` refuses or replaces, it never combines.
 - `serve` and `stop` work on macOS and Linux; Windows is not supported for the local server. A shared `.html` file works everywhere.
-- The hook only reports edits for folders directly under `./brainstorms/` (not `brainstorms/a/b`, not another path). Elsewhere Claude has to run `changes <folder>` itself.
+- The hook only reports edits for folders directly under `./brainstorms/` that are named like a slug (not `brainstorms/a/b`, not `brainstorms/My Ideas`, not another path). Elsewhere Claude has to run `changes <folder>` itself. The folder name is shown to Claude, so the hook skips any other name.
 - Moving a branch by drag and drop, and links between branches, are not in v1. To move a branch, change the `parent` line of its top idea.

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from ideamap_lib.activity import format_changes, pending_changes
-from ideamap_lib.nodes import BRAINSTORMS_DIR, NoRootError, load_folder, render_outline
+from ideamap_lib.nodes import BRAINSTORMS_DIR, SLUG_RE, NoRootError, load_folder, render_outline
 
 
 class CliError(Exception):
@@ -81,12 +81,17 @@ def cmd_import(args: argparse.Namespace) -> int:
 
 
 def cmd_changes(args: argparse.Namespace) -> int:
-    """Print the app edits not reported yet; nothing at all when there are none (this runs on every prompt)."""
+    """Print the app edits not reported yet; nothing at all when there are none (this runs on every prompt).
+
+    Without a folder only ``./brainstorms/<slug>/`` is scanned, where ``<slug>`` is a name ideamap itself
+    creates (a-z, 0-9, '-'): the output goes to Claude, and a folder name from a cloned repository is text
+    that must not reach it. An explicit folder is the caller's own choice; its path is printed escaped.
+    """
     if args.folder is not None:
         folders = [Path(args.folder)]
     else:
         try:
-            folders = sorted(p for p in BRAINSTORMS_DIR.iterdir() if p.is_dir())
+            folders = sorted(p for p in BRAINSTORMS_DIR.iterdir() if SLUG_RE.match(p.name) and p.is_dir())
         except OSError:  # no ./brainstorms
             folders = []
     reports = []
@@ -143,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     import_.set_defaults(func=cmd_import)
 
     changes = sub.add_parser("changes", help="list edits made in the app since the last call")
-    changes.add_argument("folder", nargs="?", help="brainstorm folder (default: every ./brainstorms/*/)")
+    changes.add_argument("folder", nargs="?", help="brainstorm folder (default: every ./brainstorms/<slug>/)")
     changes.set_defaults(func=cmd_changes)
     return parser
 

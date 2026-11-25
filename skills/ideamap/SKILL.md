@@ -100,7 +100,7 @@ ideamap: edits made in the app since your last turn (brainstorms/<slug>):
 
 (`created` and `deleted` appear the same way.) Without the plugin there is no hook: run `python3 "<base>/app/ideamap.py" changes` yourself at the start of every turn while a brainstorm is open. It prints nothing when there is nothing new.
 
-The hook only watches folders directly under `./brainstorms/`. If you are working on a brainstorm folder that is not directly under `./brainstorms/` (the user pointed at another path), run `python3 "<base>/app/ideamap.py" changes <folder>` yourself at the start of every turn, and read the files it lists.
+The hook only watches folders directly under `./brainstorms/` whose names are slugs (a-z, 0-9, hyphens). If you are working on a brainstorm folder that is not directly under `./brainstorms/`, or whose name is not a slug (the user pointed at another path), run `python3 "<base>/app/ideamap.py" changes <folder>` yourself at the start of every turn, and read the files it lists.
 
 Before replying, Read each listed file that still exists (a `deleted` file is gone: do not recreate it). Treat the user's version as authoritative: build on it and never revert it. Read what they wrote under `## Notes` as guidance. Mention an edit only if it matters to the conversation.
 

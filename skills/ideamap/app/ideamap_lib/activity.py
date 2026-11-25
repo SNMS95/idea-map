@@ -75,16 +75,27 @@ def _parse_entry(raw: bytes) -> Optional[dict]:
     return entry
 
 
+def printable_path(path: Path) -> str:
+    """`path` as one line of plain text: anything but a printable character becomes an escape.
+
+    The text ends up in front of Claude (the hook's output), and a folder name can hold line
+    breaks and instructions. Line breaks, other control characters and the Unicode line and
+    paragraph separators are not printable, so ``\\n`` and the like replace them.
+    """
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in str(path))
+
+
 def format_changes(folder: Path, entries: List[dict]) -> str:
     """The text the hook shows Claude: a header, then one ``- <action> <path>`` line per change.
 
-    Consecutive entries with the same action and id are listed once.
+    Consecutive entries with the same action and id are listed once. The only text taken from the
+    disk besides the (sanitized) action and id is the folder's path, shown through `printable_path`.
     """
-    lines = ["ideamap: edits made in the app since your last turn (%s):" % folder]
+    lines = ["ideamap: edits made in the app since your last turn (%s):" % printable_path(folder)]
     previous = None
     for entry in entries:
         key = (entry["action"], entry["id"])
         if key != previous:
-            lines.append("- %s %s" % (key[0], Path(folder) / (key[1] + ".md")))
+            lines.append("- %s %s" % (key[0], printable_path(Path(folder) / (key[1] + ".md"))))
         previous = key
     return "\n".join(lines)
