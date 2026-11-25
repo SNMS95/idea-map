@@ -34,6 +34,9 @@
   --error-fg: #9b1c1c;
   --info-bg: #fef3c7;
   --info-fg: #78350f;
+  --danger: #c53030;
+  --danger-fg: #ffffff;
+  --field-bg: #ffffff;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -62,6 +65,9 @@
     --error-fg: #fecaca;
     --info-bg: #44351a;
     --info-fg: #fde68a;
+    --danger: #f87171;
+    --danger-fg: #1d2024;
+    --field-bg: #15171a;
   }
 }
 * { box-sizing: border-box; }
@@ -86,17 +92,87 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #app > header button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #app > main { display: grid; grid-template-columns: 1fr auto; min-height: 0; }
 .map-wrap { position: relative; min-width: 0; min-height: 0; }
-#editor { width: 360px; border-left: 1px solid var(--border); background: var(--surface); overflow: auto; }
+#editor { width: 380px; border-left: 1px solid var(--border); background: var(--surface); overflow: auto; }
 #editor[hidden] { display: none; }
+@media (max-width: 760px) { /* narrow windows: the editor goes under the map */
+  #app > main { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }
+  #editor { width: auto; max-height: 55vh; border-left: 0; border-top: 1px solid var(--border); }
+}
 
 /* banner: floats over the top of the map */
 #banner {
   position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 2;
-  max-width: min(720px, calc(100% - 24px)); padding: 7px 14px; border-radius: 8px;
+  width: max-content; max-width: min(720px, calc(100% - 24px)); padding: 7px 14px; border-radius: 8px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.15); background: var(--info-bg); color: var(--info-fg);
 }
 #banner[hidden] { display: none; }
 #banner[data-kind="error"], #banner[data-kind="conflict"] { background: var(--error-bg); color: var(--error-fg); }
+#banner .banner-actions { display: inline-flex; gap: 6px; }
+#banner button {
+  font: inherit; font-weight: 600; height: 26px; padding: 0 10px; cursor: pointer;
+  color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 6px;
+}
+#banner button:hover { background: rgba(127, 127, 127, 0.15); }
+#banner button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+
+/* the editor panel */
+.editor-empty { margin: 28px 22px; color: var(--muted); }
+.editor-empty[hidden], .editor-form[hidden], .editor-texts[hidden], #preview[hidden] { display: none; }
+.editor-form { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 20px; }
+.editor-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.editor-kind { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent); }
+.editor-file {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted);
+}
+.save-state { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.save-state[data-state="ok"]::before { content: "✓ "; }
+.save-state[data-state="dirty"] { color: var(--warn); }
+.save-state[data-state="error"] { color: var(--danger); font-weight: 600; }
+.editor-texts { display: flex; flex-direction: column; gap: 12px; }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field > label, .editor-section { font-size: 12px; font-weight: 600; color: var(--muted); }
+.editor-body-head { display: flex; align-items: center; justify-content: space-between; margin-top: 2px; }
+#editor input, #editor select, #editor textarea {
+  width: 100%; font: inherit; color: var(--fg); background: var(--field-bg);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+}
+#editor input:hover, #editor select:hover, #editor textarea:hover { border-color: var(--open-border); }
+#editor input:focus, #editor select:focus, #editor textarea:focus {
+  outline: 2px solid var(--accent-soft); outline-offset: 0; border-color: var(--accent);
+}
+#editor input[readonly], #editor textarea[readonly], #editor select:disabled { opacity: 0.7; }
+#f-title { font-size: 15px; font-weight: 600; }
+#editor textarea {
+  resize: vertical; line-height: 1.45; min-height: 8.5em; max-height: 60vh; overflow: auto;
+  field-sizing: content; /* grows with its text where supported; scrolls past max-height */
+}
+#f-notes { min-height: 6em; }
+#preview {
+  display: block; width: 100%; height: 55vh; min-height: 260px; background: transparent;
+  border: 1px solid var(--border); border-radius: 6px;
+}
+#editor button {
+  font: inherit; height: 30px; padding: 0 12px; cursor: pointer; white-space: nowrap;
+  color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+}
+#editor button:hover { border-color: var(--muted); }
+#editor button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#editor button:disabled { opacity: 0.5; cursor: default; }
+#btn-preview { height: 26px; padding: 0 10px; font-size: 12px; }
+#btn-preview[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.editor-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border); }
+.editor-actions .spacer { flex: 1; }
+#editor #btn-delete { color: var(--danger); }
+#editor #btn-delete:hover { border-color: var(--danger); }
+#confirm {
+  display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border-radius: 8px;
+  background: var(--error-bg); color: var(--error-fg); border: 1px solid var(--danger);
+}
+#confirm p { margin: 0; overflow-wrap: anywhere; }
+#confirm .confirm-buttons { display: flex; justify-content: flex-end; gap: 6px; }
+#editor #confirm-yes { background: var(--danger); border-color: var(--danger); color: var(--danger-fg); font-weight: 600; }
 
 /* the map */
 #map { display: block; width: 100%; height: 100%; font-family: var(--font); cursor: grab; user-select: none; }

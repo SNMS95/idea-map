@@ -73,6 +73,19 @@ test("remove() DELETEs and returns the deleted ids", async (t) => {
   assert.equal(calls[0].url, "/api/nodes/a");
 });
 
+test("remove() maps a 200 with a null or odd payload to a store error, not a TypeError", async (t) => {
+  let json;
+  stubFetch(t, () => ({ json }));
+  for (json of [null, {}, { deleted: "a" }, ["a"]]) {
+    await assert.rejects(S.createServerStore().remove("a"), (err) => {
+      assert.ok(!(err instanceof TypeError), "raw TypeError for " + JSON.stringify(json));
+      assert.equal(err.status, 0);
+      assert.equal(err.message, "unexpected answer from the server");
+      return true;
+    });
+  }
+});
+
 test("errors carry the HTTP status and the server's message", async (t) => {
   stubFetch(t, () => ({ status: 400, json: { error: "bad status" } }));
   await assert.rejects(S.createServerStore().update("a", {}, 1), (err) => {

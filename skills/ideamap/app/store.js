@@ -96,6 +96,9 @@
 
       remove: async function (id) {
         var data = await request("DELETE", prefix + NODES_PATH + "/" + encodeURIComponent(id));
+        if (!data || !Array.isArray(data.deleted)) {
+          throw requestError(0, "unexpected answer from the server");
+        }
         return data.deleted;
       },
 

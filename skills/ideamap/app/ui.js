@@ -1,13 +1,14 @@
-/* ideamap UI: the zoomable left-to-right map.
+/* ideamap UI: the zoomable left-to-right map and the editor panel beside it.
  *
- * Builds all markup inside #app, reads the nodes through a store (store.js; never fetch directly)
- * and keeps the map live by polling. Sections, in order:
+ * Builds all markup inside #app, reads and writes the nodes through a store (store.js; never
+ * fetch directly) and keeps the map live by polling. Sections, in order:
  *   constants and state · page layout · text fitting · render · zoom · fold · selection ·
- *   banner · polling · debug handle · start.
+ *   banner · polling · local node updates · editor · debug handle · start.
  *
- * Text that comes from idea files (titles, summaries, the slug) is only ever written with
- * textContent (d3 .text()) or into an SVG <title>; never innerHTML, since shared files come from
- * other people.
+ * Text that comes from idea files (titles, summaries, details, notes, the slug) is only ever
+ * written with textContent (d3 .text()), form .value or into an SVG <title>; never innerHTML,
+ * since shared files come from other people. The one HTML path is the editor's Markdown preview,
+ * which renders into an iframe with an empty sandbox (no scripts, no same-origin).
  */
 (function () {
   "use strict";
@@ -36,8 +37,12 @@
     summary: { size: 11.5, weight: 400 },
     notes: { size: 10.5, weight: 600 }
   };
-  // Highest priority first: only one banner shows at a time.
-  var BANNER_ORDER = ["conflict", "error", "backup", "skipped"];
+  // Highest priority first: only one banner shows at a time. "editor" (a failed save, add or
+  // delete) shows as data-kind="error" but is a separate slot, so a poll clearing its own error
+  // never clears the editor's.
+  var BANNER_ORDER = ["conflict", "editor", "error", "backup", "skipped"];
+  var BANNER_DATA_KIND = { editor: "error" };
+  var ROOT_ID = "root";
   var NO_ROOT_MESSAGE = "This brainstorm has no root idea (root.md), so there is nothing to draw.";
 
   var state = {
@@ -47,14 +52,18 @@
     tree: { root: null, children: {}, orphans: [] },
     orphans: new Set(),
     loaded: false,                  // a list() has succeeded at least once
-    fitted: false,                  // the initial fit has happened
+    stale: false,                   // the last redraw failed: the next poll redraws even without changes
+    fitted: false,                  // the initial fit has actually run (on a non-empty map)
     folded: new Set(),
     selected: null,
     changedUntil: new Map(),        // id -> time (ms) until which it is shown as changed
     detail: null,                   // "titles" | "summary" | "notes"
-    layout: []                      // the visible d3 hierarchy nodes of the last render
+    layout: [],                     // the visible d3 hierarchy nodes of the last render
+    writing: 0,                     // store writes (update/create/remove) in flight
+    writeGen: 0                     // bumped when a write starts or ends: a poll that overlapped one is dropped
   };
-  var banners = {};                 // kind -> {text, detail}
+  var banners = {};                 // kind -> {text, detail, actions}
+  var bannerShown = null;           // the banners[] entry currently in #banner
   var dom = {};
   var zoom = null;
 
@@ -107,8 +116,8 @@
     dom.links = dom.viewport.append("g").attr("class", "links");
     dom.nodes = dom.viewport.append("g").attr("class", "nodes");
     dom.banner = wrap.append("div").attr("id", "banner").attr("role", "status").attr("hidden", "");
-    // The editor panel for the selected idea lives here (filled in by the editor code).
-    dom.editor = main.append("aside").attr("id", "editor").attr("hidden", "");
+    // The editor panel for the selected idea (see the editor section).
+    dom.editor = main.append("aside").attr("id", "editor").attr("aria-label", "Idea editor");
 
     dom.svg.on("click.select", function (event) {
       if (event.target === dom.svg.node()) select(null); // a click on empty map space
@@ -360,13 +369,16 @@
     dom.svg.call(zoom.scaleBy, factor);
   }
 
-  /** Fit the visible nodes into the map with FIT_PADDING px around them, at scale <= FIT_MAX_SCALE. */
+  /**
+   * Fit the visible nodes into the map with FIT_PADDING px around them, at scale <= FIT_MAX_SCALE.
+   * -> whether it ran (not on an empty map or a map with no size yet).
+   */
   function zoomFit() {
-    if (!state.layout.length) return;
+    if (!state.layout.length) return false;
     var svgNode = dom.svg.node();
     var width = svgNode.clientWidth;
     var height = svgNode.clientHeight;
-    if (!width || !height) return;
+    if (!width || !height) return false;
     var x0 = Infinity;
     var x1 = -Infinity;
     var y0 = Infinity;
@@ -383,10 +395,12 @@
       .translate(width / 2 - k * (x0 + x1) / 2, height / 2 - k * (y0 + y1) / 2)
       .scale(k);
     dom.svg.call(zoom.transform, transform);
+    return true;
   }
 
   // ---- fold ----
 
+  // Folding never touches the selection: an idea hidden inside a folded subtree stays open in the editor.
   function toggleFold(id) {
     if (state.folded.has(id)) state.folded.delete(id);
     else state.folded.add(id);
@@ -395,25 +409,51 @@
 
   // ---- selection ----
 
+  /** Select an idea (null: none). The editor decides when: it first saves what it holds (see editorSelect). */
   function select(id) {
+    return editorSelect(id === undefined ? null : id);
+  }
+
+  /** Highlight `id` on the map; only the editor calls this, once it shows that idea. */
+  function setSelected(id) {
     state.selected = id;
     applyNodeClasses();
-    // The editor panel (#editor) follows the selection from here.
   }
 
   // ---- banner ----
 
-  /** Set (text) or clear (null) the message of one banner kind; the highest-priority one shows. */
-  function setBanner(kind, text, detail) {
-    if (text) banners[kind] = { text: text, detail: detail || "" };
-    else delete banners[kind];
+  /**
+   * Set (text) or clear (null) the message of one banner kind; the highest-priority one shows.
+   * `actions` are buttons: [{id, label, title, onClick}]. The banner is only rebuilt when what it
+   * shows changes, so polls re-setting the same message never steal focus from its buttons.
+   */
+  function setBanner(kind, text, detail, actions) {
+    var old = banners[kind];
+    if (!text) {
+      delete banners[kind];
+    } else if (actions || !old || old.actions || old.text !== text || old.detail !== (detail || "")) {
+      banners[kind] = { text: text, detail: detail || "", actions: actions || null };
+    }
     var shown = BANNER_ORDER.filter(function (k) { return banners[k]; })[0];
-    if (!shown) {
-      dom.banner.attr("hidden", "").attr("data-kind", null).attr("title", null).text("");
+    var entry = shown ? banners[shown] : null;
+    if (entry === bannerShown) return;
+    bannerShown = entry;
+    var el = dom.banner.node();
+    el.textContent = "";
+    if (!entry) {
+      dom.banner.attr("hidden", "").attr("data-kind", null).attr("title", null);
       return;
     }
-    dom.banner.attr("hidden", null).attr("data-kind", shown)
-      .attr("title", banners[shown].detail || null).text(banners[shown].text);
+    dom.banner.attr("hidden", null).attr("data-kind", BANNER_DATA_KIND[shown] || shown)
+      .attr("title", entry.detail || null);
+    dom.banner.append("span").attr("class", "banner-text").text(entry.text);
+    if (entry.actions) {
+      var box = dom.banner.append("span").attr("class", "banner-actions");
+      entry.actions.forEach(function (a) {
+        box.append("button").attr("type", "button").attr("id", a.id).attr("title", a.title || null)
+          .text(a.label).on("click", a.onClick);
+      });
+    }
   }
 
   /** Warnings are "<file name>: <reason>"; the banner names the files, the tooltip has the reasons. */
@@ -433,6 +473,7 @@
 
   /** One poll, then the next one POLL_MS after it finishes: requests never overlap. */
   async function poll() {
+    var gen = state.writeGen;
     var result = null;
     try {
       result = await state.store.list();
@@ -441,7 +482,9 @@
       setBanner("error", "Can’t reach the ideamap server" + reason + ". Retrying…");
     }
     try {
-      if (result) applyList(result);
+      // A write that ran (or still runs) while this list was in flight may or may not be in it,
+      // so the answer could undo a save on the map or look like an external change: drop it.
+      if (result && gen === state.writeGen && state.writing === 0) applyList(result);
     } finally {
       setTimeout(poll, POLL_MS);
     }
@@ -461,29 +504,44 @@
       });
       state.byId.forEach(function (_n, id) { if (!next.has(id)) removed++; });
     }
-    var redraw = !state.loaded || changed.length > 0 || removed > 0;
+    var redraw = !state.loaded || state.stale || changed.length > 0 || removed > 0;
 
     state.nodes = nodes;
     state.byId = next;
     state.loaded = true;
     dom.slug.text(state.store.slug || "");
     document.title = state.store.slug ? state.store.slug + " · ideamap" : "ideamap";
+    editorSync(); // before the redraw, so the map shows the selection the editor settled on
 
     if (redraw) {
-      state.tree = Model.buildTree(nodes);
-      state.orphans = new Set(state.tree.orphans);
-      state.folded.forEach(function (id) { if (!next.has(id)) state.folded.delete(id); });
-      if (state.selected !== null && !next.has(state.selected)) state.selected = null;
       markChanged(changed);
-      render();
+      if (!redrawMap()) return; // its error banner stays; state.stale makes the next poll retry
       replayChangedGlow(changed);
     }
-    if (!state.fitted && state.layout.length) {
-      zoomFit();
-      state.fitted = true;
-    }
+    if (!state.fitted && state.layout.length) state.fitted = zoomFit();
     setBanner("error", state.tree.root === null ? NO_ROOT_MESSAGE : null);
     showSkipped(result.warnings);
+  }
+
+  /**
+   * Rebuild the tree from state.nodes and draw it. A failure (a bug, or data no one expected) must
+   * not leave the map silently frozen: it shows an error banner and marks the map stale, so the
+   * next poll redraws even when nothing changed. -> whether it worked.
+   */
+  function redrawMap() {
+    try {
+      state.tree = Model.buildTree(state.nodes);
+      state.orphans = new Set(state.tree.orphans);
+      state.folded.forEach(function (id) { if (!state.byId.has(id)) state.folded.delete(id); });
+      render();
+      state.stale = false;
+      return true;
+    } catch (e) {
+      state.stale = true;
+      if (window.console) console.error(e);
+      setBanner("error", "Couldn’t draw the map (" + ((e && e.message) || e) + "). Retrying…");
+      return false;
+    }
   }
 
   function markChanged(ids) {
@@ -510,6 +568,605 @@
     });
   }
 
+  // ---- local node updates (what the app itself wrote) ----
+
+  /** Run one store write, counted so polls that overlap it are dropped (see poll). */
+  function runWrite(write) {
+    state.writing++;
+    state.writeGen++;
+    return Promise.resolve().then(write).finally(function () {
+      state.writing--;
+      state.writeGen++;
+    });
+  }
+
+  /** Put a node the store just returned into the local list (replacing its old copy) and redraw. */
+  function putNode(node) {
+    var found = false;
+    state.nodes = state.nodes.map(function (n) {
+      if (n.id !== node.id) return n;
+      found = true;
+      return node;
+    });
+    if (!found) state.nodes = state.nodes.concat([node]);
+    state.byId.set(node.id, node);
+    redrawMap();
+  }
+
+  function dropNodes(ids) {
+    var gone = new Set(ids);
+    state.nodes = state.nodes.filter(function (n) { return !gone.has(n.id); });
+    gone.forEach(function (id) { state.byId.delete(id); });
+    redrawMap();
+  }
+
+  /** The idea `id` hangs under on the map (orphans hang under the root), or null. */
+  function treeParent(id) {
+    var found = null;
+    state.byId.forEach(function (_node, candidate) {
+      if (found === null && kidsOf(candidate).indexOf(id) >= 0) found = candidate;
+    });
+    return found;
+  }
+
+  /* ===== editor ===== */
+  /*
+   * The panel for the selected idea. It reads and writes only through state.store, so any store
+   * works (one that ignores mtimes simply never reports a conflict). Rules that keep text safe:
+   *  - The user's text is never replaced while it has unsaved edits. A poll that finds the file
+   *    changed, or a save answered with a conflict, raises the conflict banner instead; only
+   *    "Reload", on the user's word, discards their text.
+   *  - At most one save runs at a time. Later requests wait for it, then re-check what is still
+   *    unsaved, so blur and Ctrl+S together never send two PUTs with the same (stale) mtime.
+   *  - The editor leaves an idea (another selection, a new child) only after its edits are
+   *    saved; a failed save keeps the editor where it is, with a banner saying why.
+   *  - A save the server refused (e.g. 400) is not re-sent automatically: only a change to the
+   *    text or an explicit Ctrl/Cmd+S sends it again.
+   */
+
+  var STATUSES = ["open", "chosen", "rejected", "parked"];
+  var NEW_TITLE = "New idea";
+  var KIND_LABELS = { topic: "Topic", question: "Question", option: "Option" };
+  var VALUE_KEYS = ["title", "status", "summary", "details", "notes"];
+  var PREVIEW_HEAD = "<!doctype html><html><head><meta charset=\"utf-8\">" +
+    // no network from the preview: shared files must not be able to load remote images (tracking)
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">" +
+    "<meta name=\"color-scheme\" content=\"light dark\">" +
+    "<style>body{font:14px/1.5 system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif;margin:12px 14px;" +
+    "overflow-wrap:anywhere}pre{white-space:pre-wrap}img{max-width:100%}" +
+    "hr{border:0;border-top:1px solid rgba(128,128,128,.45);margin:18px 0}</style></head><body>";
+
+  var ed = {
+    id: null,          // the idea shown, or null (the empty prompt)
+    base: null,        // that idea as last loaded or saved: "unsaved" is measured against it
+    inflight: null,    // the running save (a promise that never rejects), or null
+    conflict: null,    // the file's current version while the conflict banner is up
+    failed: null,      // the values of the last save that failed (not a conflict)
+    gone: false,       // the idea was deleted on disk while the editor had unsaved edits
+    busy: false,       // an add or delete is running
+    preview: false,    // the Markdown preview replaces the details/notes textareas
+    switchToken: 0     // the latest selection request (an older one that waited on a save gives up)
+  };
+  var edDom = {};
+
+  /** A new element with constant attributes and (constant) text. */
+  function h(tag, attrs, text) {
+    var el = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (key) { el.setAttribute(key, attrs[key]); });
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function buildEditor() {
+    var aside = dom.editor.node();
+    edDom.empty = aside.appendChild(h("p", { class: "editor-empty" }, "Select an idea on the map to see and edit it."));
+    var form = edDom.form = aside.appendChild(h("form", { class: "editor-form", hidden: "", novalidate: "" }));
+
+    var head = form.appendChild(h("div", { class: "editor-head" }));
+    edDom.kind = head.appendChild(h("span", { class: "editor-kind" }));
+    edDom.file = head.appendChild(h("span", { class: "editor-file" }));
+    edDom.saveState = head.appendChild(h("span", { id: "save-state", class: "save-state", role: "status" }));
+
+    edDom.title = labelled(form, "Title", h("input", { type: "text", id: "f-title", autocomplete: "off", placeholder: "Untitled idea" }));
+    edDom.status = labelled(form, "Status", h("select", { id: "f-status" }));
+    edDom.summary = labelled(form, "Summary", h("input", {
+      type: "text", id: "f-summary", autocomplete: "off", placeholder: "One line, shown on the map"
+    }));
+
+    var bodyHead = form.appendChild(h("div", { class: "editor-body-head" }));
+    bodyHead.appendChild(h("span", { class: "editor-section" }, "Details & notes"));
+    edDom.previewBtn = bodyHead.appendChild(h("button", {
+      type: "button", id: "btn-preview", "aria-pressed": "false", title: "Show details and notes as formatted text"
+    }, "Preview"));
+    edDom.texts = form.appendChild(h("div", { class: "editor-texts" }));
+    edDom.details = labelled(edDom.texts, "Details", h("textarea", {
+      id: "f-details", rows: "8", placeholder: "The idea in full (Markdown)"
+    }));
+    edDom.notes = labelled(edDom.texts, "Notes", h("textarea", {
+      id: "f-notes", rows: "5", placeholder: "Your own notes (Markdown). Claude reads them but never edits them."
+    }));
+    edDom.preview = form.appendChild(h("iframe", {
+      id: "preview", sandbox: "", title: "Preview of details and notes", hidden: ""
+    }));
+
+    edDom.actions = form.appendChild(h("div", { class: "editor-actions" }));
+    edDom.addQuestion = edDom.actions.appendChild(h("button", {
+      type: "button", id: "btn-add-question", title: "Add a question under this idea"
+    }, "+ Question"));
+    edDom.addOption = edDom.actions.appendChild(h("button", {
+      type: "button", id: "btn-add-option", title: "Add an option under this idea"
+    }, "+ Option"));
+    edDom.actions.appendChild(h("span", { class: "spacer" }));
+    edDom.deleteBtn = h("button", { type: "button", id: "btn-delete", title: "Delete this idea and everything under it" }, "Delete…");
+    edDom.confirm = null;
+
+    form.addEventListener("submit", function (event) { // Enter in a one-line field
+      event.preventDefault();
+      save(true);
+    });
+    form.addEventListener("change", function () { save(false); });
+    form.addEventListener("focusout", function () { save(false); });
+    form.addEventListener("input", showSaveState);
+    edDom.previewBtn.addEventListener("click", togglePreview);
+    edDom.addQuestion.addEventListener("click", function () { addChild("question"); });
+    edDom.addOption.addEventListener("click", function () { addChild("option"); });
+    edDom.deleteBtn.addEventListener("click", openConfirm);
+    document.addEventListener("keydown", function (event) {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && String(event.key).toLowerCase() === "s") {
+        event.preventDefault(); // never the browser's "save page" dialog
+        save(true);
+      }
+    });
+    // Closing or hiding the tab fires no blur: save what is there, and warn while it is unsaved.
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "hidden") save(false);
+    });
+    window.addEventListener("beforeunload", function (event) {
+      if (ed.inflight || ed.conflict || isDirty()) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
+  }
+
+  /** A labelled field: <div class="field"><label for=id>…</label>control</div> -> control. */
+  function labelled(parent, label, control) {
+    var box = parent.appendChild(h("div", { class: "field" }));
+    box.appendChild(h("label", { for: control.id }, label));
+    return box.appendChild(control);
+  }
+
+  // -- values: what the editor holds vs. what the idea holds --
+
+  /** Details/notes as the server stores them: \n line breaks, no leading or trailing blank lines. */
+  function bodyText(text) {
+    return str(text).replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "");
+  }
+
+  function editorValues() {
+    return {
+      title: Model.cleanValue(edDom.title.value),
+      status: edDom.status.value,
+      summary: Model.cleanValue(edDom.summary.value),
+      details: bodyText(edDom.details.value),
+      notes: bodyText(edDom.notes.value)
+    };
+  }
+
+  function nodeValues(node) {
+    var fields = (node && node.fields) || {};
+    return {
+      title: Model.cleanValue(str(fields.title)),
+      status: str(fields.status),
+      summary: Model.cleanValue(str(fields.summary)),
+      details: bodyText(node && node.details),
+      notes: bodyText(node && node.notes)
+    };
+  }
+
+  function sameValues(a, b) {
+    return VALUE_KEYS.every(function (key) { return a[key] === b[key]; });
+  }
+
+  function isDirty() {
+    return ed.id !== null && ed.base !== null && !sameValues(editorValues(), nodeValues(ed.base));
+  }
+
+  /** The change to send: all of the idea's fields (unknown keys kept) with the editor's values. */
+  function buildChange(base, values) {
+    var fields = {};
+    var stored = base.fields || {};
+    var old = nodeValues(base);
+    function put(key, value) { // defineProperty: a field named "__proto__" is just a field
+      Object.defineProperty(fields, key, { value: value, enumerable: true, writable: true, configurable: true });
+    }
+    Object.keys(stored).forEach(function (key) { put(key, stored[key]); });
+    ["title", "status", "summary"].forEach(function (key) {
+      // a key the file lacks is only added when the user set it (an empty status would be refused)
+      if (hasOwn.call(fields, key) || values[key] !== old[key]) put(key, values[key]);
+    });
+    return { fields: fields, details: values.details, notes: values.notes };
+  }
+
+  function setValue(control, value) {
+    if (control.value !== value) control.value = value; // unchanged fields keep their caret
+  }
+
+  function setStatusOptions(current) {
+    var options = STATUSES.indexOf(current) >= 0 ? STATUSES : STATUSES.concat([current]);
+    var select = edDom.status;
+    var have = Array.prototype.map.call(select.options, function (o) { return o.value; });
+    if (have.join("\n") !== options.join("\n")) {
+      select.textContent = "";
+      options.forEach(function (value) {
+        // a hand-written status the app does not know stays selectable, so saving keeps it
+        select.appendChild(h("option", { value: value }, value || "(none)"));
+      });
+    }
+    setValue(select, current);
+  }
+
+  /** Show `node`'s values (all of them, or only `keys`) in the fields. */
+  function fillFields(node, keys) {
+    var fields = node.fields || {};
+    var raw = {
+      title: str(fields.title), status: str(fields.status), summary: str(fields.summary),
+      details: str(node.details), notes: str(node.notes)
+    };
+    (keys || VALUE_KEYS).forEach(function (key) {
+      if (key === "status") setStatusOptions(raw.status);
+      else setValue(edDom[key], raw[key]);
+    });
+    if (ed.preview) updatePreview();
+  }
+
+  // -- showing an idea --
+
+  /** Make the editor show `id` (null: the empty prompt), dropping whatever state it had. */
+  function loadEditor(id) {
+    var node = id === null ? null : state.byId.get(id) || null;
+    closeConfirm();
+    ed.id = node ? id : null;
+    ed.base = node;
+    ed.conflict = null;
+    ed.failed = null;
+    ed.gone = false;
+    setBanner("conflict", null);
+    setBanner("editor", null);
+    setSelected(ed.id);
+    setLocked(false);
+    edDom.empty.hidden = node !== null;
+    edDom.form.hidden = node === null;
+    if (!node) return;
+    var kind = str(node.fields && node.fields.kind);
+    edDom.kind.textContent = hasOwn.call(KIND_LABELS, kind) ? KIND_LABELS[kind] : kind || "Idea";
+    edDom.file.textContent = id + ".md";
+    edDom.file.title = id + ".md";
+    fillFields(node);
+    if (id === ROOT_ID) edDom.deleteBtn.remove(); // the root cannot be deleted: no button at all
+    else edDom.actions.appendChild(edDom.deleteBtn);
+    showSaveState();
+  }
+
+  /**
+   * The selection entry point. With nothing unsaved the editor switches at once; otherwise it
+   * saves first and only switches when that worked (a conflict or error keeps it, and the map
+   * selection, on the idea that still has the user's text). -> promise of whether it switched.
+   */
+  function editorSelect(id) {
+    if (id === ed.id && !ed.gone) {
+      setSelected(id);
+      return Promise.resolve(true);
+    }
+    var token = ++ed.switchToken;
+    if (ed.id === null || ed.gone || (!ed.inflight && !ed.conflict && !isDirty())) {
+      loadEditor(id);
+      return Promise.resolve(true);
+    }
+    return save(false).then(function (saved) {
+      if (token !== ed.switchToken) return false; // a newer selection took over
+      if (!saved) {
+        setSelected(ed.id);
+        return false;
+      }
+      loadEditor(id);
+      return true;
+    });
+  }
+
+  /** After a poll: follow changes on disk without ever replacing unsaved text. */
+  function editorSync() {
+    if (ed.id === null || ed.inflight || ed.busy) return;
+    var node = state.byId.get(ed.id);
+    if (!node) {
+      if (ed.gone) return;
+      if (ed.conflict || isDirty()) markGone();
+      else loadEditor(null);
+      return;
+    }
+    if (ed.gone) { // the file is back (e.g. restored by git): pick up from there
+      ed.gone = false;
+      setLocked(false);
+      setBanner("editor", null);
+    }
+    if (ed.conflict) {
+      if (node.mtime !== ed.conflict.mtime) setConflict(node); // Reload / Keep mine use the newest
+      return;
+    }
+    if (node.mtime === ed.base.mtime) return;
+    if (isDirty()) {
+      setConflict(node);
+    } else {
+      ed.base = node;
+      fillFields(node);
+      showSaveState();
+    }
+  }
+
+  // -- saving --
+
+  /**
+   * Save the editor's values if they differ from the idea's. `explicit` (Ctrl/Cmd+S, Enter)
+   * also re-sends a save that failed before. -> promise of whether the editor is now clean.
+   */
+  async function save(explicit) {
+    while (ed.inflight) await ed.inflight; // one PUT at a time (no await between here and the PUT)
+    if (ed.id === null) return true;
+    if (ed.conflict || ed.gone || !ed.base) return false;
+    var values = editorValues();
+    if (sameValues(values, nodeValues(ed.base))) {
+      showSaveState();
+      return true;
+    }
+    if (!explicit && ed.failed && sameValues(values, ed.failed)) return false;
+    var id = ed.id;
+    var base = ed.base;
+    var change = buildChange(base, values);
+    ed.inflight = runWrite(function () { return state.store.update(id, change, base.mtime); })
+      .then(function (node) { saved(id, values, node); }, function (err) { saveFailed(id, values, err); })
+      .catch(function (err) { saveFailed(id, values, err); })
+      .finally(function () {
+        ed.inflight = null;
+        showSaveState();
+      });
+    showSaveState();
+    await ed.inflight;
+    return ed.id === id && !ed.conflict && !ed.failed && !ed.gone && !isDirty();
+  }
+
+  function saved(id, values, node) {
+    if (!node || typeof node !== "object" || node.id !== id) {
+      saveFailed(id, values, new Error("unexpected answer from the store"));
+      return;
+    }
+    putNode(node); // the response replaces the local copy (and its mtime)
+    if (ed.id !== id) return;
+    ed.base = node; // text typed while the save ran stays in the fields, still unsaved
+    ed.failed = null;
+    setBanner("editor", null);
+  }
+
+  function saveFailed(id, values, err) {
+    if (ed.id !== id) return;
+    if (err && err.conflict && err.current) {
+      setConflict(err.current);
+      return;
+    }
+    if (err && err.status === 404) {
+      markGone();
+      return;
+    }
+    ed.failed = values;
+    var reason = (err && err.message) || String(err);
+    setBanner("editor", "Couldn’t save “" + shownTitle() + "”: " + reason + ". Your text is still in the editor.");
+  }
+
+  function shownTitle() {
+    return Model.cleanValue(edDom.title.value) || (ed.base && nodeValues(ed.base).title) || ed.id || "";
+  }
+
+  // -- conflicts --
+
+  function setConflict(current) {
+    ed.conflict = current;
+    setBanner("conflict", "“" + shownTitle() + "” changed on disk while you were editing it.",
+      "Reload shows the file and drops your edits. Keep mine writes your edits over the file.", [
+        { id: "conflict-reload", label: "Reload", title: "Drop your edits and show the file as it is now", onClick: conflictReload },
+        { id: "conflict-keep", label: "Keep mine", title: "Write your edits over the file", onClick: conflictKeep }
+      ]);
+    showSaveState();
+  }
+
+  function conflictReload() {
+    var current = ed.conflict;
+    if (!current || ed.id === null) return;
+    ed.conflict = null;
+    ed.failed = null;
+    ed.base = current;
+    setBanner("conflict", null);
+    setBanner("editor", null);
+    fillFields(current);
+    showSaveState();
+  }
+
+  /**
+   * Keep the user's version: what they changed wins, what they left alone takes the file's
+   * current value (so an unrelated edit made on disk survives), then save against its mtime.
+   */
+  function conflictKeep() {
+    var current = ed.conflict;
+    if (!current || ed.id === null) return;
+    var old = nodeValues(ed.base);
+    var mine = editorValues();
+    var theirs = nodeValues(current);
+    var untouched = VALUE_KEYS.filter(function (key) { return mine[key] === old[key] && theirs[key] !== old[key]; });
+    ed.conflict = null;
+    ed.failed = null;
+    ed.base = current;
+    setBanner("conflict", null);
+    fillFields(current, untouched);
+    save(true);
+  }
+
+  /** The idea was deleted on disk while the editor held unsaved text: keep showing it, read-only. */
+  function markGone() {
+    ed.gone = true;
+    ed.conflict = null;
+    setBanner("conflict", null);
+    closeConfirm();
+    setLocked(true);
+    setBanner("editor", "“" + shownTitle() + "” was deleted on disk. Your unsaved text is still in the editor: " +
+      "copy what you need, then select another idea.");
+    showSaveState();
+  }
+
+  function setLocked(locked) {
+    [edDom.title, edDom.summary, edDom.details, edDom.notes].forEach(function (c) { c.readOnly = locked; });
+    edDom.status.disabled = locked;
+    setActionsDisabled(locked || ed.busy);
+  }
+
+  function setActionsDisabled(disabled) {
+    [edDom.addQuestion, edDom.addOption, edDom.deleteBtn].forEach(function (b) { b.disabled = disabled; });
+  }
+
+  function showSaveState() {
+    if (ed.id === null) return;
+    var text = "Saved";
+    var kind = "ok";
+    if (ed.gone) { text = "Deleted on disk"; kind = "error"; }
+    else if (ed.conflict) { text = "Changed on disk"; kind = "error"; }
+    else if (ed.inflight) { text = "Saving…"; kind = "busy"; }
+    else if (ed.failed && sameValues(editorValues(), ed.failed)) { text = "Not saved"; kind = "error"; }
+    else if (isDirty()) { text = "Unsaved changes"; kind = "dirty"; }
+    edDom.saveState.textContent = text;
+    edDom.saveState.setAttribute("data-state", kind);
+  }
+
+  // -- preview --
+
+  function togglePreview() {
+    ed.preview = !ed.preview;
+    edDom.previewBtn.setAttribute("aria-pressed", ed.preview ? "true" : "false");
+    edDom.previewBtn.textContent = ed.preview ? "Edit" : "Preview";
+    edDom.previewBtn.title = ed.preview ? "Back to the text fields" : "Show details and notes as formatted text";
+    edDom.texts.hidden = ed.preview;
+    edDom.preview.hidden = !ed.preview;
+    if (ed.preview) updatePreview();
+    else edDom.preview.srcdoc = "";
+  }
+
+  /** The only HTML built from user text, and it goes only into the empty-sandbox iframe. */
+  function updatePreview() {
+    edDom.preview.srcdoc = PREVIEW_HEAD + markdown(edDom.details.value) + "<hr>" + markdown(edDom.notes.value);
+  }
+
+  function markdown(text) {
+    var marked = window.marked;
+    if (marked && typeof marked.parse === "function") return marked.parse(text);
+    return "<pre>" + text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + "</pre>";
+  }
+
+  // -- add and delete --
+
+  /** Add a "New idea" child under the shown idea (its edits saved first) and open it. */
+  async function addChild(kind) {
+    if (ed.id === null || ed.busy || ed.gone) return;
+    var parentId = ed.id;
+    ed.busy = true;
+    setActionsDisabled(true);
+    try {
+      if (!(await save(false)) || ed.id !== parentId) return;
+      var node;
+      try {
+        node = await runWrite(function () { return state.store.create(parentId, kind, NEW_TITLE); });
+        if (!node || typeof node.id !== "string") throw new Error("unexpected answer from the store");
+      } catch (err) {
+        setBanner("editor", "Couldn’t add an idea: " + ((err && err.message) || err) + ".");
+        return;
+      }
+      unfoldPath(parentId);
+      putNode(node);
+      // text typed into the parent while the request ran is saved before the editor moves on
+      if (!(await save(false)) || ed.id !== parentId) return;
+      loadEditor(node.id);
+      edDom.title.focus();
+      edDom.title.select();
+    } finally {
+      ed.busy = false;
+      setActionsDisabled(ed.gone);
+    }
+  }
+
+  /** Unfold `id` and every idea above it, so a new child of `id` is visible. */
+  function unfoldPath(id) {
+    var seen = new Set();
+    for (var at = id; at !== null && !seen.has(at); at = treeParent(at)) {
+      seen.add(at);
+      state.folded.delete(at);
+    }
+  }
+
+  function openConfirm() {
+    if (ed.id === null || ed.id === ROOT_ID || ed.busy || ed.gone) return;
+    closeConfirm();
+    var n = Model.descendants(state.tree, ed.id).length;
+    var box = edDom.confirm = h("div", { id: "confirm", role: "alertdialog", "aria-label": "Confirm delete" });
+    box.appendChild(h("p", {}, "Delete “" + shownTitle() + "” and " + n + " nested idea(s)?"));
+    var buttons = box.appendChild(h("div", { class: "confirm-buttons" }));
+    var no = buttons.appendChild(h("button", { type: "button", id: "confirm-no" }, "Cancel"));
+    var yes = buttons.appendChild(h("button", { type: "button", id: "confirm-yes" }, "Delete"));
+    no.addEventListener("click", function () {
+      closeConfirm();
+      edDom.deleteBtn.focus();
+    });
+    yes.addEventListener("click", confirmDelete);
+    box.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        closeConfirm();
+        edDom.deleteBtn.focus();
+      }
+    });
+    edDom.form.appendChild(box);
+    no.focus(); // the safe choice has the focus
+  }
+
+  function closeConfirm() {
+    if (edDom.confirm) edDom.confirm.remove();
+    edDom.confirm = null;
+  }
+
+  /** Delete the shown idea and its subtree (confirmed), then show its parent. */
+  async function confirmDelete() {
+    var id = ed.id;
+    if (id === null || id === ROOT_ID || ed.busy) return;
+    closeConfirm();
+    ed.busy = true;
+    setActionsDisabled(true);
+    try {
+      while (ed.inflight) await ed.inflight; // a running save finishes first
+      if (ed.id !== id) return;
+      var parent = treeParent(id);
+      var deleted;
+      try {
+        deleted = await runWrite(function () { return state.store.remove(id); });
+      } catch (err) {
+        setBanner("editor", "Couldn’t delete “" + shownTitle() + "”: " + ((err && err.message) || err) + ".");
+        return;
+      }
+      dropNodes(deleted.concat([id]));
+      // The user moved on to another idea while the request ran: leave the editor (and its text) alone.
+      if (ed.id !== id && deleted.indexOf(ed.id) < 0) return;
+      // The user confirmed: unsaved edits (and a conflict) about these ideas go with them.
+      ed.id = null;
+      ed.base = null;
+      loadEditor(parent !== null && state.byId.has(parent) ? parent : state.byId.has(ROOT_ID) ? ROOT_ID : null);
+    } finally {
+      ed.busy = false;
+      setActionsDisabled(ed.gone);
+    }
+  }
+
   // ---- debug handle (used by browser checks) ----
 
   function exposeDebugHandle() {
@@ -518,6 +1175,9 @@
       nodes: function () { return state.nodes; },
       get selected() { return state.selected; },
       set selected(id) { select(id); },
+      editor: function () {
+        return { id: ed.id, dirty: isDirty(), saving: !!ed.inflight, conflict: !!ed.conflict, gone: ed.gone };
+      },
       forceDownload: false
     };
   }
@@ -527,6 +1187,7 @@
   function start() {
     state.store = window.IdeamapStore.createServerStore("");
     buildLayout();
+    buildEditor();
     fontFamily = window.getComputedStyle(dom.svg.node()).fontFamily || fontFamily;
     setupZoom();
     exposeDebugHandle();
