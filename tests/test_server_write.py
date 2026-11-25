@@ -196,12 +196,40 @@ class PutTests(WriteApiTestCase):
     def test_put_rejects_notes_heading_in_details(self):
         node = self.get_node("o1")
         before = self.text("o1")
-        for details in ("intro\n## Notes\nspilled", "## Notes", "a\r\n## Notes\r\nb"):
+        # a lone \r is a line break too: Path.read_text (universal newlines) turns it into one on reload
+        for details in ("intro\n## Notes\nspilled", "## Notes", "a\r\n## Notes\r\nb", "a\r## Notes\rb",
+                        "a\r\n## Notes\rb", "a\r## Notes\r\nb", "\r## Notes"):
             status, body = req(self.base, "PUT", "/api/nodes/o1", {"mtime": node["mtime"], "details": details})
             self.assertEqual(status, 400, repr(details))
             self.assertIn("Notes", body["error"])
         self.assertEqual(self.text("o1"), before)
         self.assertEqual(self.log(), [])
+
+    def test_put_stores_details_and_notes_with_unix_newlines(self):
+        node = self.get_node("o1")
+        body = {"mtime": node["mtime"], "details": "one\rtwo\r\nthree", "notes": "n1\rn2\r\nn3"}
+        status, resp = req(self.base, "PUT", "/api/nodes/o1", body)
+        self.assertEqual(status, 200)
+        self.assertEqual((resp["details"], resp["notes"]), ("one\ntwo\nthree", "n1\nn2\nn3"))
+        self.assertEqual(resp, self.get_node("o1"))  # what the client now holds is what a reload gives
+
+    def test_put_returns_the_mtime_of_the_content_it_wrote(self):
+        self.age("o1")
+        node = self.get_node("o1")
+        real_replace = os.replace
+
+        def replace_then_external_edit(src, dst):
+            real_replace(src, dst)
+            stat = os.stat(dst)
+            os.utime(dst, (stat.st_atime, stat.st_mtime + 50))  # Claude's edit lands right after the rename
+
+        with mock.patch.object(os, "replace", replace_then_external_edit):
+            status, resp = req(self.base, "PUT", "/api/nodes/o1", {"mtime": node["mtime"], "fields": {"summary": "mine"}})
+        self.assertEqual(status, 200)
+        self.assertLess(resp["mtime"], self.path("o1").stat().st_mtime)
+        # the client holds its own text, so its next save must be a conflict, not a silent overwrite
+        status, _ = req(self.base, "PUT", "/api/nodes/o1", {"mtime": resp["mtime"], "fields": {"summary": "again"}})
+        self.assertEqual(status, 409)
 
     def test_put_allows_notes_heading_text_that_is_not_the_heading_line(self):
         node = self.get_node("o1")
@@ -284,6 +312,7 @@ class PostTests(WriteApiTestCase):
             self.assertEqual(node["mtime"], self.path(node["id"]).stat().st_mtime)
             self.assertEqual(self.get_node(node["id"]), node)
         self.assertEqual(ids, ["new-idea", "new-idea-2"])
+        self.assertEqual([p.name for p in self.folder.glob(".*")], [".ideamap-log"])  # no temp file left behind
         self.assertEqual([(e["action"], e["id"]) for e in self.log()],
                          [("created", "new-idea"), ("created", "new-idea-2")])
 
@@ -300,6 +329,26 @@ class PostTests(WriteApiTestCase):
         status, node = req(self.base, "POST", "/api/nodes", {"parent": "q1", "kind": "option", "title": "New idea"})
         self.assertEqual((status, node["id"]), (201, "new-idea-2"))
         self.assertEqual(self.text("new-idea"), "half written")
+
+    def test_post_never_overwrites_a_file_that_differs_only_in_case(self):
+        # on a case-insensitive filesystem (macOS, Windows) readme.md IS Readme.md
+        (self.folder / "Readme.md").write_text("my own notes, not an idea", encoding="utf-8")
+        (self.folder / "Other.MD").write_text("also mine", encoding="utf-8")
+        for title, expected in (("readme", "readme-2"), ("other", "other-2")):
+            status, node = req(self.base, "POST", "/api/nodes", {"parent": "q1", "kind": "option", "title": title})
+            self.assertEqual((status, node["id"]), (201, expected))
+        self.assertEqual((self.folder / "Readme.md").read_text(encoding="utf-8"), "my own notes, not an idea")
+        self.assertEqual((self.folder / "Other.MD").read_text(encoding="utf-8"), "also mine")
+
+    def test_post_create_is_no_clobber_even_if_the_slug_check_was_wrong(self):
+        before = self.text("q1")
+        with mock.patch("ideamap_lib.server.slugify_unique", return_value="q1"):  # a name that exists after all
+            status, body = req(self.base, "POST", "/api/nodes", {"parent": "root", "kind": "option", "title": "x"})
+        self.assertEqual(status, 409)
+        self.assertIn("error", body)
+        self.assertEqual(self.text("q1"), before)
+        self.assertEqual(self.log(), [])
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["o1.md", "o2.md", "q1.md", "root.md"])
 
     def test_post_title_that_collides_with_root_gets_a_suffix(self):
         status, node = req(self.base, "POST", "/api/nodes", {"parent": "root", "kind": "option", "title": "Root"})

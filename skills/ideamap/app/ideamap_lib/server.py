@@ -200,8 +200,9 @@ class Handler(BaseHTTPRequestHandler):
             known = {n.id for n in nodes}
             if parent not in known:
                 raise ApiError(404, "no such parent idea: " + parent)
-            # files that fail to load still own their name: never write over them
-            taken = known | {p.stem for p in folder.glob("*.md")}
+            # every .md name is taken, loadable or not and whatever its case: slugs are lowercase,
+            # but on a case-insensitive filesystem "readme" would overwrite the user's Readme.md
+            taken = {name[:-3].lower() for name in os.listdir(str(folder)) if name.lower().endswith(".md")}
             node = Node(slugify_unique(title, taken), {
                 "title": clean_value(title),
                 "parent": parent,
@@ -210,7 +211,10 @@ class Handler(BaseHTTPRequestHandler):
                 "summary": "",
                 "created": now_iso(),
             })
-            saved = self._write_node(node)
+            try:
+                saved = self._write_node(node, create=True)
+            except FileExistsError:  # the name was taken after all (the OS is the judge): never overwrite
+                raise ApiError(409, "a file with that name already exists; try again") from None
             log_event(folder, "created", node.id)
         self._send_json(201, saved.to_json())
 
@@ -298,24 +302,36 @@ class Handler(BaseHTTPRequestHandler):
         notes = body.get("notes", stored.notes)
         if not isinstance(details, str) or not isinstance(notes, str):
             raise ApiError(400, "details and notes must be strings")
-        if NOTES_HEADING in details.replace("\r\n", "\n").split("\n"):
+        # \r and \r\n are line breaks on reload (universal newlines): check and store what a reload sees
+        details = re.sub(r"\r\n?", "\n", details)
+        notes = re.sub(r"\r\n?", "\n", notes)
+        if NOTES_HEADING in details.split("\n"):
             # on reload this line would start the user's Notes section and swallow the rest
             raise ApiError(400, "details must not contain a '%s' line; put that text in notes" % NOTES_HEADING)
         return Node(stored.id, fields, details, notes)
 
-    def _write_node(self, node: Node) -> Node:
-        """Write `node` to its file atomically; return it as a reload would see it, with its new mtime."""
+    def _write_node(self, node: Node, create: bool = False) -> Node:
+        """Write `node` to its file atomically; return it as a reload would see it, with its mtime.
+
+        With `create`, raise FileExistsError rather than replace a file that already has the name
+        (as the filesystem compares names, so ``Readme.md`` blocks ``readme``).
+        """
         path = self.server.folder / (node.id + ".md")
         tmp = path.with_name(".%s.tmp" % path.name)  # not *.md, so readers never pick it up
         text = serialize_node(node)
         try:
             tmp.write_text(text, encoding="utf-8")
-            os.replace(str(tmp), str(path))
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+            # the mtime of the inode we wrote, taken before it gets its final name: an external edit
+            # landing after the rename must not be mistaken for ours (the client would then overwrite it)
+            mtime = tmp.stat().st_mtime
+            if create:
+                os.link(str(tmp), str(path))  # fails if the name exists, unlike a rename
+            else:
+                os.replace(str(tmp), str(path))
+        finally:
+            tmp.unlink(missing_ok=True)  # gone after a rename; the extra name after a link; leftovers on failure
         saved = parse_node(node.id, text)
-        saved.mtime = path.stat().st_mtime
+        saved.mtime = mtime
         return saved
 
     # -- responses --
