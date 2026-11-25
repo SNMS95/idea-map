@@ -44,7 +44,9 @@
   // Highest priority first: only one banner shows at a time. "editor" (a failed save, add or
   // delete) shows as data-kind="error" but is a separate slot, so a poll clearing its own error
   // never clears the editor's.
-  var BANNER_ORDER = ["conflict", "editor", "error", "backup", "nobackup", "skipped"];
+  // "nobackup" (a backup could not be written) outranks the restore offer: it must be seen even
+  // while an offer waits, and it is dismissible.
+  var BANNER_ORDER = ["conflict", "editor", "error", "nobackup", "backup", "skipped"];
   var BANNER_DATA_KIND = { editor: "error" };
   var ROOT_ID = "root";
   var NO_ROOT_MESSAGE = "This brainstorm has no root idea (root.md), so there is nothing to draw.";
@@ -72,9 +74,8 @@
     blockText: "",                  // the #ideamap-data text as loaded
     embedded: [],                   // its nodes
     canSave: false,                 // the embedded ideas were readable (never save over a damaged file)
-    key: null,                      // the localStorage key backups go to now
+    book: null,                     // the file's backups (store.js createBackupBook): offers and this page's copy
     timer: null,                    // the pending (debounced) backup write
-    offer: null,                    // {key, nodes}: a backup offered for restore, kept untouched until answered
     noBackupDismissed: false,
     saving: false,
     handle: null                    // the file the File System Access API saved to: later saves go there
@@ -1266,13 +1267,15 @@
    *  - Every change (and the editor's not yet applied text) is backed up to localStorage, 500 ms
    *    after the last one and at once when the page is hidden or closed, under
    *    "ideamap:<slug>:<djb2 of the data block as loaded>". Reopening the same file offers it back.
+   *    While an offer is unanswered, this page's edits go to a sibling "<key>:<id>" instead, so
+   *    neither copy is lost; the banner offers each kept copy in turn, newest first (see
+   *    createBackupBook in store.js for the rules).
    *    Storage may be blocked or full: every access is wrapped, and the app works without it.
    *  - Save writes a copy of the page as it was loaded with the current ideas in its data block:
    *    in place through the File System Access API where there is one, else as a download.
    */
 
   var BACKUP_MS = 500;
-  var MAX_BACKUP_CHARS = 16 * 1024 * 1024; // larger than any data block an export can hold
 
   function storage() {
     try {
@@ -1309,6 +1312,17 @@
       if (s) s.removeItem(key);
     } catch (e) { /* nothing to do: the app works without storage */ }
   }
+
+  function storageKeys() {
+    var keys = [];
+    try {
+      var s = storage();
+      for (var i = 0; s && i < s.length; i++) keys.push(s.key(i));
+    } catch (e) { /* blocked: no keys */ }
+    return keys;
+  }
+
+  var storageAdapter = { get: storageGet, set: storageSet, remove: storageRemove, keys: storageKeys };
 
   function isObject(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1373,8 +1387,18 @@
       if (sa.pristine === null) {
         setBanner("error", "This browser can’t make a copy of the page, so Save is not available.");
       }
-      sa.key = window.IdeamapStore.backupKey(state.store.slug, sa.blockText);
-      offerBackup();
+      if (!sa.canSave) return;
+      sa.book = window.IdeamapStore.createBackupBook({
+        storage: storageAdapter,
+        base: window.IdeamapStore.backupKey(state.store.slug, sa.blockText),
+        slug: state.store.slug,
+        embedded: sa.embedded,
+        current: function () { return unsavedAnywhere() ? backupNodes() : null; }
+      });
+      sa.book.load().ignored.forEach(function (bad) { // unusable copies are left alone, never fatal
+        if (window.console) console.warn("ideamap: ignoring an unusable backup " + bad.key + " (" + bad.reason + ")");
+      });
+      showOffer();
     }, function (e) {
       setBanner("error", listErrorText(e));
     });
@@ -1396,42 +1420,38 @@
 
   // -- backup --
 
-  /** If this browser kept a backup of this very file that differs from it, offer it back. */
-  function offerBackup() {
-    var text = storageGet(sa.key);
-    if (text === null) return;
-    var nodes;
-    try {
-      if (text.length > MAX_BACKUP_CHARS) throw new Error("too large");
-      var data = JSON.parse(text);
-      if (!isObject(data) || data.format !== 1 || data.slug !== state.store.slug) throw new Error("not a backup of this file");
-      nodes = window.IdeamapStore.normalizeNodes(data.nodes);
-    } catch (e) { // unusable: ignored (the next change overwrites it), never fatal
-      if (window.console) console.warn("ideamap: ignoring an unusable backup (" + ((e && e.message) || e) + ")");
+  /** The banner for the newest kept copy still unanswered (the others come next), or none. */
+  function showOffer() {
+    var offers = sa.book ? sa.book.offers() : [];
+    if (!offers.length) {
+      setBanner("backup", null);
       return;
     }
-    var slug = state.store.slug;
-    if (Model.dataBlockText(slug, nodes) === Model.dataBlockText(slug, sa.embedded)) {
-      storageRemove(sa.key); // the file already holds exactly this
-      return;
-    }
-    sa.offer = { key: sa.key, nodes: nodes };
-    setBanner("backup", "This browser kept changes to this file from an earlier visit.",
-      "They may already be in a copy you saved. Restore puts them back here; Discard deletes the kept copy.", [
-        { id: "backup-restore", label: "Restore", title: "Show the kept changes (then Save to keep them)", onClick: restoreBackup },
-        { id: "backup-discard", label: "Discard", title: "Delete the kept changes", onClick: discardBackup }
+    var first = offers[0];
+    var more = offers.length - 1;
+    var when = first.saved === null ? "an earlier visit" : new Date(first.saved).toLocaleString();
+    setBanner("backup", "This browser kept changes to this file from " + when + "." +
+      (more ? " (" + more + " older kept " + (more === 1 ? "copy" : "copies") + " after this one.)" : ""),
+      "They may already be in a copy you saved. Restore puts them back here; Discard deletes this kept copy." +
+      (more ? " Then the next one is offered." : ""), [
+        { id: "backup-restore", label: "Restore", title: "Show these kept changes (then Save to keep them)",
+          onClick: function () { restoreBackup(first.key); } },
+        { id: "backup-discard", label: "Discard", title: "Delete this kept copy",
+          onClick: function () { discardBackup(first.key); } }
       ]);
   }
 
-  async function restoreBackup() {
-    var offer = sa.offer;
-    if (!offer) return;
+  function isOffered(key) {
+    return !!sa.book && sa.book.offers().some(function (o) { return o.key === key; });
+  }
+
+  async function restoreBackup(key) {
+    if (!isOffered(key)) return;
     if (unsavedAnywhere() &&
       !window.confirm("Restoring replaces the changes you made since opening this file. Restore anyway?")) return;
     while (ed.inflight) await ed.inflight;
-    if (sa.offer !== offer) return;
-    sa.offer = null;
-    setBanner("backup", null);
+    var nodes = isOffered(key) ? sa.book.take(key) : null;
+    if (!nodes) return;
     // The user chose the kept version: the editor drops its own text and follows the restored ideas.
     if (ed.id !== null) {
       if (ed.gone) {
@@ -1444,23 +1464,24 @@
         fillFields(ed.base);
       }
     }
-    await runWrite(function () { state.store.replaceAll(offer.nodes); });
+    await runWrite(function () { state.store.replaceAll(nodes); });
     applyList(await state.store.list());
-    if (offer.key !== sa.key) storageRemove(offer.key); // (a save happened meanwhile) now backed up under sa.key
+    clearTimeout(sa.timer);
+    sa.timer = null;
+    // the restored copy moves into this page's own backup; its old key goes only once that worked
+    reportBackup(sa.book.restored(key));
+    showOffer();
     showSaveState();
   }
 
-  function discardBackup() {
-    var offer = sa.offer;
-    if (!offer) return;
-    sa.offer = null;
-    storageRemove(offer.key);
-    setBanner("backup", null);
-    scheduleBackup(); // what was changed meanwhile is backed up from now on
+  function discardBackup(key) {
+    if (!isOffered(key)) return;
+    sa.book.discard(key); // with no offer left, this page's copy moves back to the base key
+    showOffer();
   }
 
   function scheduleBackup() {
-    if (!sa.key) return;
+    if (!sa.book) return;
     clearTimeout(sa.timer);
     sa.timer = setTimeout(writeBackup, BACKUP_MS);
   }
@@ -1487,13 +1508,13 @@
   function writeBackup() {
     clearTimeout(sa.timer);
     sa.timer = null;
-    if (!sa.key || !sa.canSave) return;
-    if (sa.offer && sa.offer.key === sa.key) return; // an offered backup is never overwritten before it is answered
-    if (!unsavedAnywhere()) {
-      storageRemove(sa.key);
-      return;
-    }
-    if (storageSet(sa.key, Model.dataBlockText(state.store.slug, backupNodes()))) {
+    if (!sa.book) return;
+    reportBackup(sa.book.write()); // removes this page's copy when nothing is unsaved
+  }
+
+  /** A backup that could not be written (storage blocked or full) is said once, never silently. */
+  function reportBackup(ok) {
+    if (ok) {
       setBanner("nobackup", null);
     } else if (!sa.noBackupDismissed) {
       setBanner("nobackup", "This browser can’t keep a backup of your changes. Save the file to keep them.", "", [
@@ -1580,16 +1601,19 @@
 
   /**
    * After a save: what was saved is clean, and backups follow the new file (the key of its data
-   * block), so edits made after this are found when the saved file is reopened. The old backup is
-   * deleted when the file was written in place; a download cannot be confirmed (it may have been
-   * cancelled), so the copy kept for the old file stays and is offered if that file is reopened.
+   * block), so edits made after this are found when the saved file is reopened. This page's own
+   * old copy is deleted when the file was written in place (the file holds it); a download cannot
+   * be confirmed (it may have been cancelled), so that copy stays and is offered if the old file is
+   * reopened. Copies still offered in the banner are other versions, not in the file: they stay.
    */
   function savedFile(snap, inPlace) {
-    var oldKey = sa.key;
-    sa.key = window.IdeamapStore.backupKey(state.store.slug, snap.blockText);
     state.store.markClean(snap.version); // stays dirty if something changed after the snapshot
-    if (inPlace && oldKey !== sa.key && !(sa.offer && sa.offer.key === oldKey)) storageRemove(oldKey);
-    writeBackup(); // under the new key: removed when nothing is unsaved, else what came after
+    clearTimeout(sa.timer);
+    sa.timer = null;
+    if (sa.book) {
+      // under the new key: removed when nothing is unsaved, else what came after the snapshot
+      reportBackup(sa.book.rebase(window.IdeamapStore.backupKey(state.store.slug, snap.blockText), inPlace));
+    }
     setBanner("editor", null);
   }
 
@@ -1604,7 +1628,10 @@
       editor: function () {
         return { id: ed.id, dirty: isDirty(), saving: !!ed.inflight, conflict: !!ed.conflict, gone: ed.gone };
       },
-      backupKey: function () { return sa.key; },
+      backupKey: function () { return sa.book ? sa.book.ownKey() : null; },
+      backupOffers: function () {
+        return sa.book ? sa.book.offers().map(function (o) { return { key: o.key, saved: o.saved }; }) : [];
+      },
       forceDownload: false
     };
   }

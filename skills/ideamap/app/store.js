@@ -369,6 +369,165 @@
     return "ideamap:" + slug + ":" + djb2(blockText);
   }
 
+  /* ===== backups of a shared file (standalone mode) ===== */
+
+  var MAX_BACKUP_CHARS = 16 * 1024 * 1024; // larger than any data block an export can hold
+
+  /** What a backup stores: the data block's shape plus `saved` (ms since 1970). */
+  function backupText(slug, nodes, savedMs) {
+    return JSON.stringify({
+      format: 1,
+      slug: slug,
+      saved: savedMs,
+      nodes: nodes.map(function (n) {
+        return { id: n.id, fields: n.fields, details: n.details, notes: n.notes };
+      })
+    });
+  }
+
+  /** -> {nodes, saved: ms|null}; throws for anything that is not a usable backup of `slug`. */
+  function parseBackup(text, slug) {
+    if (typeof text !== "string" || text.length > MAX_BACKUP_CHARS) throw new Error("too large");
+    var data = JSON.parse(text);
+    if (!isPlainObject(data) || data.format !== 1 || data.slug !== slug) throw new Error("not a backup of this file");
+    var saved = typeof data.saved === "number" && isFinite(data.saved) ? data.saved : null; // older backups have none
+    return { nodes: normalizeNodes(data.nodes), saved: saved };
+  }
+
+  /** The keys that hold copies for a file: its base key and "<base>:<anything>" siblings. */
+  function isBackupKey(key, base) {
+    return key === base || (typeof key === "string" && key.indexOf(base + ":") === 0);
+  }
+
+  function defaultNewKey(base) {
+    return base + ":" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  }
+
+  /**
+   * The backups of one shared file. No copy is ever overwritten or dropped silently:
+   *  - Every stored copy that differs from the file is an offer (newest first); a copy equal to
+   *    the file is removed (the file holds it), an unusable one is left alone and ignored.
+   *  - This page writes its own backup to one key: the base key, or, while an offered copy sits
+   *    there, a fresh "<base>:<id>" session key, so its edits are backed up while offers wait.
+   *  - Discard deletes one offered copy; restore takes one (its content moves into this page's own
+   *    key once that is written). When no offer is left, the page's copy moves back to the base key.
+   *  - rebase() follows a save: backups go to the saved file's key; `removeOld` (a save confirmed on
+   *    disk) deletes the page's own old copy, which the saved file now holds. Offers are kept.
+   * `storage` is {get, set -> bool, remove, keys} and must never throw; `current()` -> the nodes
+   * to back up, or null when nothing is unsaved.
+   */
+  function createBackupBook(opts) {
+    var storage = opts.storage;
+    var slug = opts.slug;
+    var base = opts.base;
+    var own = base;
+    var offers = [];
+    var now = opts.now || Date.now;
+    var newKey = opts.newKey || defaultNewKey;
+
+    function offered(key) {
+      return offers.some(function (o) { return o.key === key; });
+    }
+
+    function text(nodes) {
+      return backupText(slug, nodes, now());
+    }
+
+    /** Back to the base key once nothing is offered any more (unless that write fails). */
+    function settle() {
+      if (offers.length || own === base) return;
+      var nodes = opts.current();
+      if (nodes === null) {
+        storage.remove(own);
+        own = base;
+      } else if (storage.set(base, text(nodes))) {
+        storage.remove(own);
+        own = base;
+      }
+    }
+
+    var book = {
+      load: function () {
+        var embedded = Model.dataBlockText(slug, opts.embedded);
+        var ignored = [];
+        offers = [];
+        storage.keys().filter(function (key) { return isBackupKey(key, base); }).forEach(function (key) {
+          var copy;
+          try {
+            copy = parseBackup(storage.get(key), slug);
+          } catch (e) {
+            ignored.push({ key: key, reason: (e && e.message) || String(e) });
+            return;
+          }
+          if (Model.dataBlockText(slug, copy.nodes) === embedded) storage.remove(key);
+          else offers.push({ key: key, saved: copy.saved, nodes: copy.nodes });
+        });
+        offers.sort(function (a, b) {
+          var ta = a.saved === null ? -1 : a.saved;
+          var tb = b.saved === null ? -1 : b.saved;
+          return tb - ta || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+        });
+        return { ignored: ignored };
+      },
+
+      offers: function () {
+        return offers.map(function (o) { return { key: o.key, saved: o.saved, nodes: o.nodes }; });
+      },
+
+      ownKey: function () { return own; },
+
+      /** Back up current() to this page's key (removed when nothing is unsaved). -> false if storage failed. */
+      write: function () {
+        // an offered copy is never overwritten, and a new session key never lands on a stored copy
+        for (var tries = 0; offered(own) && tries < 1000; tries++) {
+          var candidate = newKey(base);
+          if (!offered(candidate) && storage.get(candidate) === null) own = candidate;
+        }
+        if (offered(own)) return false;
+        var nodes = opts.current();
+        if (nodes === null) {
+          storage.remove(own);
+          return true;
+        }
+        return storage.set(own, text(nodes));
+      },
+
+      discard: function (key) {
+        offers = offers.filter(function (o) { return o.key !== key; });
+        storage.remove(key);
+        settle();
+      },
+
+      /** The offered copy `key`, no longer offered; call restored(key) once the page shows it. */
+      take: function (key) {
+        var found = null;
+        offers = offers.filter(function (o) {
+          if (o.key !== key) return true;
+          found = o.nodes;
+          return false;
+        });
+        return found;
+      },
+
+      /** -> whether the restored copy is now safe in this page's own key (then its old key is gone). */
+      restored: function (key) {
+        var ok = book.write();
+        if (ok && key !== own) storage.remove(key);
+        settle();
+        return ok;
+      },
+
+      rebase: function (newBase, removeOld) {
+        var old = own;
+        base = newBase;
+        own = newBase;
+        if (removeOld && old !== own && !offered(old)) storage.remove(old);
+        return book.write();
+      }
+    };
+    return book;
+  }
+
   /**
    * The page to save (browser only): a copy of `doc` with #app emptied, anything the app marked
    * data-transient removed and the data block holding `nodes`. The block is found through the DOM,
@@ -393,6 +552,10 @@
     mergeNode: mergeNode,
     djb2: djb2,
     backupKey: backupKey,
+    backupText: backupText,
+    parseBackup: parseBackup,
+    isBackupKey: isBackupKey,
+    createBackupBook: createBackupBook,
     buildSavedHtml: buildSavedHtml
   };
 }));
