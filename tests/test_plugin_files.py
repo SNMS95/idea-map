@@ -196,6 +196,10 @@ class SkillTests(unittest.TestCase):
         self.assertRegex(rules, r"(?i)never write over an existing")
         self.assertRegex(rules, r"(?i)never delete")
         self.assertRegex(rules, r"(?is)details.*line.*`## Notes`")
+        # the true consequence: the parser splits there, so Claude's text would become the user's notes
+        self.assertIn("everything below it becomes the user's notes", rules)
+        self.assertIn("refuses to save such details", rules)  # the app's reaction, for a node it is asked to save
+        self.assertNotIn("rejects such a node", rules)
         self.assertRegex(rules, r"(?i)re-?read")  # after a failed Edit
         for word in ("hook", "changes", "authoritative"):
             self.assertIn(word, s["App edits"])

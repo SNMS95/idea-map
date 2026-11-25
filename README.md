@@ -71,13 +71,14 @@ python3 skills/ideamap/app/ideamap.py import my-topic.html          # turn an ex
 
 ## Sharing
 
-`export` writes one file, `<folder name>.html`, in the current directory. It holds the app and every idea, so there is nothing else to send. It refuses to replace an existing file unless you pass `--overwrite`, because a copy saved from a browser may hold edits that the folder does not have.
+`export` writes one file, `<slug>.html`, in the current directory. The slug is the folder name in lowercase letters, digits and hyphens (a folder named `My Ideas` gives `my-ideas.html`). It holds the app and every idea, so there is nothing else to send. It refuses to replace an existing file unless you pass `--overwrite`, because a copy saved from a browser may hold edits that the folder does not have.
 
 Recipients open the file in any browser. No server, install or network is needed.
 
 - Edits are kept in memory, with an "unsaved changes" indicator and a warning before the page is closed.
 - They are also backed up in the browser's local storage; reopening the same file offers to restore them. Two tabs with the same file share one backup.
 - **Save** writes a new copy of the file with the edits embedded. In Chrome and Edge the first Save opens a file dialog and later Saves write into that file, in place; in Safari and Firefox it downloads a new `.html` file.
+- Each Save by download leaves the backup of the file you opened in the browser's local storage (it is offered again if you reopen that file), and pages opened from disk (`file://`) share that storage. When it is full the page says it can't keep a backup; clearing the site data for local files removes the old ones.
 
 To continue with Claude, or to get plain files again, run `import` on the file. `import` never merges: it refuses a folder that already holds any `.md` file unless you pass `--overwrite`, which replaces the idea files (`<id>.md`) in that folder with the ones from the file and leaves other files (a `Readme.md`, the `.ideamap-*` files) alone. Nothing is changed unless the whole file is valid.
 
@@ -128,4 +129,5 @@ The JS tests need Node.js. Write `tests/js/*.test.js` as a glob: passing the bar
 - Two independently edited copies of a brainstorm cannot be merged: `import` refuses or replaces, it never combines.
 - `serve` and `stop` work on macOS and Linux; Windows is not supported for the local server. A shared `.html` file works everywhere.
 - The hook only reports edits for folders directly under `./brainstorms/` that are named like a slug (not `brainstorms/a/b`, not `brainstorms/My Ideas`, not another path). Elsewhere Claude has to run `changes <folder>` itself. The folder name is shown to Claude, so the hook skips any other name.
+- Not yet verified: Safari and Firefox behaviour, an interactive (non-print) Claude Code session, the browser tab that the first `serve` opens, and installing from a marketplace on GitHub. The headless runs and Chrome have been exercised.
 - Moving a branch by drag and drop, and links between branches, are not in v1. To move a branch, change the `parent` line of its top idea.

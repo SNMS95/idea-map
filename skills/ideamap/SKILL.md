@@ -86,7 +86,7 @@ These protect text the user types in the app.
 - Never touch the `## Notes` section or anything below it.
 - Never delete a node file. To drop an idea, set `status: rejected`; the user can delete in the app.
 - Keep `title` and `summary` single-line. Never change an `id` or a file name. Set `parent` only to an existing id.
-- The details (the text above `## Notes`) must never contain a line that is exactly `## Notes`: it would start the notes section, and the app rejects such a node.
+- The details (the text above `## Notes`) must never contain a line that is exactly `## Notes`: it starts the Notes section, so everything below it becomes the user's notes (and the app refuses to save such details).
 - Create no other files in the brainstorm folder and never edit the `.ideamap-*` files there.
 
 ## App edits
