@@ -1,24 +1,34 @@
 """Activity log: one jsonl line per write the app makes, so edits made in the browser can be told apart from the user's own."""
 import json
-import re
+import os
 from pathlib import Path
 from typing import List, Optional
 
+from ideamap_lib import safeio
 from ideamap_lib.nodes import SLUG_RE, now_iso
 
 LOG_NAME = ".ideamap-log"
 SEEN_NAME = ".ideamap-seen"  # the byte offset in the log that `changes` has already reported
-ACTION_RE = re.compile(r"[a-z]+\Z")
+ACTIONS = ("created", "updated", "deleted")  # the only actions that are ever printed
+MAX_ID_LEN = 64  # longer ids are dropped: ideamap's own are at most 48 characters
+MAX_PRINTED = 50  # entries printed per folder and run; the rest is only counted
+MAX_OFFSET_BYTES = 64  # a stored offset is a short number
 
 
 def log_event(folder: Path, action: str, node_id: str) -> None:
     """Append ``{"time", "action", "id"}`` to ``<folder>/.ideamap-log``.
 
-    `action` is ``created``, ``updated`` or ``deleted``.
+    `action` is ``created``, ``updated`` or ``deleted``. The log is best-effort and the folder may
+    come from a cloned repository: when ``.ideamap-log`` is a symlink or not a regular file nothing
+    is written (never through the link), and no error is raised for it.
     """
-    line = json.dumps({"time": now_iso(), "action": action, "id": node_id})
-    with open(str(Path(folder) / LOG_NAME), "a", encoding="utf-8") as log:
-        log.write(line + "\n")
+    line = (json.dumps({"time": now_iso(), "action": action, "id": node_id}) + "\n").encode("utf-8")
+    try:
+        fd = safeio.open_regular(Path(folder) / LOG_NAME, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    except safeio.UnsafeFileError:
+        return
+    with os.fdopen(fd, "ab") as log:
+        log.write(line)
 
 
 def pending_changes(folder: Path) -> List[dict]:
@@ -26,25 +36,25 @@ def pending_changes(folder: Path) -> List[dict]:
 
     Runs on every prompt (the plugin hook), so it must never fail: a missing folder or log gives
     ``[]``, unreadable or corrupt lines are skipped, and a log that shrank is read from the top.
+    The folder may come from a cloned repository, so neither file is read or written through a
+    symlink: a log that is one (or is not a regular file) has no entries, a seen file that is one
+    counts as missing and is then replaced by a real file (`safeio`).
     """
     folder = Path(folder)
     log_path, seen_path = folder / LOG_NAME, folder / SEEN_NAME
     try:
-        size = log_path.stat().st_size
-    except OSError:
-        return []
-    stored = _read_offset(seen_path)
-    offset = stored if stored is not None and 0 <= stored <= size else 0  # beyond the end: the log was replaced
-    try:
-        with open(str(log_path), "rb") as log:
+        with os.fdopen(safeio.open_regular(log_path, os.O_RDONLY), "rb") as log:
+            size = os.fstat(log.fileno()).st_size
+            stored = _read_offset(seen_path)
+            offset = stored if stored is not None and 0 <= stored <= size else 0  # beyond the end: the log was replaced
             log.seek(offset)
             data = log.read(size - offset)
-    except OSError:
+    except OSError:  # missing, a symlink, a pipe, unreadable
         return []
     data = data[: data.rfind(b"\n") + 1]  # a line still being written is picked up next time
     if offset + len(data) != stored:
         try:
-            seen_path.write_text(str(offset + len(data)), encoding="utf-8")
+            safeio.write_atomically(seen_path, str(offset + len(data)).encode("ascii"))
         except OSError:
             pass  # read-only folder: the same entries are reported again next time, which beats crashing
     return [entry for entry in map(_parse_entry, data.split(b"\n")) if entry is not None]
@@ -52,16 +62,18 @@ def pending_changes(folder: Path) -> List[dict]:
 
 def _read_offset(seen_path: Path) -> Optional[int]:
     try:
-        return int(seen_path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):  # missing, unreadable, not a number
+        raw = safeio.read_regular(seen_path, MAX_OFFSET_BYTES + 1)
+        return int(raw.decode("utf-8").strip()) if len(raw) <= MAX_OFFSET_BYTES else None
+    except (OSError, ValueError):  # missing, a symlink, unreadable, not a number
         return None
 
 
 def _parse_entry(raw: bytes) -> Optional[dict]:
     """The log entry in one line, or None when the line is not a well-formed entry.
 
-    The action and id end up in text that Claude reads, so anything but a plain word and a
-    valid node id (no newlines, no path separators) is treated as corrupt.
+    The action and id end up in text that Claude reads, so anything but one of `ACTIONS` and a
+    valid node id (no newlines, no path separators, at most `MAX_ID_LEN` characters) is treated as
+    corrupt: a planted log can otherwise print readable sentences as hyphenated "ids".
     """
     try:
         entry = json.loads(raw.decode("utf-8"))
@@ -70,7 +82,7 @@ def _parse_entry(raw: bytes) -> Optional[dict]:
     if not isinstance(entry, dict):
         return None
     action, node_id = entry.get("action"), entry.get("id")
-    if not (isinstance(action, str) and ACTION_RE.match(action) and isinstance(node_id, str) and SLUG_RE.match(node_id)):
+    if not (action in ACTIONS and isinstance(node_id, str) and len(node_id) <= MAX_ID_LEN and SLUG_RE.match(node_id)):
         return None
     return entry
 
@@ -88,14 +100,18 @@ def printable_path(path: Path) -> str:
 def format_changes(folder: Path, entries: List[dict]) -> str:
     """The text the hook shows Claude: a header, then one ``- <action> <path>`` line per change.
 
-    Consecutive entries with the same action and id are listed once. The only text taken from the
-    disk besides the (sanitized) action and id is the folder's path, shown through `printable_path`.
+    Consecutive entries with the same action and id are listed once, and at most `MAX_PRINTED`
+    lines are printed: a last line ``- …and <N> more`` counts the rest. The only text taken from
+    the disk besides the (sanitized) action and id is the folder's path, shown through `printable_path`.
     """
-    lines = ["ideamap: edits made in the app since your last turn (%s):" % printable_path(folder)]
+    lines = []
     previous = None
     for entry in entries:
         key = (entry["action"], entry["id"])
         if key != previous:
             lines.append("- %s %s" % (key[0], printable_path(Path(folder) / (key[1] + ".md"))))
         previous = key
-    return "\n".join(lines)
+    if len(lines) > MAX_PRINTED:
+        lines[MAX_PRINTED:] = ["- \u2026and %d more" % (len(lines) - MAX_PRINTED)]
+    header = "ideamap: edits made in the app since your last turn (%s):" % printable_path(folder)
+    return "\n".join([header] + lines)

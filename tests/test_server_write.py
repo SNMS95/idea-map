@@ -10,7 +10,7 @@ from unittest import mock
 from urllib.parse import urlsplit
 
 from ideamap_lib.activity import log_event
-from tests.helpers import make_basic, req, serving, write_node
+from tests.helpers import make_basic, req, serving, symlink_or_skip, write_node
 
 HAND_WRITTEN = """\
 ---
@@ -481,6 +481,68 @@ class ConcurrencyTests(WriteApiTestCase):
         self.assertEqual((status, resp), (500, {"error": "internal error"}))
         status, _ = req(self.base, "POST", "/api/nodes", body)  # would hang if the lock were still held
         self.assertEqual(status, 201)
+
+
+VICTIM_BYTES = b"precious user data\n"
+
+
+class SymlinkedLogTests(WriteApiTestCase):
+    """The activity log is best-effort: a planted `.ideamap-log` symlink or pipe is never written through, and no request fails."""
+
+    def setUp(self):
+        super().setUp()
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.victim = Path(outside.name) / "victim.txt"
+        self.victim.write_bytes(VICTIM_BYTES)
+        self.link = self.folder / ".ideamap-log"
+
+    def test_log_event_does_not_append_through_a_symlink(self):
+        symlink_or_skip(self.victim, self.link)
+        log_event(self.folder, "updated", "o1")  # no exception: logging is best-effort
+        self.assertEqual(self.victim.read_bytes(), VICTIM_BYTES)
+        self.assertTrue(self.link.is_symlink())
+
+    def test_log_event_does_not_create_the_target_of_a_dangling_symlink(self):
+        self.victim.unlink()
+        symlink_or_skip(self.victim, self.link)
+        log_event(self.folder, "created", "o9")
+        self.assertFalse(self.victim.exists())
+
+    def test_log_event_skips_a_directory_in_the_way(self):
+        self.link.mkdir()
+        log_event(self.folder, "updated", "o1")
+        self.assertEqual(list(self.link.iterdir()), [])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_log_event_does_not_block_on_a_named_pipe(self):
+        os.mkfifo(str(self.link))
+        worker = threading.Thread(target=log_event, args=(self.folder, "updated", "o1"), daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "log_event blocked opening a named pipe")
+
+    def test_put_post_and_delete_still_succeed_when_the_log_is_a_symlink(self):
+        symlink_or_skip(self.victim, self.link)
+        node = self.get_node("o1")
+        status, saved = req(self.base, "PUT", "/api/nodes/o1", {"mtime": node["mtime"], "fields": {"summary": "x"}})
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["fields"]["summary"], "x")
+        status, created = req(self.base, "POST", "/api/nodes", {"parent": "q1", "kind": "option", "title": "New one"})
+        self.assertEqual(status, 201)
+        status, deleted = req(self.base, "DELETE", "/api/nodes/o2")
+        self.assertEqual(status, 200)
+        self.assertEqual(deleted, {"deleted": ["o2"]})
+        self.assertEqual(self.victim.read_bytes(), VICTIM_BYTES)
+        self.assertIn(created["id"], [p.stem for p in self.folder.glob("*.md")])  # the writes themselves went through
+        self.assertFalse(self.path("o2").exists())
+
+    def test_put_still_logs_normally_next_to_nothing_planted(self):
+        node = self.get_node("o1")
+        status, _ = req(self.base, "PUT", "/api/nodes/o1", {"mtime": node["mtime"], "fields": {"summary": "y"}})
+        self.assertEqual(status, 200)
+        self.assertEqual([(e["action"], e["id"]) for e in self.log()], [("updated", "o1")])
+        self.assertFalse(self.link.is_symlink())
 
 
 class ActivityLogTests(unittest.TestCase):

@@ -8,8 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ideamap_lib.activity import log_event
+from ideamap_lib.activity import LOG_NAME, SEEN_NAME, log_event
 from ideamap_lib.nodes import KINDS, ROOT_ID, STATUSES, parse_node
+from tests.helpers import symlink_or_skip
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "skills" / "ideamap" / "app" / "ideamap.py"
@@ -64,11 +65,13 @@ def split_sections(text):
     return {h: "\n".join(lines) for h, lines in sections.items()}
 
 
-def run_hook(cwd):
+def run_hook(cwd, timeout=60):
     """Run the hooks.json command through the shell, with ${CLAUDE_PLUGIN_ROOT} replaced by the repo root."""
     command = load_json(HOOKS_JSON)["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
     command = command.replace("${CLAUDE_PLUGIN_ROOT}", str(REPO))
-    return subprocess.run(command, shell=True, cwd=str(cwd), capture_output=True, text=True, timeout=60)
+    return subprocess.run(
+        command, shell=True, cwd=str(cwd), capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
+    )
 
 
 def help_text(subcommand):
@@ -152,6 +155,98 @@ class HookInjectionTests(unittest.TestCase):
             self.assertEqual(both.stdout.count("\n"), 2)
             self.assertIn("- updated brainstorms/good/o1.md", both.stdout)
             self.assertNotIn("IMPORTANT", both.stdout)
+
+
+class HookSymlinkTests(unittest.TestCase):
+    """The hook runs on every prompt in whatever repository is open, a just-cloned hostile one included.
+
+    A symlink planted in the repository must never make it write outside the project (or read from there).
+    """
+
+    VICTIM = b"[core]\n\trepositoryformatversion = 0\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name).resolve()
+        (self.cwd / ".git").mkdir()
+        self.victim = self.cwd / ".git" / "config"
+        self.victim.write_bytes(self.VICTIM)
+        self.folder = self.cwd / "brainstorms" / "ok"
+        self.folder.mkdir(parents=True)
+
+    def assert_silent(self, result):
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_a_seen_file_linked_to_a_file_in_the_repo_is_replaced_and_the_target_is_untouched(self):
+        log_event(self.folder, "updated", "o1")
+        log_event(self.folder, "created", "o2")
+        symlink_or_skip(os.path.join("..", "..", ".git", "config"), self.folder / SEEN_NAME)
+        first = run_hook(self.cwd)
+        self.assertEqual((first.returncode, first.stderr), (0, ""))
+        self.assertEqual(
+            first.stdout.splitlines()[1:], ["- updated brainstorms/ok/o1.md", "- created brainstorms/ok/o2.md"]
+        )
+        self.assertEqual(self.victim.read_bytes(), self.VICTIM)  # it used to become the number 130
+        seen = self.folder / SEEN_NAME
+        self.assertFalse(seen.is_symlink())
+        self.assertTrue(seen.is_file())
+        self.assert_silent(run_hook(self.cwd))
+        self.assertEqual(self.victim.read_bytes(), self.VICTIM)
+
+    def test_a_seen_file_linked_to_a_file_outside_the_repo_is_not_written(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / "victim.txt"
+        target.write_bytes(b"42")
+        log_event(self.folder, "updated", "o1")
+        symlink_or_skip(target, self.folder / SEEN_NAME)
+        self.assertIn("- updated brainstorms/ok/o1.md", run_hook(self.cwd).stdout)
+        self.assertEqual(target.read_bytes(), b"42")
+
+    def test_a_log_that_is_a_symlink_is_neither_read_nor_written(self):
+        elsewhere = self.cwd / "elsewhere"
+        elsewhere.mkdir()
+        log_event(elsewhere, "updated", "o1")
+        symlink_or_skip(elsewhere / LOG_NAME, self.folder / LOG_NAME)
+        self.assert_silent(run_hook(self.cwd))
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), [LOG_NAME])
+        self.assertFalse((elsewhere / SEEN_NAME).exists())
+        victim_log = self.cwd / ".git" / "HEAD"
+        victim_log.write_bytes(self.VICTIM)
+        (self.folder / LOG_NAME).unlink()
+        symlink_or_skip(victim_log, self.folder / LOG_NAME)
+        self.assert_silent(run_hook(self.cwd))
+        self.assertEqual(victim_log.read_bytes(), self.VICTIM)
+        self.assertFalse((self.folder / SEEN_NAME).exists())
+
+    def test_a_slug_named_folder_that_is_a_symlink_is_skipped_and_its_target_gets_nothing(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        log_event(Path(outside.name), "updated", "o1")
+        symlink_or_skip(outside.name, self.cwd / "brainstorms" / "linked")
+        self.assert_silent(run_hook(self.cwd))
+        self.assertEqual([p.name for p in Path(outside.name).iterdir()], [LOG_NAME])
+
+    def test_a_brainstorms_dir_that_is_a_symlink_is_silent_and_its_target_gets_nothing(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (Path(outside.name) / "x").mkdir()
+        log_event(Path(outside.name) / "x", "updated", "o1")
+        os.rmdir(str(self.folder))
+        os.rmdir(str(self.cwd / "brainstorms"))
+        symlink_or_skip(outside.name, self.cwd / "brainstorms")
+        self.assert_silent(run_hook(self.cwd))
+        self.assertEqual([p.name for p in (Path(outside.name) / "x").iterdir()], [LOG_NAME])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_named_pipe_as_the_log_does_not_hang_the_hook(self):
+        os.mkfifo(str(self.folder / LOG_NAME))
+        try:
+            result = run_hook(self.cwd, timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("the hook hung on a named pipe")
+        self.assert_silent(result)
 
 
 class SkillTests(unittest.TestCase):

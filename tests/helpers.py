@@ -1,7 +1,9 @@
 import http.client
 import io
 import json
+import os
 import threading
+import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -50,6 +52,14 @@ def make_basic(tmp: Path) -> Path:
     write_node(tmp, "o1", parent="q1", created="2026-01-01T00:00:02")
     write_node(tmp, "o2", parent="q1", created="2026-01-01T00:00:03")
     return Path(tmp)
+
+
+def symlink_or_skip(target: Any, link: Any) -> None:
+    """Make `link` a symlink to `target` (a file or a folder); skip the test where symlinks cannot be made."""
+    try:
+        os.symlink(str(target), str(link))
+    except (OSError, NotImplementedError, AttributeError):
+        raise unittest.SkipTest("this platform cannot create symlinks")
 
 
 def run_main(argv: List[str]) -> Tuple[int, str, str]:

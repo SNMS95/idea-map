@@ -15,6 +15,7 @@ import webbrowser
 from pathlib import Path
 from typing import Optional
 
+from ideamap_lib import safeio
 from ideamap_lib.nodes import ROOT_ID, NoRootError
 
 HOST = "127.0.0.1"
@@ -69,11 +70,19 @@ def _pid_alive(pid: int) -> bool:
 def live_server(folder: Path) -> Optional[dict]:
     """``{"pid", "port"}`` of the running server for `folder`, or None.
 
-    A pidfile whose server is gone (or that cannot be read) is stale: it is deleted.
+    A pidfile whose server is gone (or that cannot be read) is stale: it is deleted. One that is a
+    symlink (or not a regular file) is not trusted either, since the folder may come from a cloned
+    repository: it counts as stale, and only the link itself is deleted, never what it points to.
     """
     pidfile = Path(folder) / PIDFILE_NAME
     try:
-        text = pidfile.read_text(encoding="utf-8")
+        text = safeio.read_regular(pidfile, 4096).decode("utf-8", "replace")
+    except safeio.UnsafeFileError:
+        try:
+            pidfile.unlink()
+        except OSError:
+            pass
+        return None
     except OSError:
         return None
     try:
@@ -89,11 +98,12 @@ def live_server(folder: Path) -> Optional[dict]:
 
 
 def _write_pidfile(folder: Path, port: int) -> None:
-    """Write the pidfile for this process in one step, so a reader never sees half of it."""
-    pidfile = folder / PIDFILE_NAME
-    tmp = pidfile.with_name(PIDFILE_NAME + ".tmp")
-    tmp.write_text(json.dumps({"pid": os.getpid(), "port": port}), encoding="utf-8")
-    os.replace(str(tmp), str(pidfile))
+    """Write the pidfile for this process in one step, so a reader never sees half of it.
+
+    Through `safeio.write_atomically`: a new file under a random name, renamed over the pidfile,
+    so a symlink planted at the pidfile name or at a guessable temporary name is never written through.
+    """
+    safeio.write_atomically(folder / PIDFILE_NAME, json.dumps({"pid": os.getpid(), "port": port}).encode("utf-8"))
 
 
 def _url(port: int) -> str:

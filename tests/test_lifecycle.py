@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import contextmanager
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from ideamap_lib import lifecycle
-from tests.helpers import make_basic, req, run_main
+from tests.helpers import make_basic, req, run_main, symlink_or_skip
 
 IDEAMAP_PY = Path(__file__).resolve().parent.parent / "skills" / "ideamap" / "app" / "ideamap.py"
 
@@ -184,6 +185,90 @@ class LiveServerTests(unittest.TestCase):
         write_pidfile(self.folder, os.getpid(), free_port())
         self.assertFalse(lifecycle.stop(self.folder))
         self.assertFalse(self.pidfile.exists())
+
+
+class PidfileSymlinkTests(unittest.TestCase):
+    """`.ideamap-server` lives in a folder that may come from a cloned repository: nothing is written or trusted through a symlink."""
+
+    VICTIM = b"precious user data\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.pidfile = self.folder / ".ideamap-server"
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.victim = Path(outside.name) / "victim.txt"
+        self.victim.write_bytes(self.VICTIM)
+
+    def folder_entries(self):
+        return sorted(p.name for p in self.folder.iterdir())
+
+    def test_write_pidfile_replaces_a_symlink_at_the_pidfile_name_and_leaves_its_target_alone(self):
+        symlink_or_skip(self.victim, self.pidfile)
+        lifecycle._write_pidfile(self.folder, 4242)
+        self.assertEqual(self.victim.read_bytes(), self.VICTIM)
+        self.assertFalse(self.pidfile.is_symlink())
+        self.assertEqual(json.loads(self.pidfile.read_text(encoding="utf-8")), {"pid": os.getpid(), "port": 4242})
+        self.assertEqual(self.folder_entries(), [".ideamap-server"])
+
+    def test_write_pidfile_does_not_write_through_a_symlink_at_the_old_predictable_temp_name(self):
+        symlink_or_skip(self.victim, self.folder / ".ideamap-server.tmp")
+        lifecycle._write_pidfile(self.folder, 4242)
+        self.assertEqual(self.victim.read_bytes(), self.VICTIM)
+        self.assertTrue((self.folder / ".ideamap-server.tmp").is_symlink())  # planted names are left as they were
+        self.assertEqual(json.loads(self.pidfile.read_text(encoding="utf-8"))["port"], 4242)
+
+    def test_write_pidfile_uses_a_new_unpredictable_temp_name_each_time(self):
+        names = []
+        real_replace = os.replace
+
+        def spy(src, dst):
+            names.append(os.path.basename(src))
+            real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=spy):
+            for _ in range(5):
+                lifecycle._write_pidfile(self.folder, 1)
+        self.assertEqual(len(set(names)), 5)
+        for name in names:
+            self.assertTrue(name.startswith(".ideamap-server."), name)
+            self.assertNotEqual(name, ".ideamap-server.tmp")
+
+    def test_write_pidfile_leaves_no_temporary_file_when_it_fails(self):
+        with mock.patch("os.replace", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                lifecycle._write_pidfile(self.folder, 1)
+        self.assertEqual(self.folder_entries(), [])
+
+    def test_live_server_does_not_trust_a_symlinked_pidfile(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            real = self.folder / "real-pidfile"  # a perfectly good pidfile of a running "server", behind a link
+            write_pidfile(self.folder, os.getpid(), listener.getsockname()[1])
+            os.replace(str(self.pidfile), str(real))
+            symlink_or_skip(real, self.pidfile)
+            self.assertIsNone(lifecycle.live_server(self.folder))
+            self.assertFalse(lifecycle.stop(self.folder))
+        self.assertTrue(real.exists())  # what the link pointed to is not touched
+        self.assertFalse(self.pidfile.is_symlink())  # the link itself is treated as a stale pidfile
+
+    def test_live_server_does_not_follow_a_symlinked_pidfile_to_a_victim(self):
+        symlink_or_skip(self.victim, self.pidfile)
+        self.assertIsNone(lifecycle.live_server(self.folder))
+        self.assertEqual(self.victim.read_bytes(), self.VICTIM)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_live_server_does_not_hang_on_a_named_pipe_as_the_pidfile(self):
+        os.mkfifo(str(self.pidfile))
+        result = []
+        worker = threading.Thread(target=lambda: result.append(lifecycle.live_server(self.folder)), daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "live_server blocked on a named pipe")
+        self.assertEqual(result, [None])
 
 
 SLOW_SERVER = """

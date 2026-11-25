@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ideamap: keep a live map of a brainstorm as one Markdown file per idea."""
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -80,27 +81,48 @@ def cmd_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def brainstorm_folders() -> List[Path]:
+    """The ``./brainstorms/<slug>/`` folders the hook looks at, without ever following a symlink.
+
+    The hook runs on every prompt in whatever project is open, a just-cloned one included, where a
+    symlink can lead anywhere: ``./brainstorms`` itself being one makes the result empty, and an
+    entry that is a symlink (to a folder or to anything else) is skipped, as is every entry whose
+    name is not a slug. Only real directories are returned.
+    """
+    if BRAINSTORMS_DIR.is_symlink():
+        return []
+    try:
+        with os.scandir(str(BRAINSTORMS_DIR)) as entries:
+            return sorted(
+                BRAINSTORMS_DIR / entry.name
+                for entry in entries
+                if SLUG_RE.match(entry.name) and entry.is_dir(follow_symlinks=False)
+            )
+    except OSError:  # no ./brainstorms
+        return []
+
+
 def cmd_changes(args: argparse.Namespace) -> int:
     """Print the app edits not reported yet; nothing at all when there are none (this runs on every prompt).
 
-    Without a folder only ``./brainstorms/<slug>/`` is scanned, where ``<slug>`` is a name ideamap itself
-    creates (a-z, 0-9, '-'): the output goes to Claude, and a folder name from a cloned repository is text
-    that must not reach it. An explicit folder is the caller's own choice; its path is printed escaped.
+    Without a folder only ``./brainstorms/<slug>/`` is scanned (see `brainstorm_folders`), where ``<slug>``
+    is a name ideamap itself creates (a-z, 0-9, '-'): the output goes to Claude, and a folder name from a
+    cloned repository is text that must not reach it. An explicit folder is the caller's own choice (it may be
+    a symlink); its path is printed escaped. The log and seen files inside a folder are never followed through
+    a symlink either way (see `ideamap_lib.activity.pending_changes`).
     """
-    if args.folder is not None:
-        folders = [Path(args.folder)]
-    else:
-        try:
-            folders = sorted(p for p in BRAINSTORMS_DIR.iterdir() if SLUG_RE.match(p.name) and p.is_dir())
-        except OSError:  # no ./brainstorms
-            folders = []
+    folders = [Path(args.folder)] if args.folder is not None else brainstorm_folders()
     reports = []
     for folder in folders:
         entries = pending_changes(folder)
         if entries:
             reports.append(format_changes(folder, entries))
     if reports:
-        print("\n".join(reports))
+        text = "\n".join(reports)
+        try:
+            print(text)
+        except UnicodeEncodeError:  # a terminal that cannot show the ellipsis of a long list: never fail the prompt
+            print(text.encode("ascii", "backslashreplace").decode("ascii"))
     return 0
 
 
