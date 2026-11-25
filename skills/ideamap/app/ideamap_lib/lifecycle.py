@@ -25,9 +25,14 @@ IDEAMAP_PY = Path(__file__).resolve().parent.parent / "ideamap.py"
 
 
 def pick_port(start: int = DEFAULT_PORT, host: str = HOST, span: int = 100) -> int:
-    """The first port in ``[start, start + span)`` that can be bound on `host`."""
+    """The first port in ``[start, start + span)`` that can be bound on `host`.
+
+    The probe sets SO_REUSEADDR like the real server does (``allow_reuse_address``): a port that
+    is only in TIME_WAIT after a stop is bindable for the server, so it must not be skipped.
+    """
     for port in range(start, min(start + span, 65536)):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind((host, port))
             except OSError:

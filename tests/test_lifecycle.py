@@ -33,6 +33,20 @@ def free_port():
         return s.getsockname()[1]
 
 
+def port_in_time_wait():
+    """A local port with no listener but a connection in TIME_WAIT: the server side closed first, as an HTTP server does."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        client = socket.create_connection(("127.0.0.1", port), timeout=5)
+        conn, _ = listener.accept()
+        conn.close()  # the active close: this side of the connection ends up in TIME_WAIT
+        client.recv(1)  # sees the end of the stream, then closes too
+        client.close()
+    return port
+
+
 def accepts_connections(port):
     try:
         socket.create_connection(("127.0.0.1", port), timeout=2).close()
@@ -53,6 +67,20 @@ class PickPortTests(unittest.TestCase):
             picked = lifecycle.pick_port(p)
             self.assertNotEqual(picked, p)
             self.assertTrue(p < picked < p + 100)
+
+    def test_pick_port_skips_a_port_with_an_active_listener_even_with_reuseaddr(self):
+        with socket.socket() as listener:  # set up like the real server's socket
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            p = listener.getsockname()[1]
+            self.assertNotEqual(lifecycle.pick_port(p), p)
+            with self.assertRaises(RuntimeError):
+                lifecycle.pick_port(p, span=1)
+
+    def test_pick_port_accepts_a_port_in_time_wait(self):
+        port = port_in_time_wait()  # the real server (SO_REUSEADDR) can bind it, so the probe must say so too
+        self.assertEqual(lifecycle.pick_port(port, span=1), port)
 
     def test_pick_port_returns_a_free_start_port_itself(self):
         p = free_port()
@@ -231,6 +259,16 @@ class ServeTests(unittest.TestCase):
         with mock.patch("ideamap_lib.lifecycle.webbrowser.open") as opened:
             self.assertEqual(lifecycle.serve(self.folder, 0, False, True), url)  # reuse: no second tab
             opened.assert_not_called()
+
+    def test_serve_can_restart_on_the_same_explicit_port_right_after_stop(self):
+        url = lifecycle.serve(self.folder, 0, False, False)
+        port = int(url.rsplit(":", 1)[1].rstrip("/"))
+        self.assertEqual(req(url, "GET", "/api/nodes")[0], 200)  # one served request leaves the port in TIME_WAIT
+        self.assertTrue(lifecycle.stop(self.folder))
+        code, out, err = run_main(["serve", self.folder, "--no-browser", "--port", port])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "http://127.0.0.1:%d/\n" % port)
+        self.assertEqual(lifecycle.live_server(self.folder)["port"], port)
 
     def test_serve_does_not_open_the_browser_when_told_not_to(self):
         with mock.patch("ideamap_lib.lifecycle.webbrowser.open") as opened:
