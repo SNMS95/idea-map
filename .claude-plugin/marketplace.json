@@ -1,0 +1,14 @@
+{
+  "name": "ideamap",
+  "description": "Live idea maps for Claude Code brainstorms.",
+  "owner": {
+    "name": "ideamap contributors"
+  },
+  "plugins": [
+    {
+      "name": "ideamap",
+      "description": "Keeps a live, zoomable, editable map of a Claude brainstorm: one Markdown file per idea, shown as a tree in the browser and shareable as a single HTML file.",
+      "source": "./"
+    }
+  ]
+}

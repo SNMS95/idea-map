@@ -1,0 +1,275 @@
+import getpass
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from ideamap_lib.activity import log_event
+from ideamap_lib.nodes import KINDS, ROOT_ID, STATUSES, parse_node
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "skills" / "ideamap" / "app" / "ideamap.py"
+SKILL = REPO / "skills" / "ideamap" / "SKILL.md"
+README = REPO / "README.md"
+PLUGIN_JSON = REPO / ".claude-plugin" / "plugin.json"
+MARKETPLACE_JSON = REPO / ".claude-plugin" / "marketplace.json"
+HOOKS_JSON = REPO / "hooks" / "hooks.json"
+
+HOOK_COMMAND = 'python3 "${CLAUDE_PLUGIN_ROOT}/skills/ideamap/app/ideamap.py" changes'
+SECTIONS = ["Start", "Open existing", "During the session", "Writing rules", "App edits", "Share", "Chat style"]
+FENCE = "```"
+EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+# a user name that is also an ordinary word would flag every README that says "root" or "user"
+COMMON_WORDS = {"root", "user", "runner", "admin", "ubuntu", "docker", "vsts", "ci", "build", "builder"}
+
+
+def load_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def split_fences(text):
+    """(prose, fenced blocks): `text` without its ``` blocks, and the content of each block."""
+    prose, blocks, current = [], [], None
+    for line in text.split("\n"):
+        if line.strip().startswith(FENCE):
+            if current is None:
+                current = []
+            else:
+                blocks.append("\n".join(current))
+                current = None
+        elif current is None:
+            prose.append(line)
+        else:
+            current.append(line)
+    return "\n".join(prose), blocks
+
+
+def split_sections(text):
+    """{heading: body} for the ``## `` headings outside code blocks, in order."""
+    sections, heading = {}, None
+    in_fence = False
+    for line in text.split("\n"):
+        if line.strip().startswith(FENCE):
+            in_fence = not in_fence
+        match = None if in_fence else re.match(r"## (.+?)\s*$", line)
+        if match:
+            heading = match.group(1)
+            sections[heading] = []
+        elif heading is not None:
+            sections[heading].append(line)
+    return {h: "\n".join(lines) for h, lines in sections.items()}
+
+
+def run_hook(cwd):
+    """Run the hooks.json command through the shell, with ${CLAUDE_PLUGIN_ROOT} replaced by the repo root."""
+    command = load_json(HOOKS_JSON)["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    command = command.replace("${CLAUDE_PLUGIN_ROOT}", str(REPO))
+    return subprocess.run(command, shell=True, cwd=str(cwd), capture_output=True, text=True, timeout=60)
+
+
+def help_text(subcommand):
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), subcommand, "--help"], capture_output=True, text=True, timeout=60
+    )
+    return result.returncode, result.stdout
+
+
+class ManifestTests(unittest.TestCase):
+    def test_manifests_are_valid_json_with_expected_names(self):
+        plugin = load_json(PLUGIN_JSON)
+        self.assertEqual(plugin["name"], "ideamap")
+        self.assertEqual(plugin["version"], "0.1.0")
+        self.assertTrue(plugin["description"].strip())
+        self.assertNotIn("author", plugin)  # no personal details: the field is simply left out
+
+        marketplace = load_json(MARKETPLACE_JSON)
+        self.assertTrue(marketplace["name"].strip())
+        self.assertTrue(marketplace["owner"]["name"].strip())
+        self.assertEqual([p["name"] for p in marketplace["plugins"]], ["ideamap"])
+        self.assertEqual(marketplace["plugins"][0]["source"], "./")
+        self.assertTrue(marketplace["plugins"][0]["description"].strip())
+
+    def test_hooks_json_has_one_user_prompt_submit_command_hook(self):
+        hooks = load_json(HOOKS_JSON)["hooks"]
+        self.assertEqual(list(hooks), ["UserPromptSubmit"])
+        self.assertEqual(len(hooks["UserPromptSubmit"]), 1)
+        self.assertEqual(hooks["UserPromptSubmit"][0]["hooks"], [{"type": "command", "command": HOOK_COMMAND}])
+        self.assertTrue(SCRIPT.is_file())  # the path the command points at
+
+    def test_skill_sits_at_the_default_discovery_location(self):
+        self.assertEqual(SKILL.parent.name, "ideamap")
+        self.assertEqual(SKILL.parent.parent, REPO / "skills")
+
+
+class HookTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name)
+
+    def test_hook_command_runs_silently_in_empty_project(self):
+        result = run_hook(self.cwd)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_hook_command_is_silent_when_brainstorms_have_no_edits(self):
+        (self.cwd / "brainstorms" / "x").mkdir(parents=True)
+        result = run_hook(self.cwd)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_hook_command_reports_app_edits(self):
+        folder = self.cwd / "brainstorms" / "x"
+        folder.mkdir(parents=True)
+        log_event(folder, "updated", "o1")
+        first = run_hook(self.cwd)
+        self.assertEqual((first.returncode, first.stderr), (0, ""))
+        self.assertTrue(first.stdout.startswith("ideamap: edits made in the app since your last turn ("))
+        self.assertIn("brainstorms/x/", first.stdout)
+        self.assertIn("- updated brainstorms/x/o1.md", first.stdout)
+        second = run_hook(self.cwd)
+        self.assertEqual((second.returncode, second.stdout, second.stderr), (0, "", ""))
+
+
+class SkillTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = SKILL.read_text(encoding="utf-8")
+        _, cls.frontmatter, cls.body = cls.text.split("---\n", 2)  # the file starts with '---'
+        cls.sections = split_sections(cls.body)
+
+    def test_skill_has_frontmatter_and_required_rules(self):
+        self.assertTrue(self.text.startswith("---\n"))
+        fields = dict(line.split(": ", 1) for line in self.frontmatter.strip().split("\n"))
+        self.assertEqual(fields["name"], "ideamap")
+        description = fields["description"]
+        self.assertTrue(description.strip())
+        self.assertLessEqual(len(description), 1024)
+        self.assertTrue(description.startswith("Use when"))
+        for trigger in ("idea map", "map this brainstorm"):
+            self.assertIn(trigger, description)
+        for word in ("## Notes", "rejected", "outline", "export", "serve", "changes", "import", "stop"):
+            self.assertIn(word, self.body)
+
+    def test_skill_sections_come_in_the_specified_order(self):
+        self.assertEqual(list(self.sections), SECTIONS)
+
+    def test_each_section_carries_its_rules(self):
+        s = self.sections
+        self.assertIn("brainstorms/<slug>/root.md", s["Start"])
+        self.assertIn("serve", s["Start"])
+        self.assertIn("URL", s["Start"])
+        self.assertIn("stop", s["Start"])
+        self.assertIn("error", s["Start"])  # what to do when serve fails
+        for word in ("import", "outline", "serve", ".html"):
+            self.assertIn(word, s["Open existing"])
+        for word in ("question", "option", "summary", "chosen", "rejected", "parked", "YYYY-MM-DDTHH:MM:SS", "parent"):
+            self.assertIn(word, s["During the session"])
+        rules = s["Writing rules"]
+        for word in ("Write", "Edit", "never", "rejected", "## Notes", "single-line"):
+            self.assertIn(word, rules)
+        self.assertRegex(rules, r"(?i)never write over an existing")
+        self.assertRegex(rules, r"(?i)never delete")
+        self.assertRegex(rules, r"(?is)details.*line.*`## Notes`")  # the server rejects such a node
+        self.assertRegex(rules, r"(?i)re-?read")  # after a failed Edit
+        for word in ("hook", "changes", "authoritative"):
+            self.assertIn(word, s["App edits"])
+        for word in ("export", ".html", "import", "--overwrite"):
+            self.assertIn(word, s["Share"])
+        self.assertIn("one short line", s["Chat style"])
+
+    def test_skill_templates_parse_with_the_real_parser(self):
+        _, blocks = split_fences(self.body)
+        nodes = [parse_node("x", b) for b in blocks if b.startswith("---\n")]
+        self.assertGreaterEqual(len(nodes), 2)  # root.md and a question/option
+        fields = ["title", "parent", "kind", "status", "summary", "created"]
+        for block in (b for b in blocks if b.startswith("---\n")):
+            self.assertRegex(block, r"(?m)^id: [a-z0-9-]+$")
+            self.assertIn("\n## Notes", block)  # new files end with the user's (empty) section
+        for node in nodes:
+            self.assertEqual(list(node.fields), fields)
+            self.assertIn(node.kind, KINDS)
+            self.assertIn(node.status, STATUSES)
+            self.assertRegex(node.created, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$")
+            self.assertEqual(node.notes, "")
+        root = nodes[0]
+        self.assertEqual((root.kind, root.parent), ("topic", ""))
+        self.assertRegex(blocks[0], r"(?m)^id: %s$" % ROOT_ID)
+
+    def test_every_command_in_skill_and_readme_is_real(self):
+        for path in (SKILL, README):
+            text = path.read_text(encoding="utf-8")
+            commands = re.findall(r'ideamap\.py"?\s+([a-z]+)([^\n`]*)', text)
+            self.assertGreaterEqual(len(commands), 5, path.name)
+            for sub, rest in commands:
+                with self.subTest(file=path.name, command=sub + rest):
+                    code, helptext = help_text(sub)
+                    self.assertEqual(code, 0, "%s is not a subcommand" % sub)
+                    for flag in re.findall(r"(?<![\w-])(--?[a-zA-Z][\w-]*)", rest):
+                        self.assertIn(flag, helptext, "%s has no %s" % (sub, flag))
+
+
+class ReadmeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = README.read_text(encoding="utf-8")
+
+    def test_readme_covers_the_required_topics(self):
+        text = self.text
+        for command in ("serve", "stop", "outline", "changes", "export", "import"):
+            self.assertRegex(text, r'ideamap\.py"? %s\b' % command)
+        for required in (
+            "plugin marketplace add",
+            "~/.claude/skills/",
+            "no hook",
+            ".ideamap-*",
+            "python3 -m unittest",
+            "node --test tests/js/*.test.js",
+            "Windows",
+            "Save",
+            "local storage",
+            "## Notes",
+            "<!-- TASK 12: confirm the exact invocation -->",
+        ):
+            self.assertIn(required, text)
+        self.assertNotRegex(text, r"node --test tests/js(\s|$)")  # the bare-directory form breaks on Node 24
+
+
+def privacy_checks():
+    """(what, pattern, sample that the pattern must flag) for details of the person running the tests."""
+    home = os.path.expanduser("~")
+    user = getpass.getuser()
+    checks = [("an email address", EMAIL_RE, "write to someone" + "@" + "example.com today")]
+    if len(home) > 1:
+        checks.append(("the home directory", re.compile(re.escape(home), re.IGNORECASE), home + "/project/notes.md"))
+    if user and len(user) >= 3 and user.lower() not in COMMON_WORDS:
+        pattern = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(user), re.IGNORECASE)
+        checks.append(("the user name", pattern, "made by %s." % user))
+    return checks
+
+
+class PrivacyTests(unittest.TestCase):
+    def files(self):
+        paths = [README, SKILL, PLUGIN_JSON, MARKETPLACE_JSON, HOOKS_JSON]
+        return paths + sorted((REPO / "examples").rglob("*.md"))
+
+    def test_no_personal_details_in_repo_files(self):
+        for path in self.files():
+            text = path.read_text(encoding="utf-8")
+            for what, pattern, _ in privacy_checks():
+                with self.subTest(file=str(path.relative_to(REPO)), check=what):
+                    self.assertIsNone(pattern.search(text), "%s contains %s" % (path.name, what))
+
+    def test_privacy_scan_finds_what_it_looks_for(self):
+        # the scan itself must work: each check has to flag a sample of what it looks for
+        for what, pattern, sample in privacy_checks():
+            with self.subTest(check=what):
+                self.assertIsNotNone(pattern.search(sample))
+        self.assertIsNone(EMAIL_RE.search("/plugin install ideamap@ideamap"))  # a plugin id is not an email
+        self.assertGreater(len(self.files()), 20)  # the 22 example nodes are part of the scan
+
+
+if __name__ == "__main__":
+    unittest.main()
