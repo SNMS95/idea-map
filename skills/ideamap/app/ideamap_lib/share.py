@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import uuid
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -188,14 +189,22 @@ def _write_page(out: Path, page: str, overwrite: bool) -> None:
 def import_file(html: Path, folder: Optional[Path] = None, overwrite: bool = False) -> Path:
     """Write the ideas in the exported page `html` as one ``<id>.md`` file each; return the folder.
 
-    The default folder is ``./brainstorms/<slug>``. Ideas are never merged into what is there: a folder
+    The default folder is ``./brainstorms/<slug>``, and it is refused when ``./brainstorms`` or that folder is
+    a symlink (a cloned repository could use one to send the import, and with `overwrite` the removal of the
+    idea files, to a folder outside the project); a folder given explicitly may be a symlink, the caller chose
+    it. Ideas are never merged into what is there: a folder
     that already holds any ``*.md`` file is refused unless `overwrite`, which replaces every idea file
     (``<id>.md`` with a valid id, whether or not it loads) and leaves other files alone. Nothing is
     created, replaced or removed unless the whole page is valid, and a failure while writing puts
     everything back.
     """
     slug, nodes = _parse_page(_read_page(Path(html)))
-    target = Path(folder) if folder is not None else BRAINSTORMS_DIR / slug
+    if folder is None:
+        target = BRAINSTORMS_DIR / slug
+        _refuse_symlink(BRAINSTORMS_DIR)
+        _refuse_symlink(target)
+    else:
+        target = Path(folder)
     texts = {}  # type: Dict[str, str]
     for node in nodes:
         text = serialize_node(node)
@@ -207,6 +216,16 @@ def import_file(html: Path, folder: Optional[Path] = None, overwrite: bool = Fal
     stale = _files_to_replace(target, set(texts), overwrite)
     _install(target, texts, stale)
     return target
+
+
+def _refuse_symlink(path: Path) -> None:
+    """Raise ``ShareError`` when `path` is a symlink (dangling or not); a path that does not exist is fine."""
+    try:
+        is_link = stat.S_ISLNK(os.lstat(str(path)).st_mode)
+    except OSError:  # missing, or something in the way: the later steps say what is wrong
+        return
+    if is_link:
+        raise ShareError("%s is a symlink: import does not follow it; name the folder to import into explicitly" % path)
 
 
 def _read_page(html: Path) -> str:

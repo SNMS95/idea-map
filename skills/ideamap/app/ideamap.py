@@ -6,8 +6,14 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from ideamap_lib.activity import format_changes, pending_changes
+from ideamap_lib.activity import format_changes, has_unread, read_pending
 from ideamap_lib.nodes import BRAINSTORMS_DIR, SLUG_RE, NoRootError, load_folder, render_outline
+
+
+MAX_FOLDER_NAME_LEN = 64  # the hook skips folders with a longer name (the skill makes short ones, like the id limit)
+MAX_FOLDERS_REPORTED = 10  # folders named in one run of the hook; the others wait for the next prompts
+MAX_FOLDERS_READ = 40  # folders whose log is read in one run (reading costs time even when nothing is printed)
+MAX_RUN_CANDIDATES = 50000  # lines that look like entries that one run examines in all, over all folders
 
 
 class CliError(Exception):
@@ -87,7 +93,7 @@ def brainstorm_folders() -> List[Path]:
     The hook runs on every prompt in whatever project is open, a just-cloned one included, where a
     symlink can lead anywhere: ``./brainstorms`` itself being one makes the result empty, and an
     entry that is a symlink (to a folder or to anything else) is skipped, as is every entry whose
-    name is not a slug. Only real directories are returned.
+    name is not a slug or is longer than `MAX_FOLDER_NAME_LEN`. Only real directories are returned.
     """
     if BRAINSTORMS_DIR.is_symlink():
         return []
@@ -96,7 +102,9 @@ def brainstorm_folders() -> List[Path]:
             return sorted(
                 BRAINSTORMS_DIR / entry.name
                 for entry in entries
-                if SLUG_RE.match(entry.name) and entry.is_dir(follow_symlinks=False)
+                if len(entry.name) <= MAX_FOLDER_NAME_LEN
+                and SLUG_RE.match(entry.name)
+                and entry.is_dir(follow_symlinks=False)
             )
     except OSError:  # no ./brainstorms
         return []
@@ -109,20 +117,52 @@ def cmd_changes(args: argparse.Namespace) -> int:
     is a name ideamap itself creates (a-z, 0-9, '-'): the output goes to Claude, and a folder name from a
     cloned repository is text that must not reach it. An explicit folder is the caller's own choice (it may be
     a symlink); its path is printed escaped. The log and seen files inside a folder are never followed through
-    a symlink either way (see `ideamap_lib.activity.pending_changes`).
+    a symlink either way (see `ideamap_lib.activity.read_pending`).
+
+    The hook never fails and one folder never sinks another: whatever goes wrong for a folder, it is skipped.
+    A run names at most `MAX_FOLDERS_REPORTED` folders and reads at most `MAX_FOLDERS_READ` logs and
+    `MAX_RUN_CANDIDATES` entry-like lines, in sorted order; the folders after that are only counted
+    (a last line ``\u2026and N more folders``) and their entries are left unread for the next prompts, so a
+    repository with hundreds of folders costs a bounded time and a bounded amount of text per prompt.
+    The offsets are stored only after the text has been printed: a failure before that loses nothing.
     """
     folders = [Path(args.folder)] if args.folder is not None else brainstorm_folders()
-    reports = []
+    reports, pendings = [], []
+    more_folders, folders_read, candidates_left = 0, 0, MAX_RUN_CANDIDATES
     for folder in folders:
-        entries = pending_changes(folder)
-        if entries:
-            reports.append(format_changes(folder, entries))
+        try:
+            if len(reports) >= MAX_FOLDERS_REPORTED or folders_read >= MAX_FOLDERS_READ or candidates_left <= 0:
+                if has_unread(folder):
+                    more_folders += 1
+                continue
+            pending = read_pending(folder, candidates_left)
+            if pending is None:
+                continue
+            report = format_changes(folder, pending.entries) if pending.entries else None
+        except Exception:  # whatever it is, the prompt must go on, and with the other folders' reports
+            continue
+        folders_read += 1 if pending.read_bytes else 0
+        candidates_left -= pending.candidates
+        pendings.append(pending)
+        if report is not None:
+            reports.append(report)
+    if reports and more_folders:
+        reports.append("\u2026and %d more folders" % more_folders)
     if reports:
         text = "\n".join(reports)
         try:
-            print(text)
-        except UnicodeEncodeError:  # a terminal that cannot show the ellipsis of a long list: never fail the prompt
-            print(text.encode("ascii", "backslashreplace").decode("ascii"))
+            try:
+                print(text)
+            except UnicodeEncodeError:  # a terminal that cannot show the ellipsis: never fail the prompt
+                print(text.encode("ascii", "backslashreplace").decode("ascii"))
+            sys.stdout.flush()
+        except Exception:  # nothing (or not everything) was shown: leave every offset where it was
+            return 0
+    for pending in pendings:
+        try:
+            pending.commit()
+        except Exception:
+            pass
     return 0
 
 

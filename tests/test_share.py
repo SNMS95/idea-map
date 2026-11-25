@@ -432,6 +432,92 @@ class ImportCase(unittest.TestCase):
         self.assertEqual(listing(self.tmp), before)
 
 
+class ImportDefaultTargetTests(ImportCase):
+    """`import` without a folder writes into ./brainstorms/<slug>: a symlink planted there must not lead it elsewhere."""
+
+    def setUp(self):
+        super().setUp()
+        self.brainstorms = self.tmp / "brainstorms"
+        self.brainstorms.mkdir()
+        self.outside = self.tmp / "outside"
+        self.outside.mkdir()
+        self.page = self.html(good_data(slug="ex"))
+
+    def contents(self, folder):
+        return {p.name: p.read_bytes() for p in folder.iterdir()}
+
+    def test_a_symlinked_slug_folder_is_refused_and_the_overwrite_does_not_reach_the_outside_folder(self):
+        (self.outside / "keep.md").write_text("keep", encoding="utf-8")
+        (self.outside / "notes.md").write_text("notes", encoding="utf-8")
+        symlink_or_skip(self.outside, self.brainstorms / "ex")
+        before = self.contents(self.outside)
+        code, out, err = run_main(["import", self.page, "--overwrite"])
+        self.assertEqual((code, out), (2, ""))  # it used to exit 0 and leave only root.md outside
+        self.assertTrue(err.startswith("error: "), err)
+        self.assertIn("symlink", err)
+        self.assertIn("brainstorms/ex", err)
+        self.assertEqual(self.contents(self.outside), before)
+
+    def test_it_is_refused_without_overwrite_too_and_nothing_is_written_outside(self):
+        (self.outside / "notes.txt").write_text("not an idea file", encoding="utf-8")
+        symlink_or_skip(self.outside, self.brainstorms / "ex")
+        code, out, err = run_main(["import", self.page])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("symlink", err)
+        self.assertEqual(sorted(self.contents(self.outside)), ["notes.txt"])  # no root.md went outside
+
+    def test_a_dangling_symlink_is_refused_and_its_target_is_not_created(self):
+        symlink_or_skip(self.tmp / "nowhere", self.brainstorms / "ex")
+        with self.assertRaisesRegex(ShareError, "symlink"):
+            import_file(self.page)
+        self.assertFalse((self.tmp / "nowhere").exists())
+
+    def test_a_symlinked_brainstorms_folder_is_refused_too(self):
+        real = self.tmp / "real-brainstorms"
+        real.mkdir()
+        self.brainstorms.rmdir()
+        symlink_or_skip(real, self.brainstorms)
+        code, out, err = run_main(["import", self.page, "--overwrite"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("symlink", err)
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_the_refusal_is_the_same_through_import_file(self):
+        symlink_or_skip(self.outside, self.brainstorms / "ex")
+        with self.assertRaisesRegex(ShareError, r"brainstorms/ex is a symlink"):
+            import_file(self.page, None, True)
+        self.assertEqual(list(self.outside.iterdir()), [])
+
+    def test_an_explicit_folder_argument_may_be_a_symlink_the_caller_chose_it(self):
+        real = self.tmp / "real"
+        real.mkdir()
+        link = self.tmp / "link"
+        symlink_or_skip(real, link)
+        self.assertEqual(import_file(self.page, link), link)
+        self.assertEqual(sorted(p.name for p in real.iterdir()), ["a.md", "root.md"])
+        (real / "a.md").write_text("changed", encoding="utf-8")
+        self.assertEqual(import_file(self.page, link, overwrite=True), link)
+        self.assertNotEqual((real / "a.md").read_text(encoding="utf-8"), "changed")
+        code, out, err = run_main(["import", self.page, link, "--overwrite"])
+        self.assertEqual((code, err), (0, ""))
+
+    def test_a_normal_default_import_still_works_and_overwrites_a_real_folder(self):
+        self.assertEqual(import_file(self.page), Path("brainstorms") / "ex")
+        self.assertEqual(sorted(p.name for p in (self.brainstorms / "ex").iterdir()), ["a.md", "root.md"])
+        (self.brainstorms / "ex" / "a.md").write_text("changed", encoding="utf-8")
+        (self.brainstorms / "ex" / "keep.txt").write_text("mine", encoding="utf-8")
+        code, out, err = run_main(["import", self.page, "--overwrite"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "brainstorms/ex\n")
+        self.assertNotEqual((self.brainstorms / "ex" / "a.md").read_text(encoding="utf-8"), "changed")
+        self.assertEqual((self.brainstorms / "ex" / "keep.txt").read_text(encoding="utf-8"), "mine")
+
+    def test_a_missing_brainstorms_folder_is_fine(self):
+        self.brainstorms.rmdir()
+        self.assertEqual(import_file(self.page), Path("brainstorms") / "ex")
+        self.assertTrue((self.brainstorms / "ex" / "root.md").is_file())
+
+
 class ImportTests(ImportCase):
     def test_import_writes_canonical_files_and_returns_the_folder(self):
         data = good_data()

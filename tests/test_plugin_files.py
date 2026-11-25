@@ -2,6 +2,7 @@ import getpass
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -249,6 +250,69 @@ class HookSymlinkTests(unittest.TestCase):
         self.assert_silent(result)
 
 
+class HookRobustnessTests(unittest.TestCase):
+    """The hook always exits 0 and stays small and quick, whatever a cloned repository's logs and folders look like."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name).resolve()
+        self.brainstorms = self.cwd / "brainstorms"
+        self.brainstorms.mkdir()
+
+    def make(self, name, log):
+        folder = self.brainstorms / name
+        folder.mkdir()
+        (folder / ".ideamap-log").write_bytes(log)
+
+    @staticmethod
+    def entries(ids):
+        return b"".join(b'{"time": "t", "action": "updated", "id": "%s"}\n' % i.encode("ascii") for i in ids)
+
+    def test_a_deeply_nested_line_in_one_folder_does_not_lose_the_report_of_another(self):
+        deep = b'{"action": "updated", "id": "r", "x": ' + b"[" * 200000 + b"]" * 200000 + b"}\n"
+        for bad in ("aaa-bad", "zzz-bad"):  # the bad folder sorted before and after the good one
+            with self.subTest(bad=bad):
+                self.make(bad, deep)
+                self.make("mmm-good", self.entries(["o1"]))
+                try:
+                    first = run_hook(self.cwd)
+                    self.assertEqual((first.returncode, first.stderr), (0, ""))  # it used to die with a RecursionError
+                    self.assertEqual(first.stdout.count("- updated brainstorms/mmm-good/o1.md"), 1)
+                    self.assertEqual(first.stdout.count("\n"), 2)
+                    self.assert_silent(run_hook(self.cwd))
+                finally:
+                    for name in (bad, "mmm-good"):
+                        shutil.rmtree(str(self.brainstorms / name), ignore_errors=True)
+
+    def assert_silent(self, result):
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_300_folders_do_not_produce_300_folders_of_output(self):
+        for i in range(300):
+            self.make("i%03d" % i, self.entries(["n%03d" % j for j in range(60)]))
+        first = run_hook(self.cwd)
+        self.assertEqual((first.returncode, first.stderr), (0, ""))
+        self.assertLess(len(first.stdout), 20 * 1024)
+        self.assertEqual(first.stdout.count("ideamap: edits made"), 10)
+        self.assertEqual(first.stdout.splitlines()[-1], "\u2026and 290 more folders")
+        second = run_hook(self.cwd)
+        self.assertEqual(second.stdout.count("ideamap: edits made"), 10)
+        self.assertNotIn("brainstorms/i000)", second.stdout)  # the first ten are not repeated
+
+    def test_a_seen_directory_is_not_reported_again_and_again(self):
+        self.make("aaa", self.entries(["o1"]))
+        (self.brainstorms / "aaa" / ".ideamap-seen").mkdir()
+        self.assert_silent(run_hook(self.cwd))
+        self.assert_silent(run_hook(self.cwd))
+
+    def test_folder_names_over_64_characters_are_not_watched(self):
+        self.make("a" * 65, self.entries(["o1"]))
+        self.assert_silent(run_hook(self.cwd))
+        self.make("a" * 64, self.entries(["o1"]))
+        self.assertIn("- updated brainstorms/%s/o1.md" % ("a" * 64), run_hook(self.cwd).stdout)
+
+
 class SkillTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -329,6 +393,18 @@ class SkillTests(unittest.TestCase):
         self.assertRegex(rule, r"(?is)whose name is not a slug.*changes <folder>")  # the hook skips such names too
         self.assertIn("Read", rule)  # and read the files it lists
 
+    def test_skill_says_symlinked_folders_are_not_watched_and_explains_the_more_lines(self):
+        rule = self.sections["App edits"]
+        # the existing rule is extended, not repeated: one `changes <folder>` instruction covers the symlink case too
+        self.assertEqual(len(re.findall(r'ideamap\.py"? changes <folder>', rule)), 1)
+        self.assertRegex(rule, r"(?is)never follows a symlink.*symlinked `\./brainstorms/`.*symlinked slug folder.*not watched")
+        self.assertRegex(rule, r"(?is)cloned.*cannot steer|so that a repository the user cloned")
+        self.assertRegex(rule, r"(?is)behind a symlink.*changes <folder>.*every turn")
+        self.assertRegex(rule, r"(?is)`- \u2026and N more`.*consumed without being listed")
+        self.assertRegex(rule, r"(?is)`\u2026and N more folders`.*next turns")
+        self.assertRegex(rule, r"(?is)do not guess.*re-read the brainstorm.*outline")
+        self.assertIn("at most 64 characters", rule)
+
     def test_skill_examples_keep_brainstorms_under_the_brainstorms_dir(self):
         sections_with_paths = ("Start", "Open existing", "During the session", "Share")
         text = "\n".join(self.sections[s] for s in sections_with_paths)
@@ -389,6 +465,13 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn("hook only watches `./brainstorms/*/`", text)
         self.assertRegex(text, r"(?s)hook only watches.*changes <folder>")
         self.assertNotRegex(text, r"node --test tests/js(\s|$)")  # the bare-directory form breaks on Node 24
+
+    def test_readme_says_symlinked_folders_are_not_watched_and_describes_the_limits(self):
+        text = self.text
+        self.assertRegex(text, r"(?s)hook only watches.*never follows a symlink.*not watched.*cannot steer the hook")
+        self.assertRegex(text, r"(?s)behind a symlink.*changes <folder>.*every turn")
+        self.assertRegex(text, r"(?s)symlinked `brainstorms/` or slug folder is not watched")
+        self.assertRegex(text, r"(?s)at most 10 folders and 50 edits per folder.*`- \u2026and N more`.*`\u2026and N more folders`")
 
 
 class ChangesScopeTests(unittest.TestCase):

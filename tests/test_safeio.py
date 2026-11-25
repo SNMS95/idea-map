@@ -56,7 +56,7 @@ class OpenRegularTests(SafeIoCase):
         with self.assertRaises(UnsafeFileError):
             open_regular(self.target, os.O_RDONLY)
 
-    @unittest.skipUnless(safeio.NOFOLLOW, "needs O_NOFOLLOW")
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "needs O_NOFOLLOW")  # not safeio.NOFOLLOW: no self-skipping
     def test_a_link_swapped_in_after_the_lstat_is_still_refused(self):
         symlink_or_skip(self.victim, self.target)
         with mock.patch("os.lstat", return_value=os.stat(str(self.victim))):  # the "before" look saw a regular file

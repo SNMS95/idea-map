@@ -100,7 +100,9 @@ ideamap: edits made in the app since your last turn (brainstorms/<slug>):
 
 (`created` and `deleted` appear the same way.) Without the plugin there is no hook: run `python3 "<base>/app/ideamap.py" changes` yourself at the start of every turn while a brainstorm is open. It prints nothing when there is nothing new.
 
-The hook only watches folders directly under `./brainstorms/` whose names are slugs (a-z, 0-9, hyphens). If you are working on a brainstorm folder that is not directly under `./brainstorms/`, or whose name is not a slug (the user pointed at another path), run `python3 "<base>/app/ideamap.py" changes <folder>` yourself at the start of every turn, and read the files it lists.
+The hook only watches folders directly under `./brainstorms/` whose names are slugs (a-z, 0-9, hyphens; at most 64 characters), and it never follows a symlink: a symlinked `./brainstorms/` or a symlinked slug folder is deliberately not watched, so that a repository the user cloned cannot steer the hook. If you are working on a brainstorm folder that is not directly under `./brainstorms/`, whose name is not a slug (the user pointed at another path), or that is behind a symlink, run `python3 "<base>/app/ideamap.py" changes <folder>` yourself at the start of every turn, and read the files it lists.
+
+A last line `- …and N more` means N further edits in that folder were consumed without being listed, and `…and N more folders` means that more folders have edits the hook lists on the next turns. Do not guess what changed: re-read the brainstorm with `python3 "<base>/app/ideamap.py" outline brainstorms/<slug>`.
 
 Before replying, Read each listed file that still exists (a `deleted` file is gone: do not recreate it). Treat the user's version as authoritative: build on it and never revert it. Read what they wrote under `## Notes` as guidance. Mention an edit only if it matters to the conversation.
 

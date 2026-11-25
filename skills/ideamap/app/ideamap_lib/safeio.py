@@ -10,12 +10,19 @@ read or written through a symlink, and only regular files are ever opened:
   open is what is left.
 * `create_temp` makes a fresh temporary file next to a target (random hidden name, ``O_EXCL`` and
   ``O_NOFOLLOW``), and `write_atomically` fills one and renames it over the target: the rename
-  replaces a planted symlink itself, never the file it points to. Every writer of a file inside a
-  folder that may come from a cloned repository goes through these, never through a guessable
-  temporary name such as ``<name>.tmp``.
+  replaces a planted symlink itself, never the file it points to. The writers of the ``.ideamap-*``
+  files, of the node files (the server) and of an export page go through these, never through a
+  guessable temporary name such as ``<name>.tmp``. The one other writer, ``share._install`` (the
+  ``import`` command), is safe for another reason: it writes into a staging folder that it makes
+  itself under a random name (``uuid4``, 48 bits: nothing can be planted there ahead of time) and
+  renames the files out of it.
 
-Only the last component of a path is checked: the folder is either chosen by the caller or found
-without following links (see ``ideamap.py changes``).
+Only the last component of a path is checked, so the folder holding the files has to be trusted
+or looked at before: it is either chosen by the caller (an explicit ``changes <folder>``,
+``serve <folder>`` or ``import`` folder argument may itself be a symlink, the caller meant it), or
+found without following links (the hook's scan of ``./brainstorms``, see ``ideamap.py changes``,
+and the default target of ``import``, which refuses a symlink there). A folder swapped for a
+symlink between that look and the use is not guarded against.
 """
 import errno
 import os
