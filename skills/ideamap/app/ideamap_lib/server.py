@@ -28,11 +28,14 @@ from ideamap_lib.nodes import (
     build_tree,
     clean_value,
     descendants,
+    has_notes_heading,
     load_folder,
+    normalize_newlines,
     now_iso,
     parse_node,
     serialize_node,
     slugify_unique,
+    valid_field_key,
 )
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -288,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
         for key, value in fields_in.items():
             if key == "id":  # the id is the file name
                 continue
-            if not key or ":" in key or clean_value(key) != key:
+            if not valid_field_key(key):
                 raise ApiError(400, "invalid field name: %r" % key)
             if not isinstance(value, str):
                 raise ApiError(400, "field %s must be a string" % key)
@@ -303,9 +306,9 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(details, str) or not isinstance(notes, str):
             raise ApiError(400, "details and notes must be strings")
         # \r and \r\n are line breaks on reload (universal newlines): check and store what a reload sees
-        details = re.sub(r"\r\n?", "\n", details)
-        notes = re.sub(r"\r\n?", "\n", notes)
-        if NOTES_HEADING in details.split("\n"):
+        details = normalize_newlines(details)
+        notes = normalize_newlines(notes)
+        if has_notes_heading(details):
             # on reload this line would start the user's Notes section and swallow the rest
             raise ApiError(400, "details must not contain a '%s' line; put that text in notes" % NOTES_HEADING)
         return Node(stored.id, fields, details, notes)

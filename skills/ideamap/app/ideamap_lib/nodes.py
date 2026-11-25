@@ -15,6 +15,7 @@ KINDS = ("topic", "question", "option")
 STATUSES = ("open", "chosen", "rejected", "parked")
 
 ROOT_ID = "root"
+BRAINSTORMS_DIR = Path("brainstorms")  # where brainstorms live by default, relative to the working directory
 NOTES_HEADING = "## Notes"
 SLUG_MAX_LEN = 48
 
@@ -84,6 +85,21 @@ class Node:
 def clean_value(v: str) -> str:
     """Make a value safe for a one-line frontmatter entry."""
     return re.sub(r"\r\n|\n|\r", " ", v).strip()
+
+
+def valid_field_key(key: str) -> bool:
+    """True when `key` can be a frontmatter key and read back unchanged (one line, no ':', no edge whitespace)."""
+    return bool(key) and ":" not in key and clean_value(key) == key
+
+
+def normalize_newlines(text: str) -> str:
+    """``\\r`` and ``\\r\\n`` become ``\\n``: a reload (universal newlines) sees them as line breaks."""
+    return re.sub(r"\r\n?", "\n", text)
+
+
+def has_notes_heading(details: str) -> bool:
+    """True when a line of `details` (newlines normalized) would start the Notes section on reload."""
+    return NOTES_HEADING in details.split("\n")
 
 
 def parse_node(node_id: str, text: str) -> Node:

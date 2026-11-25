@@ -17,12 +17,15 @@ from ideamap_lib.nodes import (
     build_tree,
     clean_value,
     descendants,
+    has_notes_heading,
     load_folder,
+    normalize_newlines,
     now_iso,
     parse_node,
     render_outline,
     serialize_node,
     slugify_unique,
+    valid_field_key,
 )
 from tests.helpers import make_basic, write_node
 
@@ -393,6 +396,38 @@ class OutlineTest(unittest.TestCase):
     def test_render_outline_without_root_raises(self):
         with self.assertRaises(NoRootError):
             render_outline([mk("a", parent="z")])
+
+
+class WriteValidationTest(unittest.TestCase):
+    """The checks shared by the server's write API and `import` before text becomes a node file."""
+
+    def test_valid_field_key_accepts_plain_keys(self):
+        for key in ("title", "mood", "my key", "ünï", "a-b_c.d", "k1"):
+            self.assertTrue(valid_field_key(key), key)
+
+    def test_valid_field_key_rejects_keys_that_would_not_survive_a_reload(self):
+        for key in ("", " ", " lead", "trail ", "a:b", ":", "x\nid: root", "a\rb", "a\r\nb", "a\nb", "\n"):
+            self.assertFalse(valid_field_key(key), repr(key))
+
+    def test_valid_field_keys_read_back_as_themselves(self):
+        for key in ("title", "my key", "a-b.c"):
+            node = parse_node("a", serialize_node(Node("a", {key: "v"})))
+            self.assertEqual(list(node.fields), [key])
+
+    def test_normalize_newlines(self):
+        self.assertEqual(normalize_newlines("a\r\nb\rc\nd"), "a\nb\nc\nd")
+        self.assertEqual(normalize_newlines("\r\r\n\n"), "\n\n\n")
+        self.assertEqual(normalize_newlines("plain"), "plain")
+
+    def test_has_notes_heading_matches_only_the_whole_line(self):
+        self.assertTrue(has_notes_heading("## Notes"))
+        self.assertTrue(has_notes_heading("intro\n## Notes\nmore"))
+        for details in ("", "mention ## Notes inline", "### Notes", "## Notes extra", " ## Notes", "## notes"):
+            self.assertFalse(has_notes_heading(details), repr(details))
+
+    def test_a_details_without_the_heading_keeps_its_notes_after_a_reload(self):
+        node = parse_node("a", serialize_node(Node("a", {"title": "T"}, "intro\n---\n## Notes extra", "mine")))
+        self.assertEqual((node.details, node.notes), ("intro\n---\n## Notes extra", "mine"))
 
 
 if __name__ == "__main__":

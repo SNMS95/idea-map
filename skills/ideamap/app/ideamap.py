@@ -6,13 +6,15 @@ from pathlib import Path
 from typing import List, Optional
 
 from ideamap_lib.activity import format_changes, pending_changes
-from ideamap_lib.nodes import NoRootError, load_folder, render_outline
-
-BRAINSTORMS_DIR = Path("brainstorms")
+from ideamap_lib.nodes import BRAINSTORMS_DIR, NoRootError, load_folder, render_outline
 
 
 class CliError(Exception):
     """A user-facing failure; main() prints it as ``error: <message>`` and exits 2."""
+
+
+def print_warning(message: str) -> None:
+    print("warning: " + message, file=sys.stderr)
 
 
 def cmd_outline(args: argparse.Namespace) -> int:
@@ -21,7 +23,7 @@ def cmd_outline(args: argparse.Namespace) -> int:
         raise CliError("not a folder: %s" % folder)
     nodes, warnings = load_folder(folder)
     for warning in warnings:
-        print("warning: " + warning, file=sys.stderr)
+        print_warning(warning)
     try:
         sys.stdout.write(render_outline(nodes))
     except NoRootError:
@@ -51,6 +53,30 @@ def cmd_stop(args: argparse.Namespace) -> int:
         print("stopped")
     else:
         print("no server running for %s" % args.folder, file=sys.stderr)
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    from ideamap_lib import share
+
+    out = Path(args.output) if args.output else None
+    try:
+        written = share.export_folder(Path(args.folder), out, args.overwrite, warn=print_warning)
+    except share.ShareError as e:
+        raise CliError(e) from None
+    print(written)
+    return 0
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    from ideamap_lib import share
+
+    folder = Path(args.folder) if args.folder else None
+    try:
+        written = share.import_file(Path(args.file), folder, args.overwrite)
+    except share.ShareError as e:
+        raise CliError(e) from None
+    print(written)
     return 0
 
 
@@ -103,6 +129,18 @@ def build_parser() -> argparse.ArgumentParser:
     stop = sub.add_parser("stop", help="stop the server for a brainstorm folder")
     stop.add_argument("folder", help="brainstorm folder")
     stop.set_defaults(func=cmd_stop)
+
+    export = sub.add_parser("export", help="write a brainstorm as one self-contained HTML file")
+    export.add_argument("folder", help="brainstorm folder")
+    export.add_argument("-o", "--output", help="file to write (default: ./<folder name>.html)")
+    export.add_argument("--overwrite", action="store_true", help="replace the output file if it exists")
+    export.set_defaults(func=cmd_export)
+
+    import_ = sub.add_parser("import", help="turn an exported HTML file back into a brainstorm folder")
+    import_.add_argument("file", help="HTML file written by export")
+    import_.add_argument("folder", nargs="?", help="folder to write (default: ./brainstorms/<name in the file>)")
+    import_.add_argument("--overwrite", action="store_true", help="replace the idea files already in the folder")
+    import_.set_defaults(func=cmd_import)
 
     changes = sub.add_parser("changes", help="list edits made in the app since the last call")
     changes.add_argument("folder", nargs="?", help="brainstorm folder (default: every ./brainstorms/*/)")
