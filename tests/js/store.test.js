@@ -439,8 +439,14 @@ function fakeStorage({ failSet = false } = {}) {
   return {
     map,
     failSet,
+    failNext: 0, // fail only the next n writes
     get: (k) => (map.has(k) ? map.get(k) : null),
-    set(k, v) { if (this.failSet) return false; map.set(k, v); return true; },
+    set(k, v) {
+      if (this.failSet) return false;
+      if (this.failNext > 0) { this.failNext--; return false; }
+      map.set(k, v);
+      return true;
+    },
     remove: (k) => { map.delete(k); },
     keys: () => Array.from(map.keys())
   };
@@ -573,10 +579,13 @@ test("restore: the restored copy moves into the session's own key, the other off
   const cur = { value: null };
   const b = book(st, cur);
   b.load();
-  const nodes = b.take(BASE + ":s9");
+  const begun = b.beginRestore(BASE + ":s9");
+  assert.equal(begun.ok, true);
+  assert.equal(begun.preserved, null, "nothing unsaved: nothing to keep");
+  const nodes = begun.nodes;
   assert.equal(nodes[1].fields.title, "newer");
   cur.value = nodes; // the UI put them into the store: now unsaved
-  b.restored(BASE + ":s9");
+  b.finishRestore(BASE + ":s9");
   assert.deepEqual(b.offers().map((o) => o.key), [BASE], "the older copy is still offered");
   assert.equal(st.get(BASE + ":s9"), null, "the restored copy now lives under the session's own key");
   const own = b.ownKey();
@@ -594,8 +603,8 @@ test("restore of the base-key copy with no other offer simply keeps writing ther
   const cur = { value: null };
   const b = book(st, cur);
   b.load();
-  cur.value = b.take(BASE);
-  b.restored(BASE);
+  cur.value = b.beginRestore(BASE).nodes;
+  b.finishRestore(BASE);
   assert.equal(b.ownKey(), BASE);
   assert.deepEqual(st.keys(), [BASE]);
   assert.equal(S.parseBackup(st.get(BASE), "demo").nodes[1].fields.title, "kept");
@@ -608,9 +617,9 @@ test("a failed write keeps the restored copy and reports false", () => {
   const cur = { value: null };
   const b = book(st, cur);
   b.load();
-  cur.value = b.take(BASE + ":s9");
+  cur.value = b.beginRestore(BASE + ":s9").nodes;
   st.failSet = true;
-  assert.equal(b.restored(BASE + ":s9"), false);
+  assert.equal(b.finishRestore(BASE + ":s9"), false);
   assert.ok(st.map.has(BASE + ":s9"), "not removed: the session's copy could not be written");
   assert.equal(b.write(), false);
 });
@@ -655,4 +664,149 @@ test("rebase (a save): in place removes only the session's own old key; offers a
   cur2.value = null;
   b2.rebase("ideamap:demo:new", false); // a download: the original file's copy stays
   assert.deepEqual(st2.keys(), [BASE]);
+});
+
+
+// ---- Restore never destroys what the page holds: it is kept as an offered copy first ----
+
+// The title of node "q" in every stored copy, by key (what the tests read back from storage).
+function titlesIn(st) {
+  const out = {};
+  for (const [k, v] of st.map) out[k] = S.parseBackup(v, "demo").nodes[1].fields.title;
+  return out;
+}
+
+test("restore while the page holds other content keeps that content as a new offered copy", () => {
+  const st = fakeStorage();
+  st.set(BASE, S.backupText("demo", titled("older"), 400));
+  const cur = { value: titled("my session edit") };
+  const b = book(st, cur);
+  b.load();
+  b.write(); // the session's edit -> BASE:s1 (BASE is offered)
+  assert.equal(b.wouldPreserve(BASE), true);
+  const begun = b.beginRestore(BASE);
+  assert.equal(begun.ok, true);
+  assert.ok(begun.preserved && begun.preserved !== BASE && begun.preserved !== BASE + ":s1");
+  assert.equal(S.parseBackup(st.get(begun.preserved), "demo").nodes[1].fields.title, "my session edit");
+  assert.deepEqual(b.offers().map((o) => o.key), [begun.preserved], "the kept copy is offered; the restored one is not");
+  assert.equal(st.get(BASE) !== null, true, "the restored copy's key stays until the page's own write worked");
+  cur.value = begun.nodes;
+  assert.equal(b.finishRestore(BASE), true);
+  const titles = titlesIn(st);
+  assert.equal(titles[b.ownKey()], "older");
+  assert.equal(titles[begun.preserved], "my session edit");
+  assert.equal(st.get(BASE), null, "now in the page's own key");
+  assert.deepEqual(Object.values(titles).sort(), ["my session edit", "older"]);
+});
+
+test("restore with nothing unsaved keeps no extra copy", () => {
+  const st = fakeStorage();
+  st.set(BASE, S.backupText("demo", titled("kept"), 400));
+  const cur = { value: null };
+  const b = book(st, cur);
+  b.load();
+  assert.equal(b.wouldPreserve(BASE), false);
+  const begun = b.beginRestore(BASE);
+  assert.equal(begun.preserved, null);
+  assert.deepEqual(st.keys(), [BASE]);
+});
+
+test("restore when the page already holds exactly that copy keeps no extra copy", () => {
+  const st = fakeStorage();
+  st.set(BASE, S.backupText("demo", titled("same"), 400));
+  const cur = { value: titled("same") };
+  const b = book(st, cur);
+  b.load();
+  assert.equal(b.wouldPreserve(BASE), false);
+  assert.equal(b.beginRestore(BASE).preserved, null);
+});
+
+test("restore aborts and changes nothing when the kept copy cannot be written", () => {
+  const st = fakeStorage();
+  st.set(BASE, S.backupText("demo", titled("older"), 400));
+  const cur = { value: titled("my session edit") };
+  const b = book(st, cur);
+  b.load();
+  b.write();
+  const before = new Map(st.map);
+  const offersBefore = b.offers().map((o) => o.key);
+  const ownBefore = b.ownKey();
+  st.failNext = 1;
+  const begun = b.beginRestore(BASE);
+  assert.equal(begun.ok, false);
+  assert.equal(begun.nodes, undefined, "nothing to put into the page");
+  assert.deepEqual(new Map(st.map), before, "storage untouched");
+  assert.deepEqual(b.offers().map((o) => o.key), offersBefore, "still offered");
+  assert.equal(b.ownKey(), ownBefore);
+  // and it can be retried once storage works again
+  assert.equal(b.beginRestore(BASE).ok, true);
+});
+
+test("restore of an unknown key fails without changes", () => {
+  const st = fakeStorage();
+  const b = book(st, { value: titled("x") });
+  b.load();
+  assert.equal(b.beginRestore(BASE + ":nope").ok, false);
+  assert.deepEqual(st.keys(), []);
+});
+
+test("restore OLDER, NEWER, OLDER, NEWER keeps every copy (the reviewer's scenario)", () => {
+  const st = fakeStorage();
+  st.set(BASE, S.backupText("demo", titled("OLDER"), 400));
+  st.set(BASE + ":x", S.backupText("demo", titled("NEWER"), 800));
+  const cur = { value: null }; // the user makes no edits at all
+  const b = book(st, cur, { t: 5000 });
+  b.load();
+  const restore = (title) => {
+    const offer = b.offers().find((o) => o.nodes[1].fields.title === title);
+    assert.ok(offer, title + " is offered");
+    const begun = b.beginRestore(offer.key);
+    assert.equal(begun.ok, true);
+    cur.value = begun.nodes;
+    assert.equal(b.finishRestore(offer.key), true);
+    const titles = titlesIn(st);
+    assert.equal(titles[b.ownKey()], title, "the page holds " + title);
+    const offered = b.offers().map((o) => o.nodes[1].fields.title).sort();
+    assert.deepEqual(Object.values(titles).sort(), ["NEWER", "OLDER"], "both copies are stored");
+    return offered;
+  };
+  assert.deepEqual(restore("NEWER"), ["OLDER"]);
+  assert.deepEqual(restore("OLDER"), ["NEWER"]);
+  assert.deepEqual(restore("NEWER"), ["OLDER"]);
+  assert.deepEqual(restore("OLDER"), ["NEWER"]);
+  assert.equal(st.keys().length, 2, "no copy piles up either");
+});
+
+test("discarding the kept copy leaves the others, then single-key behaviour returns", () => {
+  const st = fakeStorage();
+  st.set(BASE, S.backupText("demo", titled("A"), 400));
+  st.set(BASE + ":x", S.backupText("demo", titled("B"), 800));
+  const cur = { value: titled("mine") };
+  const b = book(st, cur, { t: 5000 });
+  b.load();
+  b.write(); // "mine" -> session key
+  const begun = b.beginRestore(BASE + ":x");
+  cur.value = begun.nodes;
+  b.finishRestore(BASE + ":x");
+  assert.deepEqual(b.offers().map((o) => o.nodes[1].fields.title), ["mine", "A"], "newest first");
+  b.discard(begun.preserved);
+  assert.deepEqual(b.offers().map((o) => o.nodes[1].fields.title), ["A"]);
+  assert.deepEqual(Object.values(titlesIn(st)).sort(), ["A", "B"]);
+  b.discard(BASE);
+  assert.deepEqual(st.keys(), [BASE]);
+  assert.equal(titlesIn(st)[BASE], "B");
+});
+
+test("the kept copy carries its time and sorts as the newest offer", () => {
+  const st = fakeStorage();
+  st.set(BASE, S.backupText("demo", titled("old"), 400));
+  st.set(BASE + ":x", S.backupText("demo", titled("new"), 800));
+  const cur = { value: titled("mine") };
+  const b = book(st, cur, { t: 5000 });
+  b.load();
+  const begun = b.beginRestore(BASE);
+  const kept = b.offers()[0];
+  assert.equal(kept.key, begun.preserved);
+  assert.ok(kept.saved > 800);
+  assert.equal(S.parseBackup(st.get(kept.key), "demo").saved, kept.saved);
 });

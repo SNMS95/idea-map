@@ -1445,14 +1445,26 @@
     return !!sa.book && sa.book.offers().some(function (o) { return o.key === key; });
   }
 
+  /**
+   * Show a kept copy instead of what the page holds. Nothing is lost: what the page holds now (when
+   * it is unsaved and differs) is first kept as another offered copy; if that cannot be written,
+   * nothing changes and the user is told.
+   */
   async function restoreBackup(key) {
     if (!isOffered(key)) return;
-    if (unsavedAnywhere() &&
-      !window.confirm("Restoring replaces the changes you made since opening this file. Restore anyway?")) return;
+    if (sa.book.wouldPreserve(key) &&
+      !window.confirm("Show this kept copy instead? What you have now stays available as another kept copy.")) return;
     while (ed.inflight) await ed.inflight;
-    var nodes = isOffered(key) ? sa.book.take(key) : null;
-    if (!nodes) return;
-    // The user chose the kept version: the editor drops its own text and follows the restored ideas.
+    if (!isOffered(key)) return;
+    var begun = sa.book.beginRestore(key); // keeps the current state (with the editor's text) first
+    if (!begun.ok) {
+      setBanner("nobackup", "Couldn’t keep a copy of what you have now (this browser’s storage is full or blocked), " +
+        "so nothing was restored.", "", [
+          { id: "nobackup-dismiss", label: "OK", title: "Hide this message", onClick: function () { setBanner("nobackup", null); } }
+        ]);
+      return;
+    }
+    // The current state is safe: the editor drops its own text and follows the restored ideas.
     if (ed.id !== null) {
       if (ed.gone) {
         loadEditor(null);
@@ -1464,12 +1476,12 @@
         fillFields(ed.base);
       }
     }
-    await runWrite(function () { state.store.replaceAll(nodes); });
+    await runWrite(function () { state.store.replaceAll(begun.nodes); });
     applyList(await state.store.list());
     clearTimeout(sa.timer);
     sa.timer = null;
     // the restored copy moves into this page's own backup; its old key goes only once that worked
-    reportBackup(sa.book.restored(key));
+    reportBackup(sa.book.finishRestore(key));
     showOffer();
     showSaveState();
   }

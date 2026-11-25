@@ -409,8 +409,12 @@
    *    the file is removed (the file holds it), an unusable one is left alone and ignored.
    *  - This page writes its own backup to one key: the base key, or, while an offered copy sits
    *    there, a fresh "<base>:<id>" session key, so its edits are backed up while offers wait.
-   *  - Discard deletes one offered copy; restore takes one (its content moves into this page's own
-   *    key once that is written). When no offer is left, the page's copy moves back to the base key.
+   *  - Discard deletes one offered copy. Restore never destroys anything: beginRestore() first
+   *    keeps what the page holds now (when it differs and is unsaved) as a new offered copy, and
+   *    gives up with no change at all if that write fails; finishRestore(), once the page shows the
+   *    copy, writes it to the page's own key and only then deletes its old key. So only an explicit
+   *    Discard, or a save superseding the page's own copy, ever deletes a copy.
+   *    When no offer is left, the page's copy moves back to the base key.
    *  - rebase() follows a save: backups go to the saved file's key; `removeOld` (a save confirmed on
    *    disk) deletes the page's own old copy, which the saved file now holds. Offers are kept.
    * `storage` is {get, set -> bool, remove, keys} and must never throw; `current()` -> the nodes
@@ -431,6 +435,37 @@
 
     function text(nodes) {
       return backupText(slug, nodes, now());
+    }
+
+    function sortOffers() {
+      offers.sort(function (a, b) {
+        var ta = a.saved === null ? -1 : a.saved;
+        var tb = b.saved === null ? -1 : b.saved;
+        return tb - ta || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+      });
+    }
+
+    /** A key for a new copy: not offered, not this page's, not holding anything. Null if none found. */
+    function freshKey() {
+      for (var tries = 0; tries < 1000; tries++) {
+        var candidate = newKey(base);
+        if (candidate !== own && !offered(candidate) && storage.get(candidate) === null) return candidate;
+      }
+      return null;
+    }
+
+    function findOffer(key) {
+      for (var i = 0; i < offers.length; i++) {
+        if (offers[i].key === key) return offers[i];
+      }
+      return null;
+    }
+
+    /** What the page holds now if a restore of `offer` would otherwise lose it, else null. */
+    function toPreserve(offer) {
+      var nodes = opts.current();
+      if (nodes === null) return null; // nothing unsaved: the file (or the last save) holds it
+      return Model.dataBlockText(slug, nodes) === Model.dataBlockText(slug, offer.nodes) ? null : nodes;
     }
 
     /** Back to the base key once nothing is offered any more (unless that write fails). */
@@ -462,11 +497,7 @@
           if (Model.dataBlockText(slug, copy.nodes) === embedded) storage.remove(key);
           else offers.push({ key: key, saved: copy.saved, nodes: copy.nodes });
         });
-        offers.sort(function (a, b) {
-          var ta = a.saved === null ? -1 : a.saved;
-          var tb = b.saved === null ? -1 : b.saved;
-          return tb - ta || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-        });
+        sortOffers();
         return { ignored: ignored };
       },
 
@@ -479,11 +510,11 @@
       /** Back up current() to this page's key (removed when nothing is unsaved). -> false if storage failed. */
       write: function () {
         // an offered copy is never overwritten, and a new session key never lands on a stored copy
-        for (var tries = 0; offered(own) && tries < 1000; tries++) {
-          var candidate = newKey(base);
-          if (!offered(candidate) && storage.get(candidate) === null) own = candidate;
+        if (offered(own)) {
+          var fresh = freshKey();
+          if (fresh === null) return false;
+          own = fresh;
         }
-        if (offered(own)) return false;
         var nodes = opts.current();
         if (nodes === null) {
           storage.remove(own);
@@ -498,19 +529,38 @@
         settle();
       },
 
-      /** The offered copy `key`, no longer offered; call restored(key) once the page shows it. */
-      take: function (key) {
-        var found = null;
-        offers = offers.filter(function (o) {
-          if (o.key !== key) return true;
-          found = o.nodes;
-          return false;
-        });
-        return found;
+      /** Whether restoring `key` would first keep what the page holds now as an offered copy. */
+      wouldPreserve: function (key) {
+        var offer = findOffer(key);
+        return !!offer && toPreserve(offer) !== null;
       },
 
-      /** -> whether the restored copy is now safe in this page's own key (then its old key is gone). */
-      restored: function (key) {
+      /**
+       * Step 1 of a restore: keep what the page holds now (if a restore would lose it) as a new
+       * offered copy, then stop offering `key`. -> {ok: true, nodes, preserved: key|null}, or
+       * {ok: false} with nothing changed (no such offer, or the kept copy could not be written).
+       */
+      beginRestore: function (key) {
+        var offer = findOffer(key);
+        if (!offer) return { ok: false };
+        var keep = toPreserve(offer);
+        var preserved = null;
+        if (keep !== null) {
+          preserved = freshKey();
+          var saved = now();
+          if (preserved === null || !storage.set(preserved, backupText(slug, keep, saved))) return { ok: false };
+          offers.push({ key: preserved, saved: saved, nodes: keep });
+        }
+        offers = offers.filter(function (o) { return o !== offer; });
+        sortOffers();
+        return { ok: true, nodes: offer.nodes, preserved: preserved };
+      },
+
+      /**
+       * Step 2, once the page shows the restored copy: write it to the page's own key; only when
+       * that worked is the copy's old key deleted. -> whether the write worked.
+       */
+      finishRestore: function (key) {
         var ok = book.write();
         if (ok && key !== own) storage.remove(key);
         settle();
