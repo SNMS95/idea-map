@@ -118,8 +118,8 @@ hook, and SKILL.md's "check for changes each turn" rule is the fallback.
   the hook adds no noise.
 - **`export <folder> [-o out.html]`**
   - Writes one self-contained HTML file: index.html with the vendored JS inlined, plus all nodes as JSON
-    in a `<script type="application/json" id="ideamap-data">` block. `</` is escaped so Markdown can't
-    break out of the tag.
+    in a `<script type="application/json" id="ideamap-data">` block. Every `<` is escaped as `\u003c`, so
+    Markdown (`</script>`, `<!--`, `<script`) can't break out of the tag or confuse the HTML tokenizer.
   - Server/log files are not exported. The file is named `<slug>.html` by default.
 - **`import <file.html> [folder]`**: extracts the JSON back into `.md` files. If the target exists, it
   refuses unless `--overwrite` is given.
