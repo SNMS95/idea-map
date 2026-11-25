@@ -8,8 +8,11 @@ read or written through a symlink, and only regular files are ever opened:
   ``O_NONBLOCK`` (a named pipe cannot make the open wait), then checks the opened descriptor
   with ``fstat``. Where ``O_NOFOLLOW`` does not exist (Windows) the ``lstat`` check before the
   open is what is left.
-* `write_atomically` writes a fresh temporary file next to the target and renames it over the
-  target: the rename replaces a planted symlink itself, never the file it points to.
+* `create_temp` makes a fresh temporary file next to a target (random hidden name, ``O_EXCL`` and
+  ``O_NOFOLLOW``), and `write_atomically` fills one and renames it over the target: the rename
+  replaces a planted symlink itself, never the file it points to. Every writer of a file inside a
+  folder that may come from a cloned repository goes through these, never through a guessable
+  temporary name such as ``<name>.tmp``.
 
 Only the last component of a path is checked: the folder is either chosen by the caller or found
 without following links (see ``ideamap.py changes``).
@@ -17,6 +20,7 @@ without following links (see ``ideamap.py changes``).
 import errno
 import os
 import stat
+from typing import Tuple
 
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -64,29 +68,43 @@ def read_regular(path, limit: int) -> bytes:
         return f.read(limit)
 
 
-def write_atomically(path, data: bytes) -> None:
-    """Replace the file at `path` with `data` in one step, never writing through a symlink.
+def create_temp(path, mode: int = 0o600) -> Tuple[int, str]:
+    """A new temporary file in the folder of `path`: ``(open descriptor, its path)``.
 
-    The data goes to a new file in the same folder, created with ``O_EXCL`` (it must not exist) and
-    ``O_NOFOLLOW`` under a random name nobody can plant ahead of time, and is renamed over `path`:
-    a reader sees the old or the new content, and a symlink at `path` is replaced, not followed.
-    The temporary file is removed on any failure (the error is raised as it was).
+    The name is hidden (it starts with a dot, so ``*.md`` listings and the like never see it) and
+    holds 64 random bits. The file is created with ``O_EXCL`` and ``O_NOFOLLOW``, so a file or symlink
+    that somebody planted under that name is never opened or followed: that name is skipped for another.
+    `mode` is the creation mode before the umask (the default is private; ``0o666`` gives what a plain
+    ``open(path, "w")`` would). The caller writes, closes the descriptor, renames or links the file
+    into place and deletes it on failure.
     """
     path = os.fspath(path)
+    folder, name = os.path.split(path)
+    hidden = name if name.startswith(".") else "." + name
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | NOFOLLOW | BINARY
     for _ in range(_TEMP_ATTEMPTS):
-        temp = "%s.%s" % (path, os.urandom(8).hex())
+        temp = os.path.join(folder, "%s.%s.tmp" % (hidden, os.urandom(8).hex()))
         try:
-            fd = os.open(temp, flags, 0o600)
+            return os.open(temp, flags, mode), temp
         except FileExistsError:  # a planted or leftover file of that name: take another
             continue
-        break
-    else:
-        raise FileExistsError(errno.EEXIST, "no free temporary name", path)
+    # not EEXIST: callers read FileExistsError as "the target name is taken"
+    raise OSError(errno.EAGAIN, "no free temporary name", path)
+
+
+def write_atomically(path, data: bytes, mode: int = 0o600) -> None:
+    """Replace the file at `path` with `data` in one step, never writing through a symlink.
+
+    The data goes to a new file from `create_temp` in the same folder, which is renamed over `path`:
+    a reader sees the old or the new content, and a symlink at `path` is replaced, not followed.
+    `mode` as for `create_temp`. The temporary file is removed on any failure (the error is raised
+    as it was).
+    """
+    fd, temp = create_temp(path, mode)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        os.replace(temp, path)
+        os.replace(temp, os.fspath(path))
     except BaseException:
         try:
             os.unlink(temp)

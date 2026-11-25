@@ -1,4 +1,5 @@
 import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -6,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from ideamap_lib import safeio
-from ideamap_lib.safeio import UnsafeFileError, open_regular, read_regular, write_atomically
+from ideamap_lib.safeio import UnsafeFileError, create_temp, open_regular, read_regular, write_atomically
 from tests.helpers import symlink_or_skip
 
 VICTIM_BYTES = b"precious user data\n"
@@ -84,6 +85,45 @@ class OpenRegularTests(SafeIoCase):
             self.assertEqual(outcome, ["refused"])
 
 
+class CreateTempTests(SafeIoCase):
+    def make(self, path=None, mode=0o600):
+        fd, temp = create_temp(self.target if path is None else path, mode)
+        self.addCleanup(lambda: os.path.lexists(temp) and os.unlink(temp))
+        os.close(fd)
+        return temp
+
+    def test_the_name_is_hidden_random_not_markdown_and_next_to_the_target(self):
+        names = {os.path.basename(self.make(self.dir / "o1.md")) for _ in range(5)}
+        self.assertEqual(len(names), 5)
+        for name in names:
+            self.assertRegex(name, r"^\.o1\.md\.[0-9a-f]{16}\.tmp$")
+        self.assertEqual({os.path.dirname(self.make(self.dir / "o1.md"))}, {str(self.dir)})
+        self.assertRegex(os.path.basename(self.make(self.dir / ".ideamap-seen")), r"^\.ideamap-seen\.[0-9a-f]{16}\.tmp$")
+
+    def test_a_target_without_a_folder_part_gets_a_temp_file_in_the_working_directory(self):
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(str(self.dir))
+        temp = self.make("page.html")
+        self.assertEqual(os.path.dirname(temp), "")
+        self.assertRegex(temp, r"^\.page\.html\.[0-9a-f]{16}\.tmp$")
+        self.assertTrue((self.dir / temp).is_file())
+
+    def test_the_file_is_new_empty_and_private_by_default(self):
+        temp = self.make()
+        self.assertEqual(os.stat(temp).st_size, 0)
+        self.assertEqual(stat.S_IMODE(os.stat(temp).st_mode) & 0o077, 0)
+        self.assertFalse(self.target.exists())  # only the temporary file exists
+
+    def test_a_planted_symlink_at_the_chosen_name_is_skipped(self):
+        planted = self.dir / (".target.%s.tmp" % ("00" * 8))
+        symlink_or_skip(self.victim, planted)
+        with mock.patch("os.urandom", side_effect=[b"\x00" * 8, b"\x01" * 8]):
+            temp = self.make()
+        self.assertTrue(temp.endswith("0101010101010101.tmp"))
+        self.assertEqual(self.victim.read_bytes(), VICTIM_BYTES)
+
+
 class WriteAtomicallyTests(SafeIoCase):
     def test_writes_the_data_and_leaves_no_temporary_file(self):
         write_atomically(self.target, b"123")
@@ -105,21 +145,29 @@ class WriteAtomicallyTests(SafeIoCase):
         self.assertEqual(self.target.read_bytes(), b"123")
 
     def test_a_planted_name_for_the_temporary_file_is_never_written_through(self):
-        planted = "%s.%s" % (self.target, "00" * 8)
+        planted = self.dir / (".target.%s.tmp" % ("00" * 8))
         symlink_or_skip(self.victim, planted)
-        names = [b"\x00" * 8, b"\x01" * 8]
-        with mock.patch("os.urandom", side_effect=names):  # the first name is the planted one
+        with mock.patch("os.urandom", side_effect=[b"\x00" * 8, b"\x01" * 8]):  # the first name is the planted one
             write_atomically(self.target, b"123")
         self.assertEqual(self.victim.read_bytes(), VICTIM_BYTES)
-        self.assertTrue(os.path.islink(planted))
+        self.assertTrue(planted.is_symlink())
         self.assertEqual(self.target.read_bytes(), b"123")
 
     def test_gives_up_when_every_temporary_name_is_taken(self):
+        (self.dir / (".target.%s.tmp" % ("00" * 8))).write_bytes(b"")
         with mock.patch("os.urandom", return_value=b"\x00" * 8):
-            (self.dir / ("target." + "00" * 8)).write_bytes(b"")
-            with self.assertRaises(FileExistsError):
+            with self.assertRaises(OSError) as caught:
                 write_atomically(self.target, b"123")
+        self.assertNotIsInstance(caught.exception, FileExistsError)  # callers read that as "the target name is taken"
         self.assertFalse(self.target.exists())
+
+    def test_the_mode_argument_goes_through_the_umask(self):
+        for umask, mode, expected in ((0o022, 0o666, 0o644), (0o027, 0o666, 0o640), (0o022, 0o600, 0o600)):
+            with self.subTest(umask=oct(umask), mode=oct(mode)):
+                self.addCleanup(os.umask, os.umask(umask))
+                write_atomically(self.target, b"1", mode)
+                self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), expected)
+                self.target.unlink()
 
     def test_removes_the_temporary_file_when_the_rename_fails(self):
         with mock.patch("os.replace", side_effect=OSError("boom")):

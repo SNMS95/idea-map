@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -543,6 +544,78 @@ class SymlinkedLogTests(WriteApiTestCase):
         self.assertEqual(status, 200)
         self.assertEqual([(e["action"], e["id"]) for e in self.log()], [("updated", "o1")])
         self.assertFalse(self.link.is_symlink())
+
+
+class PlantedTempFileTests(WriteApiTestCase):
+    """A symlink planted at a guessable temp name must not make a save write the node text onto another file."""
+
+    PLANTED = (".{id}.md.tmp", "{id}.md.tmp", ".{id}.md.new", ".{id}.md.ideamap-tmp", "{id}.md~")
+
+    def setUp(self):
+        super().setUp()
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.victim = Path(outside.name) / "victim.txt"
+        self.victim.write_bytes(VICTIM_BYTES)
+
+    def plant(self, node_id: str):
+        for pattern in self.PLANTED:
+            symlink_or_skip(self.victim, self.folder / pattern.format(id=node_id))
+
+    def test_put_does_not_write_through_a_symlink_at_a_guessable_temp_name(self):
+        self.plant("o1")
+        node = self.get_node("o1")
+        status, saved = req(self.base, "PUT", "/api/nodes/o1", {"mtime": node["mtime"], "fields": {"summary": "kept"}})
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["fields"]["summary"], "kept")
+        self.assertEqual(self.get_node("o1")["fields"]["summary"], "kept")
+        self.assertEqual(self.victim.read_bytes(), VICTIM_BYTES)
+        self.assertFalse(self.path("o1").is_symlink())
+
+    def test_post_does_not_write_through_a_symlink_at_a_guessable_temp_name(self):
+        self.plant("new-idea")
+        status, created = req(self.base, "POST", "/api/nodes", {"parent": "q1", "kind": "option", "title": "New idea"})
+        self.assertEqual((status, created["id"]), (201, "new-idea"))
+        self.assertEqual(self.victim.read_bytes(), VICTIM_BYTES)
+        self.assertEqual(self.get_node("new-idea")["fields"]["title"], "New idea")
+        self.assertFalse(self.path("new-idea").is_symlink())
+
+    def test_the_temp_file_is_hidden_and_not_markdown_so_no_listing_picks_it_up(self):
+        seen = []
+        real_replace, real_link = os.replace, os.link
+
+        def spy_replace(src, dst):
+            seen.append(os.path.basename(src))
+            real_replace(src, dst)
+
+        def spy_link(src, dst):
+            seen.append(os.path.basename(src))
+            real_link(src, dst)
+
+        node = self.get_node("o1")
+        with mock.patch("os.replace", side_effect=spy_replace), mock.patch("os.link", side_effect=spy_link):
+            req(self.base, "PUT", "/api/nodes/o1", {"mtime": node["mtime"], "fields": {"summary": "x"}})
+            req(self.base, "POST", "/api/nodes", {"parent": "q1", "kind": "option", "title": "Fresh"})
+        self.assertEqual(len(seen), 2)
+        for name in seen:
+            self.assertTrue(name.startswith("."), name)
+            self.assertFalse(name.lower().endswith(".md"), name)
+        self.assertEqual(len(set(seen)), 2)  # a different name each time
+
+    def test_node_files_keep_the_mode_the_umask_gives_them(self):
+        for umask, expected in ((0o022, 0o644), (0o027, 0o640)):
+            with self.subTest(umask=oct(umask)):
+                self.addCleanup(os.umask, os.umask(umask))
+                node = self.get_node("o1")
+                status, _ = req(self.base, "PUT", "/api/nodes/o1", {"mtime": node["mtime"], "fields": {"summary": oct(umask)}})
+                self.assertEqual(status, 200)
+                status, created = req(self.base, "POST", "/api/nodes",
+                                      {"parent": "q1", "kind": "option", "title": "Mode %o" % umask})
+                self.assertEqual(status, 201)
+                for node_id in ("o1", created["id"]):
+                    mode = stat.S_IMODE(self.path(node_id).stat().st_mode)
+                    self.assertEqual(mode, expected, node_id)
+                    self.assertEqual(mode & 0o002, 0)  # never world-writable, never forced to 0600
 
 
 class ActivityLogTests(unittest.TestCase):

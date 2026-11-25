@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import urlsplit
 
+from ideamap_lib import safeio
 from ideamap_lib.activity import log_event
 from ideamap_lib.nodes import (
     KINDS,
@@ -321,19 +322,26 @@ class Handler(BaseHTTPRequestHandler):
         (as the filesystem compares names, so ``Readme.md`` blocks ``readme``).
         """
         path = self.server.folder / (node.id + ".md")
-        tmp = path.with_name(".%s.tmp" % path.name)  # not *.md, so readers never pick it up
         text = serialize_node(node)
+        # a new hidden file under a random name, not *.md (so readers never pick it up) and not a name
+        # that a cloned repository could have planted a symlink at: the text never goes through one.
+        # 0o666 before the umask, as a plain open(path, "w") would give
+        fd, tmp = safeio.create_temp(path, 0o666)
         try:
-            tmp.write_text(text, encoding="utf-8")
+            with os.fdopen(fd, "wb") as f:
+                f.write(text.encode("utf-8"))
             # the mtime of the inode we wrote, taken before it gets its final name: an external edit
             # landing after the rename must not be mistaken for ours (the client would then overwrite it)
-            mtime = tmp.stat().st_mtime
+            mtime = os.stat(tmp).st_mtime
             if create:
-                os.link(str(tmp), str(path))  # fails if the name exists, unlike a rename
+                os.link(tmp, str(path))  # fails if the name exists, unlike a rename
             else:
-                os.replace(str(tmp), str(path))
+                os.replace(tmp, str(path))
         finally:
-            tmp.unlink(missing_ok=True)  # gone after a rename; the extra name after a link; leftovers on failure
+            try:
+                os.unlink(tmp)  # gone after a rename; the extra name after a link; leftovers on failure
+            except FileNotFoundError:
+                pass
         saved = parse_node(node.id, text)
         saved.mtime = mtime
         return saved

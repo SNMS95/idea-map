@@ -3,6 +3,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -14,7 +15,7 @@ from unittest import mock
 from ideamap_lib import share
 from ideamap_lib.nodes import Node, clean_value, load_folder, normalize_newlines, serialize_node
 from ideamap_lib.share import ShareError, data_block_text, export_folder, import_file
-from tests.helpers import EXAMPLE, make_basic, run_main, write_node
+from tests.helpers import EXAMPLE, make_basic, run_main, symlink_or_skip, write_node
 
 HOSTILE = "</script><!-- <script> $& \\1 \\\\ ' \" é 日本"  # `<!--` + `<script>` with no `-->` is deliberate
 SKELETON = (
@@ -334,6 +335,77 @@ class ExportTests(ExportCase):
         py = data_block_text("s", [Node(n["id"], n["fields"], n["details"], n["notes"]) for n in nodes])
         self.assertEqual(py, js)
         self.assertNotIn("<", py)
+
+
+class ExportTempFileTests(ExportCase):
+    """`export --overwrite` writes a temp file first: a symlink planted at a guessable name is never written through."""
+
+    PLANTED = (".out.html.ideamap-tmp", ".out.html.tmp", "out.html.tmp", ".out.html.new", "out.html~")
+
+    def setUp(self):
+        super().setUp()
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.victim = Path(outside.name) / "victim.txt"
+        self.victim.write_bytes(b"precious user data\n")
+        self.out = self.tmp / "out.html"
+        self.out.write_text("an older export", encoding="utf-8")
+
+    def plant(self):
+        for name in self.PLANTED:
+            symlink_or_skip(self.victim, self.tmp / name)
+
+    def test_overwrite_does_not_write_through_a_symlink_at_a_guessable_temp_name(self):
+        self.plant()
+        code, out, err = run_main(["export", self.folder, "-o", self.out, "--overwrite"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "%s\n" % self.out)
+        self.assertEqual(self.victim.read_bytes(), b"precious user data\n")
+        self.assertIn('id="ideamap-data"', self.out.read_text(encoding="utf-8"))
+        self.assertFalse(self.out.is_symlink())
+
+    def test_overwrite_replaces_a_symlinked_output_without_touching_its_target(self):
+        self.out.unlink()
+        symlink_or_skip(self.victim, self.out)
+        self.assertEqual(export_folder(self.folder, self.out, overwrite=True), self.out)
+        self.assertEqual(self.victim.read_bytes(), b"precious user data\n")
+        self.assertFalse(self.out.is_symlink())
+        self.assertIn('id="ideamap-data"', self.out.read_text(encoding="utf-8"))
+
+    def test_the_temp_file_is_hidden_and_leaves_nothing_behind(self):
+        names = []
+        real_replace = os.replace
+
+        def spy(src, dst):
+            names.append(os.path.basename(src))
+            real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=spy):
+            export_folder(self.folder, self.out, overwrite=True)
+            export_folder(self.folder, self.out, overwrite=True)
+        self.assertEqual(len(set(names)), 2)
+        for name in names:
+            self.assertTrue(name.startswith("."), name)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["demo", "out.html"])
+
+    def test_a_failed_overwrite_keeps_the_old_page_and_leaves_no_temp_file(self):
+        with mock.patch("os.replace", side_effect=OSError("boom")):
+            with self.assertRaises(ShareError):
+                export_folder(self.folder, self.out, overwrite=True)
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "an older export")
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["demo", "out.html"])
+
+    def test_the_page_keeps_the_mode_the_umask_gives_it(self):
+        for umask, expected in ((0o022, 0o644), (0o027, 0o640)):
+            with self.subTest(umask=oct(umask)):
+                self.addCleanup(os.umask, os.umask(umask))
+                self.out.unlink()
+                export_folder(self.folder, self.out)  # without --overwrite
+                self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), expected)
+                export_folder(self.folder, self.out, overwrite=True)
+                mode = stat.S_IMODE(self.out.stat().st_mode)
+                self.assertEqual(mode, expected)
+                self.assertEqual(mode & 0o002, 0)  # not world-writable, and not forced to 0600
 
 
 class ImportCase(unittest.TestCase):

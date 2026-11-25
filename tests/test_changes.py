@@ -3,10 +3,13 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from ideamap_lib import activity
 from ideamap_lib.activity import LOG_NAME, SEEN_NAME, format_changes, log_event, pending_changes
 from tests.helpers import make_basic, run_main, symlink_or_skip
 
@@ -551,6 +554,152 @@ class OutputHardeningTests(HostileRepoCase):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertIn("and 10 more", result.stdout)
         self.assertEqual(len(result.stdout.splitlines()), 1 + 50 + 1)
+
+
+MIB = 1 << 20
+
+
+def entry_line(node_id, action="updated"):
+    return json.dumps({"time": "2026-01-01T00:00:00", "action": action, "id": node_id}).encode("utf-8") + b"\n"
+
+
+def write_big(path, block, size):
+    """Write `block` repeated until the file is at least `size` bytes; return the size."""
+    count = size // len(block) + 1
+    with open(str(path), "wb") as f:
+        for _ in range(count):
+            f.write(block)
+    return count * len(block)
+
+
+def seen_offset(folder):
+    return int((Path(folder) / SEEN_NAME).read_text(encoding="utf-8"))
+
+
+class BoundedReadTests(HostileRepoCase):
+    """The hook reads at most `MAX_READ_BYTES` (1 MiB) of the log per run: a planted huge log cannot slow every prompt."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.folder / LOG_NAME
+
+    def drain(self, limit):
+        """Run `pending_changes` until the whole log is consumed; return (ids in order, offsets after each run)."""
+        ids, offsets = [], []
+        for _ in range(limit):
+            ids.extend(e["id"] for e in pending_changes(self.folder))
+            offsets.append(seen_offset(self.folder))
+            if offsets[-1] == self.log.stat().st_size:
+                return ids, offsets
+        self.fail("the log was not consumed within %d runs (offsets %r)" % (limit, offsets[-3:]))
+
+    def test_the_default_window_is_one_mebibyte(self):
+        self.assertEqual(activity.MAX_READ_BYTES, MIB)
+
+    def test_a_50_mb_log_is_handled_in_well_under_a_second(self):
+        block = b"".join(entry_line("n%05d" % i) for i in range(16000))
+        size = write_big(self.log, block, 50 * MIB)
+        self.assertGreater(size, 50 * MIB)
+        start = time.perf_counter()
+        code, out, err = run_main(["changes"])
+        elapsed = time.perf_counter() - start
+        self.assertEqual((code, err), (0, ""))
+        self.assertLess(elapsed, 1.0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 1 + 50 + 1)  # the existing output cap still applies
+        self.assertRegex(lines[-1], r"^- \u2026and \d+ more$")
+        consumed = seen_offset(self.folder)
+        self.assertTrue(0 < consumed <= MIB, consumed)  # one window, cut at a line end
+        self.assertEqual(self.log.read_bytes()[consumed - 1:consumed], b"\n")
+
+    def test_memory_stays_bounded_for_a_big_log(self):
+        block = b"".join(entry_line("n%05d" % i) for i in range(16000))
+        write_big(self.log, block, 20 * MIB)
+        tracemalloc.start()
+        try:
+            entries = pending_changes(self.folder)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertTrue(entries)
+        self.assertLess(peak, 64 * MIB, "peak %.0f MiB for a 20 MiB log" % (peak / MIB))
+
+    def test_cheap_to_write_junk_is_cheap_to_skip(self):
+        # lines that cost the most per byte to reject: nothing but line ends, tiny JSON-ish stubs, and a
+        # log made of one endless line (no newline at all)
+        for name, block in (
+            ("newlines", b"\n" * 65536),
+            ("open brace", b"{\n" * 32768),
+            ("bracket", b"[\n" * 32768),
+            ("action only", b'{"action"\n' * 8192),
+            ("both keys, bad json", b'{"action""id"\n' * 8192),
+            ("valid json, bad action", b'{"action":"x","id":"y"}\n' * 4096),
+            ("zero bytes", b"\0" * 65536),
+        ):
+            with self.subTest(name):
+                write_big(self.log, block, 8 * MIB)
+                (self.folder / SEEN_NAME).unlink(missing_ok=True)
+                start = time.perf_counter()
+                self.assertEqual(run_main(["changes"]), (0, "", ""))
+                self.assertLess(time.perf_counter() - start, 1.0)
+                self.assertTrue(0 < seen_offset(self.folder) <= MIB)
+
+    def test_runs_work_off_a_big_log_completely_and_in_order(self):
+        ids = ["n%07d" % i for i in range(50000)]  # about 3.4 MiB: four windows
+        self.log.write_bytes(b"".join(entry_line(i) for i in ids))
+        self.assertGreater(self.log.stat().st_size, 3 * MIB)
+        seen, offsets = self.drain(limit=6)
+        self.assertEqual(seen, ids)  # every entry exactly once, oldest first
+        self.assertGreaterEqual(len(offsets), 4)
+        self.assertEqual(offsets, sorted(set(offsets)))  # every run made progress
+        self.assertTrue(all(b - a <= MIB for a, b in zip([0] + offsets, offsets)))  # and none took more than a window
+        self.assertEqual(pending_changes(self.folder), [])
+        self.assertEqual(run_main(["changes"]), (0, "", ""))
+
+    def test_a_window_boundary_inside_a_line_loses_nothing(self):
+        ids = ["n%04d" % i for i in range(400)]
+        self.log.write_bytes(b"".join(entry_line(i) for i in ids))
+        for cap in (200, 333, 1000, 4096):  # none of them a multiple of the line length
+            with self.subTest(cap=cap):
+                (self.folder / SEEN_NAME).unlink(missing_ok=True)
+                with mock.patch.object(activity, "MAX_READ_BYTES", cap):
+                    seen, offsets = self.drain(limit=2 * self.log.stat().st_size // cap + 5)  # a run may use under half a window
+                self.assertEqual(seen, ids)
+
+    def test_new_entries_after_a_big_log_are_picked_up(self):
+        self.log.write_bytes(b"".join(entry_line("old%d" % i) for i in range(30000)))
+        self.drain(limit=6)
+        log_event(self.folder, "created", "fresh")
+        self.assertEqual([e["id"] for e in pending_changes(self.folder)], ["fresh"])
+
+    def test_a_line_longer_than_the_window_is_skipped_so_the_log_still_moves_on(self):
+        # chosen behavior: when a window holds no line end at all, the whole window is skipped (the offset
+        # moves to its end, nothing from it is reported) and the next run goes on from there
+        giant = b'{"action": "updated", "id": "evil"}' + b" " * 10000  # one line, far over the 4096 window
+        self.log.write_bytes(entry_line("before") + giant + b"\n" + entry_line("after"))
+        with mock.patch.object(activity, "MAX_READ_BYTES", 4096):
+            seen, offsets = self.drain(limit=10)
+        self.assertEqual(seen, ["before", "after"])  # the giant line is never reported, the log goes on
+        self.assertEqual(offsets, sorted(set(offsets)))
+
+    def test_a_log_without_any_line_end_does_not_stall(self):
+        self.log.write_bytes(b"x" * (3 * 4096 + 17))
+        with mock.patch.object(activity, "MAX_READ_BYTES", 4096):
+            for expected in (4096, 8192, 12288):
+                self.assertEqual(pending_changes(self.folder), [])
+                self.assertEqual(seen_offset(self.folder), expected)
+            # the last 17 bytes are less than a window: an unfinished line, which waits for its line end
+            self.assertEqual(pending_changes(self.folder), [])
+            self.assertEqual(seen_offset(self.folder), 12288)
+            with open(str(self.log), "ab") as f:
+                f.write(b"\n" + entry_line("done"))
+            self.assertEqual([e["id"] for e in pending_changes(self.folder)], ["done"])
+
+    def test_a_small_log_is_read_as_before(self):
+        log_event(self.folder, "updated", "o1")
+        size = self.log.stat().st_size
+        self.assertEqual([e["id"] for e in pending_changes(self.folder)], ["o1"])
+        self.assertEqual(seen_offset(self.folder), size)
 
 
 class FormatChangesTests(unittest.TestCase):

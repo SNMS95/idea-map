@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
+from ideamap_lib import safeio
 from ideamap_lib.nodes import (
     BRAINSTORMS_DIR,
     NOTES_HEADING,
@@ -163,12 +164,10 @@ def _write_page(out: Path, page: str, overwrite: bool) -> None:
     data = page.encode("utf-8")
     try:
         if overwrite:
-            tmp = out.with_name(".%s.ideamap-tmp" % out.name)
-            try:
-                tmp.write_bytes(data)
-                os.replace(str(tmp), str(out))
-            finally:
-                tmp.unlink(missing_ok=True)
+            # a new hidden temp file under a random name, then a rename: never through a symlink planted
+            # at a guessable temp name, and a symlink at `out` itself is replaced, not followed.
+            # 0o666 before the umask, as a plain write gives
+            safeio.write_atomically(out, data, 0o666)
             return
         with open(str(out), "xb") as f:  # exclusive: never replaces a file that appeared in the meantime
             try:

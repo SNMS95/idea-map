@@ -1,4 +1,5 @@
 """Activity log: one jsonl line per write the app makes, so edits made in the browser can be told apart from the user's own."""
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ ACTIONS = ("created", "updated", "deleted")  # the only actions that are ever pr
 MAX_ID_LEN = 64  # longer ids are dropped: ideamap's own are at most 48 characters
 MAX_PRINTED = 50  # entries printed per folder and run; the rest is only counted
 MAX_OFFSET_BYTES = 64  # a stored offset is a short number
+MAX_READ_BYTES = 1 << 20  # at most this much of the log is read per run: a planted huge log must not slow every prompt
 
 
 def log_event(folder: Path, action: str, node_id: str) -> None:
@@ -39,6 +41,13 @@ def pending_changes(folder: Path) -> List[dict]:
     The folder may come from a cloned repository, so neither file is read or written through a
     symlink: a log that is one (or is not a regular file) has no entries, a seen file that is one
     counts as missing and is then replaced by a real file (`safeio`).
+
+    It also never reads more than `MAX_READ_BYTES` of the log per call, from the stored offset on,
+    so that a planted multi-gigabyte log costs a bounded time and memory on every prompt. The
+    read is cut after its last complete line and the offset only moves that far, so a big log is
+    worked off over successive calls. A window with no line end at all (one line longer than the
+    window) is skipped whole: the offset moves to the end of the window, nothing from it is
+    reported, and the call after that goes on from there, so the log can never stall on it.
     """
     folder = Path(folder)
     log_path, seen_path = folder / LOG_NAME, folder / SEEN_NAME
@@ -48,16 +57,19 @@ def pending_changes(folder: Path) -> List[dict]:
             stored = _read_offset(seen_path)
             offset = stored if stored is not None and 0 <= stored <= size else 0  # beyond the end: the log was replaced
             log.seek(offset)
-            data = log.read(size - offset)
+            data = log.read(min(size - offset, MAX_READ_BYTES))
     except OSError:  # missing, a symlink, a pipe, unreadable
         return []
-    data = data[: data.rfind(b"\n") + 1]  # a line still being written is picked up next time
-    if offset + len(data) != stored:
+    consumed = data.rfind(b"\n") + 1  # a line still being written is picked up next time
+    if consumed == 0 and len(data) >= MAX_READ_BYTES:  # no line end in a whole window: skip it
+        consumed, data = len(data), b""
+    data = data[:consumed]
+    if offset + consumed != stored:
         try:
-            safeio.write_atomically(seen_path, str(offset + len(data)).encode("ascii"))
+            safeio.write_atomically(seen_path, str(offset + consumed).encode("ascii"))
         except OSError:
             pass  # read-only folder: the same entries are reported again next time, which beats crashing
-    return [entry for entry in map(_parse_entry, data.split(b"\n")) if entry is not None]
+    return [entry for entry in map(_parse_entry, io.BytesIO(data)) if entry is not None]
 
 
 def _read_offset(seen_path: Path) -> Optional[int]:
@@ -75,6 +87,8 @@ def _parse_entry(raw: bytes) -> Optional[dict]:
     valid node id (no newlines, no path separators, at most `MAX_ID_LEN` characters) is treated as
     corrupt: a planted log can otherwise print readable sentences as hyphenated "ids".
     """
+    if b'"action"' not in raw or b'"id"' not in raw:  # junk, rejected without the cost of parsing it
+        return None
     try:
         entry = json.loads(raw.decode("utf-8"))
     except ValueError:  # includes UnicodeDecodeError
