@@ -36,8 +36,9 @@ Say what you want in plain words:
 - "Map this brainstorm." or "Open the idea map in `brainstorms/side-project-name`."
 - "Share this idea map."
 
-You can also invoke the skill by name: `/ideamap:ideamap <topic>` for the plugin, `/ideamap <topic>` for a copy in `~/.claude/skills/`.
-<!-- TASK 12: confirm the exact invocation -->
+You can also invoke the skill by name. With the plugin, `/ideamap:ideamap <topic>` and the short form `/ideamap <topic>` both work. With a copied skill, use `/ideamap <topic>`.
+
+These three forms were checked with Claude Code 2.1.332 in print mode (`claude -p`). The copied skill was tested as a project skill in `.claude/skills/ideamap/`, not in `~/.claude/skills/`; both are loaded the same way. The short form for the plugin may stop working if another skill or command named `ideamap` is installed. In that case, use `/ideamap:ideamap`.
 
 What happens:
 

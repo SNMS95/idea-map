@@ -259,9 +259,11 @@ class ReadmeTests(unittest.TestCase):
             "Save",
             "local storage",
             "## Notes",
-            "<!-- TASK 12: confirm the exact invocation -->",
+            "/ideamap:ideamap <topic>",  # the invocations checked end to end (Task 12)
+            "/ideamap <topic>",
         ):
             self.assertIn(required, text)
+        self.assertNotIn("TASK 12", text)
         # the hook cannot see a brainstorm outside ./brainstorms/*/, and the README says what to do then
         self.assertIn("hook only watches `./brainstorms/*/`", text)
         self.assertRegex(text, r"(?s)hook only watches.*changes <folder>")
