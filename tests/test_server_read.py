@@ -1,12 +1,27 @@
+import http.client
 import io
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
+from urllib.parse import urlsplit
 
 from ideamap_lib.nodes import NoRootError
 from ideamap_lib.server import create_server
 from tests.helpers import make_basic, req, req_raw, serving
+
+
+def get_without_host(base: str, path: str) -> int:
+    """GET with no Host header at all (http.client normally always sends one); return the status."""
+    conn = http.client.HTTPConnection(urlsplit(base).netloc, timeout=10)
+    try:
+        conn.putrequest("GET", path, skip_host=True)
+        conn.endheaders()
+        return conn.getresponse().status
+    finally:
+        conn.close()
 
 
 class ServerReadTests(unittest.TestCase):
@@ -142,6 +157,93 @@ class ServerReadTests(unittest.TestCase):
         for method in ("POST", "PUT", "DELETE"):
             status, _ = req(base, method, "/api/nodes", body={}, headers={"Origin": "http://evil.example"})
             self.assertEqual(status, 403, method)
+
+    def test_missing_and_empty_host_rejected(self):
+        base = self.serve()
+        self.assertEqual(get_without_host(base, "/api/nodes"), 403)
+        self.assertEqual(get_without_host(base, "/"), 403)
+        status, body = req(base, "GET", "/api/nodes", headers={"Host": ""})
+        self.assertEqual(status, 403)
+        self.assertIn("error", body)
+
+    def test_odd_static_paths_404(self):
+        base = self.serve()
+        for path in ("/vendor/../index.html", "/%69ndex.html", "/index.html/", "//index.html/", "/vendor/"):
+            status, body = req(base, "GET", path)
+            self.assertEqual(status, 404, path)
+            self.assertIn("error", body, path)
+
+    def test_malformed_request_target_is_400_json(self):
+        base = self.serve()
+        host = urlsplit(base).netloc
+        err = io.StringIO()
+        with redirect_stderr(err):
+            status, body = req(base, "GET", "http://[/api/nodes", headers={"Host": host})
+        self.assertEqual(status, 400)
+        self.assertIn("error", body)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(req(base, "GET", "/api/nodes")[0], 200)  # and the server is still fine
+
+    def test_malformed_request_target_is_guarded_first(self):
+        base = self.serve()
+        status, _ = req(base, "GET", "http://[/api/nodes", headers={"Host": "evil.example"})
+        self.assertEqual(status, 403)
+
+    def test_unexpected_exception_is_500_without_details(self):
+        base = self.serve()
+        err = io.StringIO()
+        with mock.patch("ideamap_lib.server.load_folder", side_effect=RuntimeError("boom /secret/path")):
+            with redirect_stderr(err):
+                status, headers, raw = req_raw(base, "GET", "/api/nodes")
+        self.assertEqual(status, 500)
+        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        self.assertEqual(json.loads(raw.decode("utf-8")), {"error": "internal error"})
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(req(base, "GET", "/api/nodes")[0], 200)
+
+    def test_connection_errors_print_nothing(self):
+        server = create_server(self.folder)
+        self.addCleanup(server.server_close)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            try:
+                raise RuntimeError("boom")
+            except RuntimeError:
+                server.handle_error(None, ("127.0.0.1", 1))
+        self.assertEqual(err.getvalue(), "")
+
+    def test_head_options_patch_are_guarded_then_405(self):
+        base = self.serve()
+        for method in ("HEAD", "OPTIONS", "PATCH"):
+            for path in ("/api/nodes", "/", "/nope"):
+                status, _, _ = req_raw(base, method, path, headers={"Host": "evil.example"})
+                self.assertEqual(status, 403, (method, path))
+                origin = {"Origin": "http://evil.example"}
+                self.assertEqual(req_raw(base, method, path, headers=origin)[0], 403, (method, path))
+            status, headers, raw = req_raw(base, method, "/api/nodes")
+            self.assertEqual(status, 405, method)
+            self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+            self.assertEqual(headers["Allow"], "GET, PUT, POST, DELETE")
+            if method != "HEAD":  # a HEAD response carries headers only
+                self.assertIn("error", json.loads(raw.decode("utf-8")))
+            else:
+                self.assertEqual(raw, b"")
+
+    def test_security_headers_on_every_response(self):
+        base = self.serve()
+        cases = (
+            (200, "GET", "/api/nodes", {}),
+            (200, "GET", "/", {}),
+            (404, "GET", "/nope", {}),
+            (403, "GET", "/api/nodes", {"Host": "evil.example"}),
+            (405, "OPTIONS", "/api/nodes", {}),
+            (415, "POST", "/api/nodes", {"Content-Type": "text/plain"}),
+        )
+        for expected, method, path, headers in cases:
+            status, resp_headers, _ = req_raw(base, method, path, body={} if method == "POST" else None, headers=headers)
+            self.assertEqual(status, expected, (method, path))
+            self.assertEqual(resp_headers["X-Frame-Options"], "DENY", (method, path))
+            self.assertEqual(resp_headers["Content-Security-Policy"], "frame-ancestors 'none'", (method, path))
 
     def test_requests_are_not_logged_to_stderr(self):
         base = self.serve()

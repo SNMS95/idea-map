@@ -2,16 +2,38 @@
 
 The server is a localhost service that any web page in the user's browser could try to
 call, so every request passes the Host check (DNS rebinding) and the Origin check (CSRF)
-before it is routed anywhere.
+before it is routed anywhere. Writes additionally need a JSON Content-Type, and every
+check-and-write on the folder runs under ``server.write_lock``.
 """
+import errno
 import json
+import os
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Dict, Optional
 from urllib.parse import urlsplit
 
-from ideamap_lib.nodes import ROOT_ID, NoRootError, load_folder
+from ideamap_lib.activity import log_event
+from ideamap_lib.nodes import (
+    KINDS,
+    NOTES_HEADING,
+    ROOT_ID,
+    SLUG_RE,
+    STATUSES,
+    Node,
+    NodeFormatError,
+    NoRootError,
+    build_tree,
+    clean_value,
+    descendants,
+    load_folder,
+    now_iso,
+    parse_node,
+    serialize_node,
+    slugify_unique,
+)
 
 APP_DIR = Path(__file__).resolve().parent.parent
 STATIC_RE = re.compile(r"/(vendor/)?[A-Za-z0-9._-]+\.(js|css|html)")
@@ -20,11 +42,30 @@ CONTENT_TYPES = {
     "js": "text/javascript; charset=utf-8",
     "css": "text/css; charset=utf-8",
 }
+NODES_PATH = "/api/nodes"
+NODE_PREFIX = "/api/nodes/"
+ALLOW = "GET, PUT, POST, DELETE"
+MAX_BODY = 1024 * 1024
+CREATABLE_KINDS = ("question", "option")
+ENUMS = {"status": STATUSES, "kind": KINDS}
+
+
+class ApiError(Exception):
+    """A request that must be answered with an error status and ``{"error": message, **extra}``."""
+
+    def __init__(self, status: int, message: str, extra: Optional[dict] = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.extra = extra or {}
 
 
 class IdeamapServer(ThreadingHTTPServer):
     folder: Path
     write_lock: threading.Lock
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        pass  # a dying connection must not dump a traceback on the terminal that started the server
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -47,17 +88,44 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         self._dispatch("DELETE")
 
+    def do_HEAD(self) -> None:
+        self._dispatch("HEAD")
+
+    def do_OPTIONS(self) -> None:
+        self._dispatch("OPTIONS")
+
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
+
     def _dispatch(self, method: str) -> None:
-        if not self._guard():
-            return
-        path = urlsplit(self.path).path
+        """Guards, then routing; the one place that turns failures into JSON error responses."""
+        try:
+            if not self._guard():
+                return
+            try:
+                path = urlsplit(self.path).path
+            except ValueError:
+                raise ApiError(400, "malformed request target") from None
+            self._route(method, path)
+        except ApiError as e:
+            self._send_json(e.status, dict(e.extra, error=e.message))
+        except Exception:  # noqa: BLE001 - never leak a traceback to the client or the terminal
+            self._send_json(500, {"error": "internal error"})
+
+    def _route(self, method: str, path: str) -> None:
         if method == "GET":
-            if path == "/api/nodes":
+            if path == NODES_PATH:
                 self._get_nodes()
             else:
                 self._get_static(path)
+        elif method == "POST" and path == NODES_PATH:
+            self._post_node()
+        elif method == "PUT" and path.startswith(NODE_PREFIX):
+            self._put_node(path[len(NODE_PREFIX):])
+        elif method == "DELETE" and path.startswith(NODE_PREFIX):
+            self._delete_node(path[len(NODE_PREFIX):])
         else:
-            self._send_json(405, {"error": "method not allowed"})
+            self._send_json(405, {"error": "method not allowed"}, {"Allow": ALLOW})
 
     # -- guards --
 
@@ -85,37 +153,192 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(
             200,
             {"slug": folder.name, "nodes": [n.to_json() for n in nodes], "warnings": warnings},
-            no_store=True,
+            {"Cache-Control": "no-store"},
         )
 
     def _get_static(self, path: str) -> None:
         if path == "/":
             path = "/index.html"
         if not STATIC_RE.fullmatch(path):
-            self._send_json(404, {"error": "not found"})
-            return
-        file = APP_DIR / path[1:]
+            raise ApiError(404, "not found")
         try:
-            data = file.read_bytes()
+            data = (APP_DIR / path[1:]).read_bytes()
         except OSError:  # missing, or a directory
-            self._send_json(404, {"error": "not found"})
-            return
+            raise ApiError(404, "not found") from None
         self._send(200, data, CONTENT_TYPES[path.rsplit(".", 1)[1]])
+
+    # -- write handlers: each takes write_lock around its whole check-and-write --
+
+    def _put_node(self, node_id: str) -> None:
+        """Update one node. ``mtime`` is the file mtime the client last saw; a mismatch is a 409."""
+        self._check_id(node_id)
+        body = self._read_json_object()
+        with self.server.write_lock:
+            stored = self._read_node(node_id)
+            client_mtime = body.get("mtime")
+            if isinstance(client_mtime, bool) or not isinstance(client_mtime, (int, float)):
+                raise ApiError(400, "mtime must be the number from the last read")
+            updated = self._updated_node(stored, body)
+            if client_mtime != stored.mtime:
+                raise ApiError(409, "the file changed on disk since you loaded it",
+                               {"current": stored.to_json()})
+            saved = self._write_node(updated)
+            log_event(self.server.folder, "updated", node_id)
+        self._send_json(200, saved.to_json())
+
+    def _post_node(self) -> None:
+        """Create a child node under ``parent``; the id is slugged from the title."""
+        body = self._read_json_object()
+        parent, kind, title = body.get("parent"), body.get("kind"), body.get("title")
+        if kind not in CREATABLE_KINDS:
+            raise ApiError(400, "kind must be one of: " + ", ".join(CREATABLE_KINDS))
+        if not isinstance(parent, str) or not isinstance(title, str):
+            raise ApiError(400, "parent and title must be strings")
+        folder = self.server.folder
+        with self.server.write_lock:
+            nodes, _ = load_folder(folder)
+            known = {n.id for n in nodes}
+            if parent not in known:
+                raise ApiError(404, "no such parent idea: " + parent)
+            # files that fail to load still own their name: never write over them
+            taken = known | {p.stem for p in folder.glob("*.md")}
+            node = Node(slugify_unique(title, taken), {
+                "title": clean_value(title),
+                "parent": parent,
+                "kind": kind,
+                "status": "open",
+                "summary": "",
+                "created": now_iso(),
+            })
+            saved = self._write_node(node)
+            log_event(folder, "created", node.id)
+        self._send_json(201, saved.to_json())
+
+    def _delete_node(self, node_id: str) -> None:
+        """Delete a node and all its descendants."""
+        self._check_id(node_id)
+        if node_id == ROOT_ID:
+            raise ApiError(400, "the root idea cannot be deleted")
+        folder = self.server.folder
+        with self.server.write_lock:
+            nodes, _ = load_folder(folder)
+            if node_id not in {n.id for n in nodes}:
+                raise ApiError(404, "no such idea: " + node_id)
+            ids = [node_id] + descendants(build_tree(nodes), node_id)
+            for victim in reversed(ids):  # children first: an interrupted delete leaves no orphans
+                (folder / (victim + ".md")).unlink(missing_ok=True)
+            for victim in ids:
+                log_event(folder, "deleted", victim)
+        self._send_json(200, {"deleted": ids})
+
+    # -- helpers for the write handlers --
+
+    @staticmethod
+    def _check_id(node_id: str) -> None:
+        if not SLUG_RE.match(node_id):
+            raise ApiError(400, "invalid id (use a-z, 0-9 and '-')")
+
+    def _read_json_object(self) -> dict:
+        """The request body as a dict; 415 unless it is declared JSON, 400/413 when it is unusable."""
+        if self.headers.get_content_type() != "application/json":
+            raise ApiError(415, "Content-Type must be application/json")
+        length = self.headers.get("Content-Length", "")
+        if not (length.isascii() and length.isdigit()):
+            raise ApiError(400, "Content-Length header required")
+        if int(length) > MAX_BODY:
+            raise ApiError(413, "request body too large")
+        try:
+            data = json.loads(self.rfile.read(int(length)).decode("utf-8"))
+        except (ValueError, RecursionError):  # bad JSON, bad UTF-8, or nested too deeply
+            raise ApiError(400, "request body must be valid JSON") from None
+        if not isinstance(data, dict):
+            raise ApiError(400, "request body must be a JSON object")
+        return data
+
+    def _read_node(self, node_id: str) -> Node:
+        """Load one node from disk; its ``mtime`` is read before its text, so a race can only cause a 409."""
+        path = self.server.folder / (node_id + ".md")
+        try:
+            mtime = path.stat().st_mtime
+            node = parse_node(node_id, path.read_text(encoding="utf-8"))
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.ENAMETOOLONG):
+                raise ApiError(404, "no such idea: " + node_id) from None
+            raise
+        except (NodeFormatError, UnicodeDecodeError) as e:
+            raise ApiError(422, "%s.md cannot be read as an idea (%s); fix the file first" % (node_id, e)) from None
+        node.mtime = mtime
+        return node
+
+    @staticmethod
+    def _updated_node(stored: Node, body: dict) -> Node:
+        """`stored` with the request's changes applied; 400 for anything that would corrupt the file or the tree.
+
+        ``fields`` are merged into the stored ones, so unknown keys and key order survive, and a
+        value that is not being changed is never re-validated (a hand-edited status must stay saveable).
+        """
+        fields_in = body.get("fields", {})
+        if not isinstance(fields_in, dict):
+            raise ApiError(400, "fields must be an object")
+        fields = dict(stored.fields)
+        for key, value in fields_in.items():
+            if key == "id":  # the id is the file name
+                continue
+            if not key or ":" in key or clean_value(key) != key:
+                raise ApiError(400, "invalid field name: %r" % key)
+            if not isinstance(value, str):
+                raise ApiError(400, "field %s must be a string" % key)
+            value = clean_value(value)
+            if key == "parent" and value != stored.parent:
+                raise ApiError(400, "an idea cannot be moved: parent must stay %r" % stored.parent)
+            if key in ENUMS and value != stored.fields.get(key) and value not in ENUMS[key]:
+                raise ApiError(400, "%s must be one of: %s" % (key, ", ".join(ENUMS[key])))
+            fields[key] = value
+        details = body.get("details", stored.details)
+        notes = body.get("notes", stored.notes)
+        if not isinstance(details, str) or not isinstance(notes, str):
+            raise ApiError(400, "details and notes must be strings")
+        if NOTES_HEADING in details.replace("\r\n", "\n").split("\n"):
+            # on reload this line would start the user's Notes section and swallow the rest
+            raise ApiError(400, "details must not contain a '%s' line; put that text in notes" % NOTES_HEADING)
+        return Node(stored.id, fields, details, notes)
+
+    def _write_node(self, node: Node) -> Node:
+        """Write `node` to its file atomically; return it as a reload would see it, with its new mtime."""
+        path = self.server.folder / (node.id + ".md")
+        tmp = path.with_name(".%s.tmp" % path.name)  # not *.md, so readers never pick it up
+        text = serialize_node(node)
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(str(tmp), str(path))
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        saved = parse_node(node.id, text)
+        saved.mtime = path.stat().st_mtime
+        return saved
 
     # -- responses --
 
-    def _send_json(self, status: int, payload: object, no_store: bool = False) -> None:
+    def _send_json(self, status: int, payload: object, headers: Optional[Dict[str, str]] = None) -> None:
         data = json.dumps(payload).encode("utf-8")
-        self._send(status, data, "application/json; charset=utf-8", no_store)
+        self._send(status, data, "application/json; charset=utf-8", headers)
 
-    def _send(self, status: int, data: bytes, content_type: str, no_store: bool = False) -> None:
+    def _send(self, status: int, data: bytes, content_type: str, headers: Optional[Dict[str, str]] = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        if no_store:
-            self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def end_headers(self) -> None:
+        # on every response, including the stdlib's own error pages: the app must never be framed
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        super().end_headers()
 
 
 def create_server(folder: Path, port: int = 0, host: str = "127.0.0.1") -> IdeamapServer:

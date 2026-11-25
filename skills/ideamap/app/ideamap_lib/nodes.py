@@ -148,7 +148,8 @@ def load_folder(folder: Path) -> Tuple[List[Node], List[str]]:
             warnings.append("%s: %s" % (path.name, e))
             continue
         except (OSError, UnicodeDecodeError) as e:
-            warnings.append("%s: unreadable (%s)" % (path.name, e))
+            # the exception class only: str(e) can carry the absolute path
+            warnings.append("%s: unreadable (%s)" % (path.name, type(e).__name__))
             continue
         nodes.append(node)
     return nodes, warnings

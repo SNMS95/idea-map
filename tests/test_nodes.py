@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from unittest import mock
 
 from ideamap_lib.nodes import (
     KINDS,
@@ -171,6 +172,19 @@ class LoadFolderTest(unittest.TestCase):
         self.assertEqual([n.id for n in nodes], ["ok"])
         self.assertEqual(len(warnings), 1)
         self.assertTrue(warnings[0].startswith("bin.md: "), warnings)
+        self.assertNotIn(str(self.tmp), warnings[0])
+
+    def test_unreadable_file_warning_does_not_leak_the_path(self):
+        path = write_node(self.tmp, "locked")
+        write_node(self.tmp, "ok")
+        denied = PermissionError(13, "Permission denied", str(path))
+        with mock.patch.object(Path, "read_text", side_effect=denied):
+            nodes, warnings = load_folder(self.tmp)
+        self.assertEqual(nodes, [])
+        self.assertEqual(len(warnings), 2)
+        for warning in warnings:
+            self.assertRegex(warning, r"^(locked|ok)\.md: unreadable \(PermissionError\)$")
+        self.assertNotIn(str(self.tmp), "".join(warnings))
 
     def test_load_sets_mtime_and_reads_utf8(self):
         path = write_node(self.tmp, "ok", title="Café 日本語")
