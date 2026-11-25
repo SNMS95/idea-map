@@ -230,10 +230,34 @@ test("nowIso is local time as YYYY-MM-DDTHH:MM:SS", () => {
   assert.ok(Math.abs(new Date(s).getTime() - Date.now()) < 5000, s);
 });
 
-test("dataBlockText never emits '</' and round-trips every string", () => {
+test("dataBlockText emits no '<' at all and round-trips every string", () => {
   const details = "</script><!-- $& \\1";
   const text = M.dataBlockText("s", [{ id: "a", fields: { title: "x" }, details, notes: "" }]);
-  assert.ok(!text.includes("</"), text);
+  assert.ok(!text.includes("<"), text);
+  assert.equal(JSON.parse(text).nodes[0].details, details);
+});
+
+test("dataBlockText cannot be broken out of by '<!--' followed by '<script>' (no '-->')", () => {
+  const details = "</script><!-- <script> $& \\1 \\\\ ' \" é 日本";
+  const text = M.dataBlockText("s", [{ id: "a", fields: { title: "x" }, details, notes: "" }]);
+  assert.ok(!text.includes("<"), text);
+  assert.ok(text.includes("\\u003c"), text); // the escape is the 6-character \u003c, not a bare '<'
+  assert.equal(JSON.parse(text).nodes[0].details, details);
+});
+
+test("a '<' in a title, an id or the slug round-trips", () => {
+  const nodes = [{ id: "a<b", fields: { title: "a < b", "x<y": "<" }, details: "", notes: "<" }];
+  const text = M.dataBlockText("s<t", nodes);
+  assert.ok(!text.includes("<"), text);
+  const back = JSON.parse(text);
+  assert.equal(back.slug, "s<t");
+  assert.deepEqual(back.nodes, [{ id: "a<b", fields: { title: "a < b", "x<y": "<" }, details: "", notes: "<" }]);
+});
+
+test("a literal backslash-u003c in the text is not confused with an escaped '<'", () => {
+  const details = "write \\u003c for less-than, and \\< or \\\\<";
+  const text = M.dataBlockText("s", [{ id: "a", fields: {}, details, notes: "" }]);
+  assert.ok(!text.includes("<"), text);
   assert.equal(JSON.parse(text).nodes[0].details, details);
 });
 
@@ -256,11 +280,11 @@ test("dataBlockText has the documented shape and drops mtime", () => {
   );
 });
 
-test("dataBlockText round-trips awkward strings and escapes '</' in keys and slug too", () => {
+test("dataBlockText round-trips awkward strings and escapes '<' in keys and slug too", () => {
   const nasty = "back\\slash \\</x $1 $$ $` $' \"quoted\" \n\t \u2028 日本語 \u{1F600} </ <\\/ <!-- --> ]]>";
   const nodes = [{ id: "a", fields: { "k</y": nasty, title: nasty }, details: nasty, notes: nasty }];
   const text = M.dataBlockText("</s>", nodes);
-  assert.ok(!text.includes("</"), text);
+  assert.ok(!text.includes("<"), text);
   const back = JSON.parse(text);
   assert.equal(back.slug, "</s>");
   assert.deepEqual(back.nodes, [{ id: "a", fields: { "k</y": nasty, title: nasty }, details: nasty, notes: nasty }]);

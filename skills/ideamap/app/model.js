@@ -155,7 +155,9 @@
 
   /**
    * The JSON for the <script type="application/json" id="ideamap-data"> block of an exported
-   * file. Every "</" becomes "<\/" (a valid JSON escape for "/"), so no text can close the tag.
+   * file. Every "<" becomes the 6-character escape \u003c (JSON.parse decodes it), so the text
+   * holds no "<" at all: it can neither close the tag ("</script>") nor open the HTML tokenizer's
+   * "<!--" + "<script" double-escaped state that stops the real closing tag from closing it.
    */
   function dataBlockText(slug, nodes) {
     var json = JSON.stringify({
@@ -165,7 +167,7 @@
         return { id: n.id, fields: n.fields, details: n.details, notes: n.notes };
       })
     });
-    return json.replace(/<\//g, function () { return "<\\/"; });
+    return json.replace(/</g, "\\u003c");
   }
 
   return {
