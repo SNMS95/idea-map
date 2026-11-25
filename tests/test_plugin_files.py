@@ -163,6 +163,8 @@ class SkillTests(unittest.TestCase):
         self.assertIn("URL", s["Start"])
         self.assertIn("stop", s["Start"])
         self.assertIn("error", s["Start"])  # what to do when serve fails
+        # the root template's title and description are placeholders too, not only `created`
+        self.assertRegex(s["Start"], r"(?is)replace the `title`.*description.*`created`")
         for word in ("import", "outline", "serve", ".html"):
             self.assertIn(word, s["Open existing"])
         for word in ("question", "option", "summary", "chosen", "rejected", "parked", "YYYY-MM-DDTHH:MM:SS", "parent"):

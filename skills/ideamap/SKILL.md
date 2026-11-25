@@ -14,7 +14,7 @@ A live map of a brainstorm. Each idea is one Markdown file in `brainstorms/<slug
 For a new brainstorm ("start an idea map for X"). If the topic is missing, ask for it.
 
 1. Choose a short slug for the topic (lowercase a-z, 0-9, hyphens), e.g. `side-project-name`. If `brainstorms/<slug>/` already exists, follow "Open existing" instead.
-2. Create `brainstorms/<slug>/root.md` with Write (it creates the folder). Replace `created` with the current local time (see "During the session"):
+2. Create `brainstorms/<slug>/root.md` with Write (it creates the folder). Replace the `title` with the topic, the description line with a sentence about what is being decided, and `created` with the current local time (see "During the session"):
 
 ```
 ---
