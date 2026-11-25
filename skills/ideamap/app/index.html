@@ -17,6 +17,7 @@
   --link: #b9bec6;
   --accent: #2563eb;
   --accent-soft: rgba(37, 99, 235, 0.16);
+  --on-accent: #ffffff;
   --changed: #f59e0b;
   --warn: #b45309;
   --topic-bg: #1f2937;
@@ -48,6 +49,7 @@
     --link: #4b515a;
     --accent: #60a5fa;
     --accent-soft: rgba(96, 165, 250, 0.22);
+    --on-accent: #0b1730;
     --changed: #fbbf24;
     --warn: #fbbf24;
     --topic-bg: #e5e7eb;
@@ -90,6 +92,14 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 }
 #app > header button:hover { border-color: var(--muted); }
 #app > header button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* standalone mode (a shared file): the unsaved-changes indicator and Save */
+#dirty { font-size: 12px; color: var(--muted); white-space: nowrap; }
+#dirty[data-dirty="true"] { color: var(--warn); font-weight: 600; }
+#dirty[data-dirty="true"]::before { content: "● "; }
+#app > header #btn-save { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+#app > header #btn-save:hover { filter: brightness(1.08); }
+#app > header #btn-save:disabled { opacity: 0.5; cursor: default; filter: none; }
+#app > header #btn-save[aria-busy="true"] { cursor: progress; }
 #app > main { display: grid; grid-template-columns: 1fr auto; min-height: 0; }
 .map-wrap { position: relative; min-width: 0; min-height: 0; }
 #editor { width: 380px; border-left: 1px solid var(--border); background: var(--surface); overflow: auto; }

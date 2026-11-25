@@ -1,28 +1,32 @@
 /* ideamap store: where the nodes live. The UI talks only to a store, never to fetch directly.
  *
  * Every store has the same interface (methods async unless noted):
- *   mode                 "server" (this file) or "standalone" (added later for shared files)
- *   slug                 the brainstorm's name, set once the first list() resolves
+ *   mode                 "server" (the folder, through `ideamap.py serve`) or "standalone" (a shared
+ *                        file opened from disk: the nodes live in memory until the user saves the file)
+ *   slug                 the brainstorm's name (a server store sets it once the first list() resolves)
  *   list()               -> {nodes, warnings}
  *   update(id, {fields, details, notes}, mtime) -> node
  *                        rejects with an Error carrying {conflict: true, current} when the file
- *                        changed on disk since `mtime` (HTTP 409)
+ *                        changed on disk since `mtime` (HTTP 409; a memory store never does)
  *   create(parentId, kind, title) -> node
  *   remove(id)           -> string[] (the deleted ids: the node and its descendants)
- *   isDirty()            -> false (sync; only a standalone store holds unsaved changes)
+ *   isDirty()            -> whether there are changes not saved anywhere yet (sync; always false
+ *                        for the server store, which writes every change to disk)
  *
  * Other failures reject with an Error whose `status` is the HTTP status (0 for network errors
- * and timeouts) and whose message is the server's `error` text when it sent one.
+ * and timeouts) and whose message is the server's `error` text when it sent one. The memory
+ * store uses the same statuses for the same refusals (400 bad change, 404 no such idea).
  *
- * Works as a plain <script src="store.js"> (window.IdeamapStore) and under Node (module.exports).
+ * Works as a plain <script src="store.js"> after model.js (window.IdeamapStore) and under Node
+ * (module.exports).
  */
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require("./model.js"));
   } else {
-    root.IdeamapStore = factory();
+    root.IdeamapStore = factory(root.IdeamapModel);
   }
-}(typeof self !== "undefined" ? self : this, function () {
+}(typeof self !== "undefined" ? self : this, function (Model) {
   "use strict";
 
   var NODES_PATH = "/api/nodes";
@@ -107,5 +111,288 @@
     return store;
   }
 
-  return { createServerStore: createServerStore };
+  /* ===== standalone mode: the memory store ===== */
+
+  // Mirrors of the server's checks (server.py, nodes.py): a change the memory store accepts must
+  // survive Save -> `ideamap.py import` -> reload unchanged.
+  var ROOT_ID = "root";
+  var SLUG_RE = /^[a-z0-9-]+$/;
+  var NOTES_HEADING = "## Notes";
+  var CREATABLE_KINDS = ["question", "option"];
+  var ENUMS = { status: ["open", "chosen", "rejected", "parked"], kind: ["topic", "question", "option"] };
+  var NEW_TITLE = "New idea";
+  var hasOwn = Object.prototype.hasOwnProperty;
+
+  function isPlainObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  // defineProperty, not assignment: a field named "__proto__" is just a field.
+  function put(obj, key, value) {
+    Object.defineProperty(obj, key, { value: value, enumerable: true, writable: true, configurable: true });
+  }
+
+  function validFieldKey(key) {
+    return key !== "" && key.indexOf(":") < 0 && Model.cleanValue(key) === key;
+  }
+
+  /** Details/notes as a reload of the written file reads them: \n line breaks, no edge blank lines. */
+  function storedText(text) {
+    return text.replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "");
+  }
+
+  function hasNotesHeading(details) {
+    return details.replace(/\r\n?/g, "\n").split("\n").indexOf(NOTES_HEADING) >= 0;
+  }
+
+  function copyNode(node) {
+    var fields = {};
+    Object.keys(node.fields).forEach(function (key) { put(fields, key, node.fields[key]); });
+    var out = { id: node.id, fields: fields, details: node.details, notes: node.notes };
+    if (node.mtime !== undefined) out.mtime = node.mtime;
+    return out;
+  }
+
+  function sameContent(a, b) {
+    return Model.dataBlockText("", [a]) === Model.dataBlockText("", [b]);
+  }
+
+  /**
+   * Nodes from an exported data block (or a backup) as {id, fields, details, notes}, checked like
+   * `ideamap.py import` checks them: a missing fields/details/notes is empty, anything else odd
+   * throws an Error saying what.
+   */
+  function normalizeNodes(raw) {
+    if (!Array.isArray(raw)) throw new Error("the nodes must be a list");
+    var seen = new Set();
+    var nodes = raw.map(function (item) {
+      if (!isPlainObject(item)) throw new Error("every node must be an object");
+      var id = item.id;
+      if (typeof id !== "string" || !SLUG_RE.test(id)) throw new Error("invalid node id " + JSON.stringify(id));
+      if (seen.has(id)) throw new Error("duplicate idea id " + id);
+      seen.add(id);
+      var fieldsIn = hasOwn.call(item, "fields") ? item.fields : {};
+      if (!isPlainObject(fieldsIn)) throw new Error(id + ": fields must be an object");
+      var fields = {};
+      Object.keys(fieldsIn).forEach(function (key) {
+        if (!validFieldKey(key)) throw new Error(id + ": invalid field name " + JSON.stringify(key));
+        if (typeof fieldsIn[key] !== "string") throw new Error(id + ": field " + key + " must be text");
+        put(fields, key, fieldsIn[key]);
+      });
+      var texts = {};
+      ["details", "notes"].forEach(function (name) {
+        var value = hasOwn.call(item, name) ? item[name] : "";
+        if (typeof value !== "string") throw new Error(id + ": " + name + " must be text");
+        texts[name] = value;
+      });
+      return { id: id, fields: fields, details: texts.details, notes: texts.notes };
+    });
+    if (!seen.has(ROOT_ID)) throw new Error("no root idea");
+    return nodes;
+  }
+
+  /**
+   * `node` with `change` ({fields, details, notes}) applied, as the server's PUT applies it: fields
+   * are merged (unknown keys and their order kept), values cleaned to one line, `id` and `parent`
+   * left alone, a status/kind only changed to a known value. Throws a 400 Error for a bad change.
+   */
+  function mergeNode(node, change) {
+    change = change || {};
+    var fieldsIn = change.fields === undefined ? {} : change.fields;
+    if (!isPlainObject(fieldsIn)) throw requestError(400, "fields must be an object");
+    var fields = {};
+    Object.keys(node.fields).forEach(function (key) { put(fields, key, node.fields[key]); });
+    Object.keys(fieldsIn).forEach(function (key) {
+      if (key === "id") return; // the id is the file name
+      if (!validFieldKey(key)) throw requestError(400, "invalid field name: " + JSON.stringify(key));
+      var raw = fieldsIn[key];
+      if (typeof raw !== "string") throw requestError(400, "field " + key + " must be a string");
+      if (key === "parent") return; // an idea cannot be moved: its parent never changes
+      var value = Model.cleanValue(raw);
+      var old = hasOwn.call(node.fields, key) ? node.fields[key] : undefined;
+      if (hasOwn.call(ENUMS, key) && value !== old && ENUMS[key].indexOf(value) < 0) {
+        throw requestError(400, key + " must be one of: " + ENUMS[key].join(", "));
+      }
+      put(fields, key, value);
+    });
+    var details = change.details === undefined ? node.details : change.details;
+    var notes = change.notes === undefined ? node.notes : change.notes;
+    if (typeof details !== "string" || typeof notes !== "string") {
+      throw requestError(400, "details and notes must be strings");
+    }
+    if (hasNotesHeading(details)) {
+      // a reload would start the Notes section at that line and swallow the rest of the details
+      throw requestError(400, "details must not contain a '" + NOTES_HEADING + "' line; put that text in notes");
+    }
+    return { id: node.id, fields: fields, details: storedText(details), notes: storedText(notes) };
+  }
+
+  /**
+   * The store for a shared file: the nodes embedded in the page, held in memory. Changes are kept
+   * until the page saves them (isDirty / markClean); `mtime` is a counter that changes whenever a
+   * node does, so the UI sees changes the way it does with the server. Never reports a conflict.
+   * Extras beyond the store interface: markClean(version?), version(), onChange(cb) -> unsubscribe,
+   * snapshot() (sync copy of the nodes) and replaceAll(nodes).
+   */
+  function createMemoryStore(initialNodes, slug) {
+    var nodes = [];                 // in order; each node is private to the store
+    var tick = 0;                   // the last mtime handed out
+    var changes = 0;                // mutations so far (version())
+    var cleanAt = 0;                // the version that was last saved
+    var listeners = [];
+
+    function stamp(node) {
+      node.mtime = ++tick;
+      return node;
+    }
+
+    (initialNodes || []).forEach(function (n) {
+      nodes.push(stamp(copyNode({ id: n.id, fields: n.fields || {}, details: n.details || "", notes: n.notes || "" })));
+    });
+
+    function indexOf(id) {
+      for (var i = 0; i < nodes.length; i++) {
+        if (nodes[i].id === id) return i;
+      }
+      return -1;
+    }
+
+    function changed() {
+      changes++;
+      listeners.slice().forEach(function (cb) {
+        try {
+          cb();
+        } catch (e) { // a listener's bug must not undo or fail the change it reports
+          if (typeof console !== "undefined") console.error(e);
+        }
+      });
+    }
+
+    var store = {
+      mode: "standalone",
+      slug: slug,
+
+      list: async function () {
+        return { nodes: nodes.map(copyNode), warnings: [] };
+      },
+
+      update: async function (id, change) { // the mtime argument is ignored: nothing else writes here
+        var at = indexOf(id);
+        if (at < 0) throw requestError(404, "no such idea: " + id);
+        var node = stamp(mergeNode(nodes[at], change));
+        nodes[at] = node;
+        changed();
+        return copyNode(node);
+      },
+
+      create: async function (parentId, kind, title) {
+        if (CREATABLE_KINDS.indexOf(kind) < 0) throw requestError(400, "kind must be one of: " + CREATABLE_KINDS.join(", "));
+        if (typeof parentId !== "string" || typeof title !== "string") {
+          throw requestError(400, "parent and title must be strings");
+        }
+        if (indexOf(parentId) < 0) throw requestError(404, "no such parent idea: " + parentId);
+        var fields = {};
+        put(fields, "title", Model.cleanValue(title) || NEW_TITLE);
+        put(fields, "parent", parentId);
+        put(fields, "kind", kind);
+        put(fields, "status", "open");
+        put(fields, "summary", "");
+        put(fields, "created", Model.nowIso());
+        var node = stamp({
+          id: Model.slugifyUnique(title, nodes.map(function (n) { return n.id; })),
+          fields: fields,
+          details: "",
+          notes: ""
+        });
+        nodes.push(node);
+        changed();
+        return copyNode(node);
+      },
+
+      remove: async function (id) {
+        if (id === ROOT_ID) throw requestError(400, "the root idea cannot be deleted");
+        if (indexOf(id) < 0) throw requestError(404, "no such idea: " + id);
+        var ids = [id].concat(Model.descendants(Model.buildTree(nodes), id));
+        var gone = new Set(ids);
+        nodes = nodes.filter(function (n) { return !gone.has(n.id); });
+        changed();
+        return ids;
+      },
+
+      isDirty: function () { return changes !== cleanAt; },
+
+      /** The changes up to `version` (default: all of them) are saved. */
+      markClean: function (version) {
+        if (version === undefined || version === changes) cleanAt = changes;
+      },
+
+      version: function () { return changes; },
+
+      onChange: function (cb) {
+        listeners.push(cb);
+        return function () {
+          var at = listeners.indexOf(cb);
+          if (at >= 0) listeners.splice(at, 1);
+        };
+      },
+
+      snapshot: function () { return nodes.map(copyNode); },
+
+      /** Replace every node (a restored backup); a node whose content is unchanged keeps its mtime. */
+      replaceAll: function (next) {
+        var old = new Map(nodes.map(function (n) { return [n.id, n]; }));
+        nodes = normalizeNodes(next).map(function (n) {
+          var before = old.get(n.id);
+          if (before && sameContent(before, n)) {
+            n.mtime = before.mtime;
+            return n;
+          }
+          return stamp(n);
+        });
+        changed();
+      }
+    };
+    return store;
+  }
+
+  /** djb2 of `text` (its UTF-16 code units) as lowercase hex. */
+  function djb2(text) {
+    var hash = 5381;
+    for (var i = 0; i < text.length; i++) {
+      hash = ((hash << 5) + hash + text.charCodeAt(i)) >>> 0;
+    }
+    return hash.toString(16);
+  }
+
+  /** The localStorage key for the backup of a shared file whose data block reads `blockText`. */
+  function backupKey(slug, blockText) {
+    return "ideamap:" + slug + ":" + djb2(blockText);
+  }
+
+  /**
+   * The page to save (browser only): a copy of `doc` with #app emptied, anything the app marked
+   * data-transient removed and the data block holding `nodes`. The block is found through the DOM,
+   * never by searching the page text (the scripts mention its tag in comments); a script's text is
+   * serialized as it is, so the inlined code stays byte for byte what the export wrote.
+   */
+  function buildSavedHtml(doc, nodes, slug) {
+    var copy = doc.cloneNode(true);
+    Array.prototype.forEach.call(copy.querySelectorAll("[data-transient]"), function (el) { el.remove(); });
+    var app = copy.getElementById("app");
+    if (app) app.textContent = "";
+    var block = copy.getElementById("ideamap-data");
+    if (!block) throw new Error("the page has no ideamap data block");
+    block.textContent = Model.dataBlockText(slug, nodes); // holds no "<": cannot end or hide its tag
+    return "<!doctype html>\n" + copy.documentElement.outerHTML;
+  }
+
+  return {
+    createServerStore: createServerStore,
+    createMemoryStore: createMemoryStore,
+    normalizeNodes: normalizeNodes,
+    mergeNode: mergeNode,
+    djb2: djb2,
+    backupKey: backupKey,
+    buildSavedHtml: buildSavedHtml
+  };
 }));

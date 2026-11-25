@@ -1,9 +1,13 @@
 /* ideamap UI: the zoomable left-to-right map and the editor panel beside it.
  *
- * Builds all markup inside #app, reads and writes the nodes through a store (store.js; never
- * fetch directly) and keeps the map live by polling. Sections, in order:
+ * Builds all markup inside #app and reads and writes the nodes through a store (store.js; never
+ * fetch directly). Two modes, chosen by the page's #ideamap-data block:
+ *   null      server mode: the folder behind `ideamap.py serve`, kept live by polling.
+ *   the data  standalone mode (a shared file opened from disk): the ideas live in memory, a Save
+ *             button writes a new copy of the file, and a localStorage backup survives a crash.
+ * Sections, in order:
  *   constants and state · page layout · text fitting · render · zoom · fold · selection ·
- *   banner · polling · local node updates · editor · debug handle · start.
+ *   banner · polling · local node updates · editor · standalone mode · debug handle · start.
  *
  * Text that comes from idea files (titles, summaries, details, notes, the slug) is only ever
  * written with textContent (d3 .text()), form .value or into an SVG <title>; never innerHTML,
@@ -40,7 +44,7 @@
   // Highest priority first: only one banner shows at a time. "editor" (a failed save, add or
   // delete) shows as data-kind="error" but is a separate slot, so a poll clearing its own error
   // never clears the editor's.
-  var BANNER_ORDER = ["conflict", "editor", "error", "backup", "skipped"];
+  var BANNER_ORDER = ["conflict", "editor", "error", "backup", "nobackup", "skipped"];
   var BANNER_DATA_KIND = { editor: "error" };
   var ROOT_ID = "root";
   var NO_ROOT_MESSAGE = "This brainstorm has no root idea (root.md), so there is nothing to draw.";
@@ -61,6 +65,19 @@
     layout: [],                     // the visible d3 hierarchy nodes of the last render
     writing: 0,                     // store writes (update/create/remove) in flight
     writeGen: 0                     // bumped when a write starts or ends: a poll that overlapped one is dropped
+  };
+  // Standalone mode only (see that section).
+  var sa = {
+    pristine: null,                 // a copy of the page as it was loaded, before the app changed it
+    blockText: "",                  // the #ideamap-data text as loaded
+    embedded: [],                   // its nodes
+    canSave: false,                 // the embedded ideas were readable (never save over a damaged file)
+    key: null,                      // the localStorage key backups go to now
+    timer: null,                    // the pending (debounced) backup write
+    offer: null,                    // {key, nodes}: a backup offered for restore, kept untouched until answered
+    noBackupDismissed: false,
+    saving: false,
+    handle: null                    // the file the File System Access API saved to: later saves go there
   };
   var banners = {};                 // kind -> {text, detail, actions}
   var bannerShown = null;           // the banners[] entry currently in #banner
@@ -108,6 +125,11 @@
     headerButton(zoomBox, "zoom-out", "−", "Zoom out").on("click", function () { zoomBy(1 / ZOOM_STEP); });
     headerButton(zoomBox, "zoom-in", "+", "Zoom in").on("click", function () { zoomBy(ZOOM_STEP); });
     headerButton(zoomBox, "zoom-fit", "Fit", "Fit the map to the window").on("click", zoomFit);
+    if (state.store.mode === "standalone") {
+      dom.dirty = header.append("span").attr("id", "dirty").attr("role", "status").attr("data-dirty", "false");
+      dom.save = headerButton(header, "btn-save", "Save", "Save this brainstorm as an HTML file (Ctrl/Cmd+S)")
+        .on("click", function () { saveFile(); });
+    }
 
     var main = app.append("main");
     var wrap = main.append("div").attr("class", "map-wrap");
@@ -496,8 +518,7 @@
     try {
       result = await state.store.list();
     } catch (e) {
-      var reason = e && e.status ? ": " + e.message : " (is it still running?)";
-      setBanner("error", "Can’t reach the ideamap server" + reason + ". Retrying…");
+      setBanner("error", listErrorText(e));
     }
     try {
       // A write that ran (or still runs) while this list was in flight may or may not be in it,
@@ -506,6 +527,15 @@
     } finally {
       setTimeout(poll, POLL_MS);
     }
+  }
+
+  /** Why a list() failed, in the words of the mode (only server mode retries). */
+  function listErrorText(e) {
+    if (state.store.mode === "server") {
+      var reason = e && e.status ? ": " + e.message : " (is it still running?)";
+      return "Can’t reach the ideamap server" + reason + ". Retrying…";
+    }
+    return "Couldn’t read the ideas in this file (" + ((e && e.message) || e) + ").";
   }
 
   /** Take a fresh list from the store; redraw only when an idea was added, changed or removed. */
@@ -733,7 +763,8 @@
     document.addEventListener("keydown", function (event) {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && String(event.key).toLowerCase() === "s") {
         event.preventDefault(); // never the browser's "save page" dialog
-        save(true);
+        if (state.store.mode === "standalone") saveFile(); // the editor's text, then the file
+        else save(true);
       }
     });
     // Closing or hiding the tab fires no blur: save what is there, and warn while it is unsaved.
@@ -741,7 +772,8 @@
       if (document.visibilityState === "hidden") save(false);
     });
     window.addEventListener("beforeunload", function (event) {
-      if (ed.inflight || ed.conflict || isDirty()) {
+      flushBackup(); // standalone: a crash or "Leave" after this still finds the edits
+      if (ed.inflight || ed.conflict || isDirty() || state.store.isDirty()) {
         event.preventDefault();
         event.returnValue = "";
       }
@@ -991,7 +1023,8 @@
 
   /** The refused-save banner: why, how to retry, and a way out that drops the unsaved edits. */
   function showFailedBanner() {
-    setBanner("editor", "Couldn’t save “" + shownTitle() + "”: " + ed.failedReason +
+    var verb = state.store.mode === "standalone" ? "apply" : "save";
+    setBanner("editor", "Couldn’t " + verb + " “" + shownTitle() + "”: " + ed.failedReason +
       ". Your text is still in the editor. Press Ctrl/Cmd+S to retry.", "", [
       { id: "btn-discard", label: "Discard my changes", title: "Put back the last saved version of this idea", onClick: discardChanges }
     ]);
@@ -1076,15 +1109,24 @@
     [edDom.addQuestion, edDom.addOption, edDom.deleteBtn].forEach(function (b) { b.disabled = disabled; });
   }
 
+  // In standalone mode an edit only reaches the map (the file is saved with the header's Save),
+  // so the editor must not say "Saved" there.
+  var SAVE_STATE_TEXT = {
+    server: { ok: "Saved", busy: "Saving…", failed: "Not saved", dirty: "Unsaved changes" },
+    standalone: { ok: "Up to date", busy: "Applying…", failed: "Not applied", dirty: "Editing" }
+  };
+
   function showSaveState() {
+    updateDirty();
     if (ed.id === null) return;
-    var text = "Saved";
+    var words = SAVE_STATE_TEXT[state.store.mode] || SAVE_STATE_TEXT.server;
+    var text = words.ok;
     var kind = "ok";
     if (ed.gone) { text = "Deleted on disk"; kind = "error"; }
     else if (ed.conflict) { text = "Changed on disk"; kind = "error"; }
-    else if (ed.inflight) { text = "Saving…"; kind = "busy"; }
-    else if (ed.failed && sameValues(editorValues(), ed.failed)) { text = "Not saved"; kind = "error"; }
-    else if (isDirty()) { text = "Unsaved changes"; kind = "dirty"; }
+    else if (ed.inflight) { text = words.busy; kind = "busy"; }
+    else if (ed.failed && sameValues(editorValues(), ed.failed)) { text = words.failed; kind = "error"; }
+    else if (isDirty()) { text = words.dirty; kind = "dirty"; }
     edDom.saveState.textContent = text;
     edDom.saveState.setAttribute("data-state", kind);
   }
@@ -1217,6 +1259,340 @@
     }
   }
 
+  /* ===== standalone mode (a shared file opened from disk) ===== */
+  /*
+   * The ideas live in a memory store, so nothing is written anywhere until the user saves:
+   *  - #dirty says whether there is anything unsaved; closing the tab with it warns (beforeunload).
+   *  - Every change (and the editor's not yet applied text) is backed up to localStorage, 500 ms
+   *    after the last one and at once when the page is hidden or closed, under
+   *    "ideamap:<slug>:<djb2 of the data block as loaded>". Reopening the same file offers it back.
+   *    Storage may be blocked or full: every access is wrapped, and the app works without it.
+   *  - Save writes a copy of the page as it was loaded with the current ideas in its data block:
+   *    in place through the File System Access API where there is one, else as a download.
+   */
+
+  var BACKUP_MS = 500;
+  var MAX_BACKUP_CHARS = 16 * 1024 * 1024; // larger than any data block an export can hold
+
+  function storage() {
+    try {
+      return window.localStorage || null; // the getter itself throws where storage is blocked
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function storageGet(key) {
+    try {
+      var s = storage();
+      return s ? s.getItem(key) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** -> whether the value was stored (false when storage is blocked or full). */
+  function storageSet(key, value) {
+    try {
+      var s = storage();
+      if (!s) return false;
+      s.setItem(key, value);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function storageRemove(key) {
+    try {
+      var s = storage();
+      if (s) s.removeItem(key);
+    } catch (e) { /* nothing to do: the app works without storage */ }
+  }
+
+  function isObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  /**
+   * What the page's data block holds: null (server mode), or {text, slug, nodes, error}. Found
+   * through the DOM, never by searching the page's text (the scripts mention the tag in comments).
+   */
+  function readEmbedded() {
+    var el = document.getElementById("ideamap-data");
+    var text = el ? el.textContent : "null";
+    var data;
+    try {
+      data = JSON.parse(text);
+    } catch (e) {
+      return { text: text, slug: "", nodes: [], error: "its data is not valid JSON" };
+    }
+    if (data === null) return null;
+    var slug = isObject(data) && typeof data.slug === "string" && /^[a-z0-9-]+$/.test(data.slug) ? data.slug : "";
+    try {
+      if (!isObject(data) || data.format !== 1) throw new Error("unsupported data format");
+      if (!slug) throw new Error("invalid slug");
+      return { text: text, slug: slug, nodes: window.IdeamapStore.normalizeNodes(data.nodes), error: "" };
+    } catch (e) {
+      return { text: text, slug: slug, nodes: [], error: (e && e.message) || String(e) };
+    }
+  }
+
+  /** The page as loaded, before the app built #app or changed the title: what Save starts from. */
+  function pristineCopy() {
+    try {
+      var doc = document.implementation.createHTMLDocument("");
+      doc.replaceChild(doc.importNode(document.documentElement, true), doc.documentElement);
+      return doc;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function startStandalone(embedded) {
+    sa.blockText = embedded.text;
+    sa.embedded = embedded.nodes;
+    sa.canSave = !embedded.error && sa.pristine !== null;
+    if (!sa.canSave) dom.save.attr("disabled", "");
+    updateDirty();
+    state.store.onChange(function () {
+      updateDirty();
+      scheduleBackup();
+    });
+    edDom.form.addEventListener("input", scheduleBackup); // text not applied yet is backed up too
+    window.addEventListener("pagehide", flushBackup);
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "hidden") flushBackup();
+    });
+    state.store.list().then(function (result) {
+      applyList(result);
+      if (embedded.error) {
+        setBanner("error", "This file’s ideas can’t be read (" + embedded.error + "), so there is nothing to show or save.");
+        return;
+      }
+      if (sa.pristine === null) {
+        setBanner("error", "This browser can’t make a copy of the page, so Save is not available.");
+      }
+      sa.key = window.IdeamapStore.backupKey(state.store.slug, sa.blockText);
+      offerBackup();
+    }, function (e) {
+      setBanner("error", listErrorText(e));
+    });
+  }
+
+  /** Anything not in the file yet: changes in the store, or text in the editor not applied yet. */
+  function unsavedAnywhere() {
+    return state.store.isDirty() || !!ed.inflight || isDirty();
+  }
+
+  function updateDirty() {
+    if (!dom.dirty) return;
+    var dirty = unsavedAnywhere();
+    if (dom.dirty.attr("data-dirty") !== (dirty ? "true" : "false")) scheduleBackup(); // e.g. edits discarded
+    dom.dirty.attr("data-dirty", dirty ? "true" : "false")
+      .text(dirty ? "Unsaved changes" : "Saved")
+      .attr("title", dirty ? "Changes not saved to the file yet: use Save" : "Everything is in the file");
+  }
+
+  // -- backup --
+
+  /** If this browser kept a backup of this very file that differs from it, offer it back. */
+  function offerBackup() {
+    var text = storageGet(sa.key);
+    if (text === null) return;
+    var nodes;
+    try {
+      if (text.length > MAX_BACKUP_CHARS) throw new Error("too large");
+      var data = JSON.parse(text);
+      if (!isObject(data) || data.format !== 1 || data.slug !== state.store.slug) throw new Error("not a backup of this file");
+      nodes = window.IdeamapStore.normalizeNodes(data.nodes);
+    } catch (e) { // unusable: ignored (the next change overwrites it), never fatal
+      if (window.console) console.warn("ideamap: ignoring an unusable backup (" + ((e && e.message) || e) + ")");
+      return;
+    }
+    var slug = state.store.slug;
+    if (Model.dataBlockText(slug, nodes) === Model.dataBlockText(slug, sa.embedded)) {
+      storageRemove(sa.key); // the file already holds exactly this
+      return;
+    }
+    sa.offer = { key: sa.key, nodes: nodes };
+    setBanner("backup", "This browser kept changes to this file from an earlier visit.",
+      "They may already be in a copy you saved. Restore puts them back here; Discard deletes the kept copy.", [
+        { id: "backup-restore", label: "Restore", title: "Show the kept changes (then Save to keep them)", onClick: restoreBackup },
+        { id: "backup-discard", label: "Discard", title: "Delete the kept changes", onClick: discardBackup }
+      ]);
+  }
+
+  async function restoreBackup() {
+    var offer = sa.offer;
+    if (!offer) return;
+    if (unsavedAnywhere() &&
+      !window.confirm("Restoring replaces the changes you made since opening this file. Restore anyway?")) return;
+    while (ed.inflight) await ed.inflight;
+    if (sa.offer !== offer) return;
+    sa.offer = null;
+    setBanner("backup", null);
+    // The user chose the kept version: the editor drops its own text and follows the restored ideas.
+    if (ed.id !== null) {
+      if (ed.gone) {
+        loadEditor(null);
+      } else {
+        ed.failed = null;
+        ed.conflict = null;
+        setBanner("conflict", null);
+        setBanner("editor", null);
+        fillFields(ed.base);
+      }
+    }
+    await runWrite(function () { state.store.replaceAll(offer.nodes); });
+    applyList(await state.store.list());
+    if (offer.key !== sa.key) storageRemove(offer.key); // (a save happened meanwhile) now backed up under sa.key
+    showSaveState();
+  }
+
+  function discardBackup() {
+    var offer = sa.offer;
+    if (!offer) return;
+    sa.offer = null;
+    storageRemove(offer.key);
+    setBanner("backup", null);
+    scheduleBackup(); // what was changed meanwhile is backed up from now on
+  }
+
+  function scheduleBackup() {
+    if (!sa.key) return;
+    clearTimeout(sa.timer);
+    sa.timer = setTimeout(writeBackup, BACKUP_MS);
+  }
+
+  /** Write a pending backup now (the page is being hidden or closed). */
+  function flushBackup() {
+    if (sa.timer !== null) writeBackup();
+  }
+
+  /** The store's nodes plus the editor's text that is not applied yet (never lost to a crash). */
+  function backupNodes() {
+    var nodes = state.store.snapshot();
+    if (ed.id !== null && !ed.gone && ed.base && isDirty()) {
+      for (var i = 0; i < nodes.length; i++) {
+        if (nodes[i].id !== ed.id) continue;
+        try {
+          nodes[i] = window.IdeamapStore.mergeNode(nodes[i], buildChange(ed.base, editorValues()));
+        } catch (e) { /* text the store refuses (its banner is up): the applied version is kept */ }
+      }
+    }
+    return nodes;
+  }
+
+  function writeBackup() {
+    clearTimeout(sa.timer);
+    sa.timer = null;
+    if (!sa.key || !sa.canSave) return;
+    if (sa.offer && sa.offer.key === sa.key) return; // an offered backup is never overwritten before it is answered
+    if (!unsavedAnywhere()) {
+      storageRemove(sa.key);
+      return;
+    }
+    if (storageSet(sa.key, Model.dataBlockText(state.store.slug, backupNodes()))) {
+      setBanner("nobackup", null);
+    } else if (!sa.noBackupDismissed) {
+      setBanner("nobackup", "This browser can’t keep a backup of your changes. Save the file to keep them.", "", [
+        { id: "nobackup-dismiss", label: "OK", title: "Hide this message", onClick: function () {
+          sa.noBackupDismissed = true;
+          setBanner("nobackup", null);
+        } }
+      ]);
+    }
+  }
+
+  // -- save --
+
+  /** Save the brainstorm as a file: the editor's text first, then the whole page with the ideas in it. */
+  async function saveFile() {
+    if (sa.saving || !sa.canSave) return;
+    sa.saving = true;
+    dom.save.attr("aria-busy", "true");
+    try {
+      if (!(await save(true))) { // the editor's text belongs in the file: an explicit retry
+        refused();
+        return;
+      }
+      writeBackup(); // the backup holds what is being saved, in case the save goes wrong
+      var name = state.store.slug + ".html";
+      var snap = null;
+      var inPlace = false;
+      if (typeof window.showSaveFilePicker === "function" && !(window.__ideamap && window.__ideamap.forceDownload)) {
+        try {
+          var handle = sa.handle || await window.showSaveFilePicker({
+            suggestedName: name,
+            types: [{ description: "HTML page", accept: { "text/html": [".html"] } }]
+          });
+          snap = saveSnapshot(); // after the dialog: everything up to now
+          var writable = await handle.createWritable();
+          try {
+            await writable.write(snap.html);
+            await writable.close();
+          } catch (e) {
+            try { await writable.abort(); } catch (e2) { /* already closed */ }
+            throw e;
+          }
+          sa.handle = handle;
+          inPlace = true;
+        } catch (e) {
+          if (e && e.name === "AbortError") return; // the user cancelled: nothing happens
+          sa.handle = null; // anything else: the download below still saves the file
+          if (window.console) console.warn("ideamap: saving in place failed, downloading instead", e);
+        }
+      }
+      if (!inPlace) {
+        snap = saveSnapshot();
+        download(snap.html, name);
+      }
+      savedFile(snap, inPlace);
+    } catch (e) {
+      setBanner("editor", "Couldn’t save the file: " + ((e && e.message) || e) + ". Your changes are still here.");
+    } finally {
+      sa.saving = false;
+      dom.save.attr("aria-busy", null);
+      updateDirty();
+    }
+  }
+
+  function saveSnapshot() {
+    var slug = state.store.slug;
+    var version = state.store.version();
+    var nodes = state.store.snapshot();
+    return {
+      version: version,
+      blockText: Model.dataBlockText(slug, nodes),
+      html: window.IdeamapStore.buildSavedHtml(sa.pristine, nodes, slug)
+    };
+  }
+
+  function download(html, name) {
+    var url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+    var a = h("a", { href: url, download: name, hidden: "", "data-transient": "" });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+  }
+
+  /**
+   * After a save: what was saved is clean, and backups follow the new file (the key of its data
+   * block), so edits made after this are found when the saved file is reopened. The old backup is
+   * deleted when the file was written in place; a download cannot be confirmed (it may have been
+   * cancelled), so the copy kept for the old file stays and is offered if that file is reopened.
+   */
+  function savedFile(snap, inPlace) {
+    var oldKey = sa.key;
+    sa.key = window.IdeamapStore.backupKey(state.store.slug, snap.blockText);
+    state.store.markClean(snap.version); // stays dirty if something changed after the snapshot
+    if (inPlace && oldKey !== sa.key && !(sa.offer && sa.offer.key === oldKey)) storageRemove(oldKey);
+    writeBackup(); // under the new key: removed when nothing is unsaved, else what came after
+    setBanner("editor", null);
+  }
+
   // ---- debug handle (used by browser checks) ----
 
   function exposeDebugHandle() {
@@ -1228,6 +1604,7 @@
       editor: function () {
         return { id: ed.id, dirty: isDirty(), saving: !!ed.inflight, conflict: !!ed.conflict, gone: ed.gone };
       },
+      backupKey: function () { return sa.key; },
       forceDownload: false
     };
   }
@@ -1235,13 +1612,20 @@
   // ---- start ----
 
   function start() {
-    state.store = window.IdeamapStore.createServerStore("");
+    var embedded = readEmbedded();
+    if (embedded === null) {
+      state.store = window.IdeamapStore.createServerStore("");
+    } else {
+      sa.pristine = pristineCopy(); // before anything below changes the page
+      state.store = window.IdeamapStore.createMemoryStore(embedded.nodes, embedded.slug);
+    }
     buildLayout();
     buildEditor();
     fontFamily = window.getComputedStyle(dom.svg.node()).fontFamily || fontFamily;
     setupZoom();
     exposeDebugHandle();
-    poll();
+    if (embedded === null) poll();
+    else startStandalone(embedded);
   }
 
   start();
