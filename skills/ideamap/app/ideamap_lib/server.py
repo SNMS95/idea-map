@@ -153,9 +153,10 @@ class Handler(BaseHTTPRequestHandler):
     def _get_nodes(self) -> None:
         folder = self.server.folder
         nodes, warnings = load_folder(folder)
+        slug = Path(os.path.abspath(str(folder))).name  # `serve .` has the folder name "": use the directory's own
         self._send_json(
             200,
-            {"slug": folder.name, "nodes": [n.to_json() for n in nodes], "warnings": warnings},
+            {"slug": slug, "nodes": [n.to_json() for n in nodes], "warnings": warnings},
             {"Cache-Control": "no-store"},
         )
 

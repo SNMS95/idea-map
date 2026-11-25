@@ -1,6 +1,7 @@
 import http.client
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -46,6 +47,23 @@ class ServerReadTests(unittest.TestCase):
         self.assertEqual(sorted(n["id"] for n in body["nodes"]), ["o1", "o2", "q1", "root"])
         self.assertTrue(all(n["mtime"] > 0 for n in body["nodes"]))
         self.assertEqual(body["warnings"], [])
+
+    def test_slug_is_the_directory_name_when_the_folder_is_given_as_dot(self):
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(str(self.folder))
+        for given in (".", "..%s%s" % (os.sep, self.folder.name), "%s%s." % (os.curdir, os.sep)):
+            with self.subTest(folder=given), serving(Path(given)) as base:
+                status, body = req(base, "GET", "/api/nodes")
+                self.assertEqual((status, body["slug"]), (200, "my-brainstorm"))
+
+    def test_export_default_name_is_the_directory_name_when_the_folder_is_given_as_dot(self):
+        from ideamap_lib.share import export_folder  # the other place a slug comes from the folder name
+
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(str(self.folder))
+        self.assertEqual(export_folder(Path(".")), Path("my-brainstorm.html"))
 
     def test_get_nodes_is_not_cacheable(self):
         base = self.serve()
