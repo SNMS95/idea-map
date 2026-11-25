@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from datetime import datetime
@@ -192,6 +193,21 @@ class LoadFolderTest(unittest.TestCase):
         self.assertEqual(nodes[0].title, "Café 日本語")
         self.assertEqual(nodes[0].mtime, path.stat().st_mtime)
         self.assertGreater(nodes[0].mtime, 0)
+
+    def test_mtime_never_outruns_content(self):
+        path = write_node(self.tmp, "ok")
+        before = path.stat().st_mtime - 100
+        os.utime(str(path), (before, before))
+        real_read_text = Path.read_text
+
+        def read_then_external_edit(p, *args, **kwargs):
+            text = real_read_text(p, *args, **kwargs)
+            os.utime(str(p), (before + 50, before + 50))  # an external write lands right after the read
+            return text
+
+        with mock.patch.object(Path, "read_text", read_then_external_edit):
+            nodes, _ = load_folder(self.tmp)
+        self.assertEqual(nodes[0].mtime, before)  # the older mtime: a later PUT gets a 409, not a silent overwrite
 
     def test_make_basic_loads_into_expected_tree(self):
         nodes, warnings = load_folder(make_basic(self.tmp))

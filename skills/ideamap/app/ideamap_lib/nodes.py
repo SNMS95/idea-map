@@ -142,8 +142,10 @@ def load_folder(folder: Path) -> Tuple[List[Node], List[str]]:
             warnings.append("%s: file name is not a valid id (use a-z, 0-9 and '-')" % path.name)
             continue
         try:
+            # stat before reading: an edit in between must leave the mtime older, never newer, than the text
+            mtime = path.stat().st_mtime
             node = parse_node(path.stem, path.read_text(encoding="utf-8"))
-            node.mtime = path.stat().st_mtime
+            node.mtime = mtime
         except NodeFormatError as e:
             warnings.append("%s: %s" % (path.name, e))
             continue
