@@ -49,6 +49,8 @@ What happens:
 
 Claude never edits the `## Notes` section of an idea and never deletes an idea; it marks it `rejected`.
 
+Keep brainstorms in `brainstorms/<slug>/` in the project directory: the hook only watches `./brainstorms/*/` (the folders directly under `./brainstorms/`). For a brainstorm anywhere else, the skill tells Claude to run `changes <folder>` itself at the start of every turn.
+
 ## Use without Claude
 
 `serve` needs a folder with a `root.md` (see [File format](#file-format)). To look around, serve the example in this repo: `python3 skills/ideamap/app/ideamap.py serve examples/visual-id`.
@@ -63,7 +65,7 @@ python3 skills/ideamap/app/ideamap.py import my-topic.html          # turn an ex
 ```
 
 - `serve` listens on 127.0.0.1 only, on the first free port from 8765 (`--port N` to choose, `--no-browser` to skip opening the browser, `--foreground` to run in the terminal). Running it again for the same folder reuses the running server and does not open another tab.
-- `changes` without a folder checks every folder under `./brainstorms/`. It prints nothing when there is nothing new.
+- `changes` without a folder checks every folder directly under `./brainstorms/`. `changes <folder>` checks one folder, wherever it is. It prints nothing when there is nothing new.
 - `export` takes `-o <file>` to choose the output file, and `import` takes a folder as second argument (default `brainstorms/<name in the file>`).
 
 ## Sharing
@@ -124,4 +126,5 @@ The JS tests need Node.js. Write `tests/js/*.test.js` as a glob: passing the bar
 
 - Two independently edited copies of a brainstorm cannot be merged: `import` refuses or replaces, it never combines.
 - `serve` and `stop` work on macOS and Linux; Windows is not supported for the local server. A shared `.html` file works everywhere.
+- The hook only reports edits for folders directly under `./brainstorms/` (not `brainstorms/a/b`, not another path). Elsewhere Claude has to run `changes <folder>` itself.
 - Moving a branch by drag and drop, and links between branches, are not in v1. To move a branch, change the `parent` line of its top idea.

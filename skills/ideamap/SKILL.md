@@ -40,9 +40,9 @@ If `serve` fails it prints `error: ...` and exits 2. `no root.md` means step 2 w
 
 ## Open existing
 
-When the user asks to open or resume a map, given as a folder or an `.html` file:
+When the user asks to open or resume a map, given as a folder or an `.html` file. Brainstorms normally live in `brainstorms/<slug>`; a folder anywhere else works too, with the extra rule under "App edits".
 
-1. For an `.html` file, run `python3 "<base>/app/ideamap.py" import <file.html>`. It prints the folder it wrote (by default `brainstorms/<name in the file>`). If it refuses because the folder already holds `.md` files, ask the user: replace them with `--overwrite` (the file's ideas replace the folder's idea files; nothing is merged), or import into another folder with `import <file.html> <folder>`.
+1. For an `.html` file, run `python3 "<base>/app/ideamap.py" import <file.html>`. It prints the folder it wrote (by default `brainstorms/<name in the file>`). If it refuses because the folder already holds `.md` files, ask the user: replace them with `--overwrite` (the file's ideas replace the folder's idea files; nothing is merged), or import under another name with `import <file.html> brainstorms/<other-name>`.
 2. Run `python3 "<base>/app/ideamap.py" serve <folder>` and tell the user the URL.
 3. Run `python3 "<base>/app/ideamap.py" outline <folder>`. Each line is `id [status] title: summary`, indented by depth. `(orphan)` marks a node whose parent is missing; skipped files appear as `warning:` lines.
 4. Summarize in a few lines: the topic, what is `chosen`, and what is still open (a question with no `chosen` option, plus `parked` ideas). Ask where to continue. Read a node's file only when you need its details.
@@ -99,6 +99,8 @@ ideamap: edits made in the app since your last turn (brainstorms/<slug>):
 ```
 
 (`created` and `deleted` appear the same way.) Without the plugin there is no hook: run `python3 "<base>/app/ideamap.py" changes` yourself at the start of every turn while a brainstorm is open. It prints nothing when there is nothing new.
+
+The hook only watches folders directly under `./brainstorms/`. If you are working on a brainstorm folder that is not directly under `./brainstorms/` (the user pointed at another path), run `python3 "<base>/app/ideamap.py" changes <folder>` yourself at the start of every turn, and read the files it lists.
 
 Before replying, Read each listed file that still exists (a `deleted` file is gone: do not recreate it). Treat the user's version as authoritative: build on it and never revert it. Read what they wrote under `## Notes` as guidance. Mention an edit only if it matters to the conversation.
 

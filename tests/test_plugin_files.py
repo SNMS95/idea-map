@@ -198,6 +198,32 @@ class SkillTests(unittest.TestCase):
         self.assertEqual((root.kind, root.parent), ("topic", ""))
         self.assertRegex(blocks[0], r"(?m)^id: %s$" % ROOT_ID)
 
+    def test_skill_covers_folders_outside_the_brainstorms_dir(self):
+        rule = self.sections["App edits"]
+        # the hook only sees ./brainstorms/*/, so a folder anywhere else needs `changes <folder>` every turn
+        self.assertRegex(rule, r'ideamap\.py"? changes <folder>')
+        self.assertRegex(rule, r"(?is)not directly under `\./brainstorms/`.*changes <folder>.*every turn")
+        self.assertRegex(rule, r"(?i)hook.*only")
+        self.assertIn("Read", rule)  # and read the files it lists
+
+    def test_skill_examples_keep_brainstorms_under_the_brainstorms_dir(self):
+        sections_with_paths = ("Start", "Open existing", "During the session", "Share")
+        text = "\n".join(self.sections[s] for s in sections_with_paths)
+        placeholder_or_brainstorms = re.compile(r"(<folder>|brainstorms/[^\s`]+)$")
+        # every serve/outline/stop/export example names `brainstorms/...` or the `<folder>` placeholder
+        examples = re.findall(r'ideamap\.py"?\s+(?:serve|outline|stop|export)\s+(\S+)', text)
+        self.assertGreaterEqual(len(examples), 5)
+        for arg in examples:
+            self.assertRegex(arg.rstrip("`.,;:)"), placeholder_or_brainstorms)
+        # an import destination (second argument) is a folder under brainstorms/, never an arbitrary path
+        destinations = re.findall(r"import <file\.html> (\S+)", text)
+        self.assertTrue(destinations)
+        for arg in destinations:
+            self.assertRegex(arg.rstrip("`.,;:)"), r"^brainstorms/[^\s`]+$")
+        # the default import folder and the new-brainstorm folder are under brainstorms/ too
+        self.assertIn("by default `brainstorms/<name in the file>`", self.sections["Open existing"])
+        self.assertIn("brainstorms/<slug>/root.md", self.sections["Start"])
+
     def test_every_command_in_skill_and_readme_is_real(self):
         for path in (SKILL, README):
             text = path.read_text(encoding="utf-8")
@@ -234,7 +260,49 @@ class ReadmeTests(unittest.TestCase):
             "<!-- TASK 12: confirm the exact invocation -->",
         ):
             self.assertIn(required, text)
+        # the hook cannot see a brainstorm outside ./brainstorms/*/, and the README says what to do then
+        self.assertIn("hook only watches `./brainstorms/*/`", text)
+        self.assertRegex(text, r"(?s)hook only watches.*changes <folder>")
         self.assertNotRegex(text, r"node --test tests/js(\s|$)")  # the bare-directory form breaks on Node 24
+
+
+class ChangesScopeTests(unittest.TestCase):
+    """The facts the skill's "outside ./brainstorms/" rule relies on."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name)
+
+    def changes_for(self, folder):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "changes", folder], cwd=str(self.cwd), capture_output=True, text=True,
+            timeout=60,
+        )
+
+    def test_hook_ignores_folders_outside_brainstorms_and_changes_folder_reports_them(self):
+        elsewhere = self.cwd / "notes" / "x"
+        nested = self.cwd / "brainstorms" / "group" / "y"  # under brainstorms/, but not directly
+        for folder in (elsewhere, nested):
+            folder.mkdir(parents=True)
+            log_event(folder, "updated", "o1")
+        # what the hook runs (no folder): nothing, and nothing is marked as seen
+        hook = run_hook(self.cwd)
+        self.assertEqual((hook.returncode, hook.stdout, hook.stderr), (0, "", ""))
+        for folder, shown in ((elsewhere, "notes/x"), (nested, "brainstorms/group/y")):
+            with self.subTest(folder=shown):
+                first = self.changes_for(shown)
+                self.assertEqual((first.returncode, first.stderr), (0, ""))
+                self.assertTrue(first.stdout.startswith("ideamap: edits made in the app since your last turn (%s):" % shown))
+                self.assertIn("- updated %s/o1.md" % shown, first.stdout)
+                second = self.changes_for(shown)
+                self.assertEqual((second.returncode, second.stdout, second.stderr), (0, "", ""))
+
+    def test_hook_still_reports_a_folder_directly_under_brainstorms(self):
+        folder = self.cwd / "brainstorms" / "x"
+        folder.mkdir(parents=True)
+        log_event(folder, "updated", "o1")
+        self.assertIn("- updated brainstorms/x/o1.md", run_hook(self.cwd).stdout)
 
 
 def privacy_checks():
