@@ -434,9 +434,14 @@
     } else if (actions || !old || old.actions || old.text !== text || old.detail !== (detail || "")) {
       banners[kind] = { text: text, detail: detail || "", actions: actions || null };
     }
+    renderBanner(false);
+  }
+
+  /** Put the highest-priority banner in #banner; only when it changed, unless `force`. */
+  function renderBanner(force) {
     var shown = BANNER_ORDER.filter(function (k) { return banners[k]; })[0];
     var entry = shown ? banners[shown] : null;
-    if (entry === bannerShown) return;
+    if (entry === bannerShown && !force) return;
     bannerShown = entry;
     var el = dom.banner.node();
     el.textContent = "";
@@ -454,6 +459,19 @@
           .text(a.label).on("click", a.onClick);
       });
     }
+  }
+
+  /**
+   * Show the current banner again, visibly: rebuilt (so screen readers announce it) and flashed.
+   * For a user action that was refused because of what the banner says.
+   */
+  function flashBanner() {
+    renderBanner(true);
+    var el = dom.banner.node();
+    if (el.hidden) return;
+    el.classList.remove("flash");
+    void el.offsetWidth; // restart the animation
+    el.classList.add("flash");
   }
 
   /** Warnings are "<file name>: <reason>"; the banner names the files, the tooltip has the reasons. */
@@ -642,6 +660,7 @@
     inflight: null,    // the running save (a promise that never rejects), or null
     conflict: null,    // the file's current version while the conflict banner is up
     failed: null,      // the values of the last save that failed (not a conflict)
+    failedReason: "",  // and why, for its banner
     gone: false,       // the idea was deleted on disk while the editor had unsaved edits
     busy: false,       // an add or delete is running
     preview: false,    // the Markdown preview replaces the details/notes textareas
@@ -863,15 +882,24 @@
       loadEditor(id);
       return Promise.resolve(true);
     }
-    return save(false).then(function (saved) {
+    // Choosing another idea is the user asking for this one to be saved: an explicit retry, even
+    // of a save that failed before (Ruling 7 forbids only retries the user did not ask for).
+    return save(true).then(function (saved) {
       if (token !== ed.switchToken) return false; // a newer selection took over
       if (!saved) {
         setSelected(ed.id);
+        refused();
         return false;
       }
       loadEditor(id);
       return true;
     });
+  }
+
+  /** A selection change or Add the editor could not allow: say why again, never silently. */
+  function refused() {
+    if (ed.failed && !ed.conflict && !ed.gone) showFailedBanner();
+    flashBanner();
   }
 
   /** After a poll: follow changes on disk without ever replacing unsaved text. */
@@ -957,8 +985,26 @@
       return;
     }
     ed.failed = values;
-    var reason = (err && err.message) || String(err);
-    setBanner("editor", "Couldn’t save “" + shownTitle() + "”: " + reason + ". Your text is still in the editor.");
+    ed.failedReason = (err && err.message) || String(err);
+    showFailedBanner();
+  }
+
+  /** The refused-save banner: why, how to retry, and a way out that drops the unsaved edits. */
+  function showFailedBanner() {
+    setBanner("editor", "Couldn’t save “" + shownTitle() + "”: " + ed.failedReason +
+      ". Your text is still in the editor. Press Ctrl/Cmd+S to retry.", "", [
+      { id: "btn-discard", label: "Discard my changes", title: "Put back the last saved version of this idea", onClick: discardChanges }
+    ]);
+  }
+
+  /** Drop the unsaved edits: the fields show the idea as last loaded or saved. Stays on the idea. */
+  function discardChanges() {
+    if (ed.id === null || !ed.base || ed.inflight || ed.conflict || ed.gone) return;
+    ed.failed = null;
+    ed.failedReason = "";
+    setBanner("editor", null);
+    fillFields(ed.base);
+    showSaveState();
   }
 
   function shownTitle() {
@@ -1076,7 +1122,11 @@
     ed.busy = true;
     setActionsDisabled(true);
     try {
-      if (!(await save(false)) || ed.id !== parentId) return;
+      if (!(await save(true))) { // an explicit retry, like a selection change (see editorSelect)
+        if (ed.id === parentId) refused();
+        return;
+      }
+      if (ed.id !== parentId) return;
       var node;
       try {
         node = await runWrite(function () { return state.store.create(parentId, kind, NEW_TITLE); });
