@@ -489,3 +489,150 @@ test("startCommand and launchLink encode a project path with spaces and quotes a
     assert.equal(M.launchLink(ok, prompt), "claude-cli://open?cwd=" + encodeURIComponent(ok) + "&q=" + encodeURIComponent(prompt), ok);
   }
 });
+
+/* -- review aids: needsReview, pendingDecisions, reviewQueue -- */
+
+const REVIEW_CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "fixtures", "review_cases.json"), "utf8"));
+const REF = "2026-11-26T10:00:00";
+const refMs = () => Date.parse(REF); // local time, as the app and the Python side read these stamps
+
+function reviewPair(c) {
+  const fields = { title: "n", parent: c.is_root ? "" : "root", kind: c.is_root ? "topic" : "option" };
+  if (c.created !== null) fields.created = c.created;
+  if (c.reviewed !== null) fields.reviewed = c.reviewed;
+  const node = { id: c.is_root ? "root" : "n", fields, details: "", notes: "" };
+  if (c.mtime !== null) node.mtime = (Date.parse(c.mtime.at) + c.mtime.plus * 1000) / 1000;
+  if (c.is_root) return { node, root: node };
+  const rootFields = { title: "r", parent: "", kind: "topic", created: "2026-01-01T00:00:00" };
+  if (c.root_reviewed !== null) rootFields.reviewed = c.root_reviewed;
+  return { node, root: { id: "root", fields: rootFields, details: "", notes: "" } };
+}
+
+test("exports the review helpers", () => {
+  for (const name of ["needsReview", "pendingDecisions", "reviewQueue", "reviewStampMs"]) {
+    assert.equal(typeof M[name], "function", name);
+  }
+});
+
+test("needsReview agrees with the shared review cases file", () => {
+  assert.ok(REVIEW_CASES.length >= 50);
+  for (const c of REVIEW_CASES) {
+    const { node, root } = reviewPair(c);
+    assert.equal(M.needsReview(node, root, Date.now()), c.expect, c.name);
+  }
+});
+
+test("needsReview: the 5000 ms tolerance edge on both sides", () => {
+  const reviewed = { id: "n", fields: { reviewed: REF, created: "2026-11-26T09:00:00" } };
+  const at = (ms) => Object.assign({}, reviewed, { mtime: (refMs() + ms) / 1000 });
+  assert.equal(M.needsReview(at(5000), null, 0), false);
+  assert.equal(M.needsReview(at(4999), null, 0), false);
+  assert.equal(M.needsReview(at(5001), null, 0), true);
+  assert.equal(M.needsReview(at(5250), null, 0), true);
+  // the same edge against the root's baseline
+  const root = { id: "root", fields: { reviewed: REF } };
+  const plain = (ms) => ({ id: "n", fields: { created: "2026-11-26T09:00:00" }, mtime: (refMs() + ms) / 1000 });
+  assert.equal(M.needsReview(plain(5000), root, 0), false);
+  assert.equal(M.needsReview(plain(5001), root, 0), true);
+});
+
+test("needsReview: an mtime that is not a positive finite number means standalone (no file times)", () => {
+  const root = { id: "root", fields: { reviewed: REF } };
+  for (const mtime of [undefined, null, "1795683700", NaN, Infinity, -Infinity, 0, -5, {}, [1795683700]]) {
+    const node = { id: "n", fields: { reviewed: "2026-11-26T09:00:00", created: "2026-11-26T09:00:00" }, mtime };
+    assert.equal(M.needsReview(node, root, Date.now()), false, String(mtime));
+  }
+  // what the memory store hands out (a small counter) is never read as a file time either
+  const counter = { id: "n", fields: { reviewed: REF, created: "2026-11-26T09:00:00" }, mtime: 7 };
+  assert.equal(M.needsReview(counter, root, Date.now()), false);
+});
+
+test("needsReview tolerates odd nodes and roots", () => {
+  const root = { id: "root", fields: { reviewed: REF } };
+  for (const odd of [null, undefined, 5, "n", {}, { fields: null }, { fields: 5 }, { id: "n" },
+    { id: "n", fields: { reviewed: 5 } }, { id: "n", fields: { created: ["2026-11-26T11:00:00"] } }]) {
+    assert.equal(M.needsReview(odd, root, 0), false, JSON.stringify(odd));
+  }
+  const fresh = { id: "n", fields: { created: "2026-11-26T11:00:00" } };
+  for (const oddRoot of [null, undefined, 5, {}, { fields: null }, { fields: { reviewed: 5 } }]) {
+    assert.equal(M.needsReview(fresh, oddRoot, 0), false, JSON.stringify(oddRoot));
+  }
+  assert.equal(M.needsReview(fresh, root, 0), true);
+  // field names that are Object.prototype members are just missing fields
+  const proto = { id: "n", fields: Object.create(null) };
+  proto.fields.created = "2026-11-26T11:00:00";
+  assert.equal(M.needsReview(proto, root, 0), true);
+  assert.equal(M.needsReview({ id: "n", fields: { constructor: "x", toString: "y" } }, root, 0), false);
+});
+
+test("reviewStampMs reads only local YYYY-MM-DDTHH:MM:SS", () => {
+  assert.equal(M.reviewStampMs(REF), new Date(2026, 10, 26, 10, 0, 0).getTime());
+  for (const bad of ["", "2026-11-26", "2026-02-29T00:00:00", "2026-11-26T10:00:00Z", null, 5, undefined]) {
+    assert.ok(Number.isNaN(M.reviewStampMs(bad)), JSON.stringify(bad));
+  }
+  assert.equal(M.reviewStampMs("2028-02-29T00:00:00"), new Date(2028, 1, 29).getTime()); // a leap day is fine
+});
+
+function q(id, parent = "root", extra = {}) {
+  return mk(id, parent, "2026-01-01T00:00:00", Object.assign({ kind: "question", status: "open" }, extra));
+}
+function opt(id, parent, status = "open") {
+  return mk(id, parent, "2026-01-01T00:00:01", { kind: "option", status });
+}
+
+test("pendingDecisions: questions with options and none chosen, in map order", () => {
+  const nodes = [
+    rootNode(),
+    q("q1"), opt("a", "q1"), opt("b", "q1", "rejected"),
+    q("q2"), opt("c", "q2", "chosen"), opt("d", "q2"),
+    q("q3"), // no options yet: nothing to decide
+    q("q4", "a"), opt("e", "q4", "parked"),
+    opt("loose", "root"), q("q5", "loose"), opt("f", "q5", "open"),
+  ];
+  const tree = M.buildTree(nodes);
+  assert.deepEqual(M.pendingDecisions(tree, nodes), ["q1", "q4", "q5"]);
+  // an option with children is not a decision; a question child counts as "not chosen"
+  const more = nodes.concat([q("q6"), q("sub", "q6")]);
+  assert.deepEqual(M.pendingDecisions(M.buildTree(more), more), ["q1", "q4", "q6", "q5"]); // q6 sorts before "loose"
+});
+
+test("pendingDecisions survives ids like constructor, cycles and odd input", () => {
+  const nodes = [
+    rootNode(), q("constructor"), opt("__proto__", "constructor"), q("toString"), opt("hasOwnProperty", "toString", "chosen"),
+    q("valueOf"),
+  ];
+  const tree = M.buildTree(nodes);
+  assert.deepEqual(M.pendingDecisions(tree, nodes), ["constructor"]);
+  // a hand-made tree with a loop and a child the nodes do not have
+  const loopy = { root: "root", children: { root: ["qa"], qa: ["x", "ghost"], x: ["qa"] } };
+  const loopNodes = [rootNode(), q("qa"), opt("x", "qa")];
+  assert.deepEqual(M.pendingDecisions(loopy, loopNodes), ["qa"]);
+  // a question without a children entry at all, named like an Object.prototype member
+  const bare = { root: "root", children: { root: ["toString", "constructor"] } };
+  assert.deepEqual(M.pendingDecisions(bare, [rootNode(), q("toString"), q("constructor")]), []);
+  const onlyGhosts = { root: "root", children: { root: ["qa"], qa: ["ghost"] } };
+  assert.deepEqual(M.pendingDecisions(onlyGhosts, [rootNode(), q("qa")]), []);
+  for (const [tree2, nodes2] of [[null, nodes], [{ root: null, children: {} }, nodes], [tree, null], [tree, []], [undefined, undefined]]) {
+    assert.deepEqual(M.pendingDecisions(tree2, nodes2), []);
+  }
+});
+
+test("reviewQueue lists pending decisions and ideas to review; mtimes only count in server mode", () => {
+  const stale = (refMs() + 60000) / 1000;
+  const nodes = [
+    { id: "root", fields: { title: "r", parent: "", kind: "topic", created: "2026-01-01T00:00:00", reviewed: REF }, mtime: refMs() / 1000 },
+    { id: "q1", fields: { title: "q", parent: "root", kind: "question", status: "open", created: "2026-11-26T11:00:00" }, mtime: stale },
+    { id: "a", fields: { title: "a", parent: "q1", kind: "option", status: "open", created: "2026-11-26T09:00:00" }, mtime: stale },
+    { id: "b", fields: { title: "b", parent: "q1", kind: "option", status: "open", created: "2026-11-26T09:00:00", reviewed: REF }, mtime: refMs() / 1000 },
+  ];
+  const tree = M.buildTree(nodes);
+  assert.deepEqual(M.reviewQueue(nodes, tree, { useMtime: true }), { pending: ["q1"], changed: ["q1", "a"] });
+  assert.deepEqual(M.reviewQueue(nodes, tree, { useMtime: false }), { pending: ["q1"], changed: ["q1"] });
+  assert.deepEqual(M.reviewQueue(nodes, tree), { pending: ["q1"], changed: ["q1"] }); // standalone unless asked
+  // without a root reviewed nothing is new or changed, whatever the file times say
+  const v1 = nodes.map((n) => n.id === "root" ? Object.assign({}, n, { fields: Object.assign({}, n.fields, { reviewed: "" }) }) : n);
+  assert.deepEqual(M.reviewQueue(v1, tree, { useMtime: true }), { pending: ["q1"], changed: [] });
+  assert.deepEqual(M.reviewQueue([], { root: null, children: {}, orphans: [] }, { useMtime: true }), { pending: [], changed: [] });
+  assert.deepEqual(M.reviewQueue(null, null), { pending: [], changed: [] });
+  assert.deepEqual(nodes[1].mtime, stale); // never mutates its input
+});

@@ -1,17 +1,19 @@
 """Idea sections, lint and the branch card for ideamap.
 
-An idea file's body is a loose template of ``### `` sections. ``lint_lines`` reports what is missing, and
-``render_card`` rebuilds a branch's context from the files: the path from the root, the decisions on it,
-the idea itself with its State of play, and its children.
+An idea file's body is a loose template of ``### `` sections. ``lint_lines`` reports what is missing (and, with
+``needs_review``, what changed since the user reviewed it), and ``render_card`` rebuilds a branch's context from
+the files: the path from the root, the decisions on it, the idea itself with its State of play, and its children.
 
 The text in an idea file can come from anyone (a cloned repository, a shared file), and the card is printed
 in front of Claude, so every piece of it is untrusted data: control, format and line-separator characters are
 dropped (``safe_line`` / ``safe_block``), every part has a size cap, the whole card has one budget, and it
 is framed by two lines carrying a random nonce that no file text can know or repeat.
 """
+import math
 import os
 import re
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -24,6 +26,10 @@ REQUIRED = {
     "topic": ("Problem",),
 }  # type: Dict[str, Tuple[str, ...]]
 STATE_OF_PLAY = "State of play"  # a template section, but never required
+CONFIDENCES = ("low", "medium", "high")  # the values of the optional `confidence` field the card shows
+REVIEW_TOLERANCE = 5.0  # seconds: a save writes `reviewed` (whole seconds) just before the file's mtime
+_STAMP_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\Z")
+_STAMP_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
 DEFAULT_BUDGET = 6000  # characters in a whole card, frame lines included
 DETAILS_LIMIT = 1500
@@ -226,8 +232,8 @@ def render_card(
 ) -> str:
     """The branch card of idea `node_id`: its context, rebuilt from the files, as one block of text.
 
-    Layout: the problem (root), the path from the root, the decisions made on that path, the idea with its
-    details and State of play, its children, and where its file is; between two frame lines with a random
+    Layout: the problem (root), the path from the root, the decisions made on that path, the idea (with its
+    confidence when that is low, medium or high), its details and State of play, its children, and where its file is; between two frame lines with a random
     nonce. Free text (the details and the State of play) is indented, so that only the frame lines and the
     fixed labels start at column 0. The whole card costs at most `budget`, closing frame included: `cost` is
     the size of a text as it will be printed (default `len`; a caller whose terminal cannot show every
@@ -286,6 +292,8 @@ def render_card(
     kids = tree.children[node_id]
     header = "ideamap branch card: %s / %s" % (_shown_path(Path(folder)), safe_line(node_id, ID_LIMIT))
     idea = "Idea: " + describe(node, IDEA_LINE_LIMIT, with_summary=False)
+    # only one of three fixed words is ever printed, never the field's own text
+    confidence = "Confidence: " + node.fields["confidence"] if node.fields.get("confidence") in CONFIDENCES else ""
 
     def build(children_shown: int, details_limit: int, short_path: bool, with_decisions: bool) -> List[str]:
         lines = [header, problem, "Path (root to this idea):"]
@@ -295,6 +303,8 @@ def render_card(
             lines.append("Decisions on this path:")
             lines.extend(decisions)
         lines.append(idea)
+        if confidence:
+            lines.append(confidence)
         if details_limit > 0:
             if details_limit not in details_by_limit:
                 details_by_limit[details_limit] = _indent(safe_block(details_rest, details_limit))
@@ -335,12 +345,49 @@ def render_card(
     return "\n".join([first] + ([kept] if kept else []) + [marker, last])
 
 
+def _stamp_seconds(value: str) -> Optional[float]:
+    """The epoch seconds of a local ``YYYY-MM-DDTHH:MM:SS`` stamp, or None for anything else."""
+    if not _STAMP_RE.match(value):
+        return None
+    try:
+        return datetime.strptime(value, _STAMP_FORMAT).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def needs_review(node: Node, root: Optional[Node]) -> bool:
+    """Whether the user should look at `node` again (a mirror of model.js's needsReview; see its rules).
+
+    `reviewed` is when the user last looked at an idea (set by the app, never by Claude); the root's is the
+    brainstorm's baseline ("Mark all reviewed"). Flagged when (a) the file changed (``Node.mtime``) more than
+    `REVIEW_TOLERANCE` seconds after the later of the idea's own and the root's `reviewed`, or (b) the idea
+    has no `reviewed` and was `created` after the root's. An invalid own `reviewed` never flags; without any
+    `reviewed` (an older brainstorm) nothing is flagged. A node without a file time (mtime 0) only has (b).
+    """
+    own = node.fields.get("reviewed", "")
+    own_at = _stamp_seconds(own) if own else None
+    if own and own_at is None:
+        return False
+    base_at = _stamp_seconds(root.fields.get("reviewed", "")) if root is not None else None
+    known = [t for t in (own_at, base_at) if t is not None]
+    if not known:
+        return False
+    mtime = node.mtime
+    if isinstance(mtime, (int, float)) and math.isfinite(mtime) and mtime > 0 and mtime > max(known) + REVIEW_TOLERANCE:
+        return True
+    if own or base_at is None:
+        return False
+    created_at = _stamp_seconds(node.created)
+    return created_at is not None and created_at > base_at
+
+
 def lint_lines(nodes: List[Node], focus_id: Optional[str] = None) -> List[str]:
     """What is incomplete in the brainstorm, one ``- <id>: <what>`` line each (nothing when all is well).
 
-    Missing template sections, questions that have options but no chosen one, and, for the focused idea
-    only, a missing State of play. Within each kind of line the order is by id. Raises `NoRootError`
-    when there is no root.
+    Missing template sections, questions that have options but no chosen one, for the focused idea only a
+    missing State of play, and ideas changed since the user reviewed them (`needs_review`, with the file
+    times the loader read). Within each kind of line the order is by id. Raises `NoRootError` when there
+    is no root.
     """
     by_id = {n.id: n for n in nodes}
     tree = build_tree(nodes)
@@ -356,4 +403,8 @@ def lint_lines(nodes: List[Node], focus_id: Optional[str] = None) -> List[str]:
             lines.append("- %s: decision pending (no chosen option)" % safe_line(node_id, ID_LIMIT))
     if focus_id is not None and focus_id in by_id and not _split_state_of_play(by_id[focus_id].details)[0]:
         lines.append("- %s: focus has no State of play" % safe_line(focus_id, ID_LIMIT))
+    root = by_id[tree.root]
+    for node_id in ids:
+        if needs_review(by_id[node_id], root):
+            lines.append("- %s: changed since reviewed" % safe_line(node_id, ID_LIMIT))
     return lines

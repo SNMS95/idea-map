@@ -87,7 +87,7 @@ Replace with the smallest check that would tell.
 
 At each fork (a real choice between alternatives), write one `question` node and one `option` node per alternative (children of the question), then discuss them with the user. Keep the map readable zoomed out: one question per real decision, two to five options each, no nodes for small talk, and a sub-question under an option when it needs its own decision.
 
-When the user decides, edit the `status:` line of the options: `chosen` for the pick, `rejected` for those dropped, `parked` for "later". Leave a question's own status `open`. Run `python3 "<base>/app/ideamap.py" lint <folder>` before telling the user a branch is "done": it lists ideas that miss template sections and questions with no chosen option (an older map without sections lists every idea: ignore those you have not touched).
+When the user decides, edit the `status:` line of the options: `chosen` for the pick, `rejected` for those dropped, `parked` for "later". Leave a question's own status `open`. Run `python3 "<base>/app/ideamap.py" lint <folder>` before telling the user a branch is "done": it lists ideas that miss template sections, questions with no chosen option, and ideas changed since the user last reviewed them in the app (an older map without sections lists every idea: ignore those you have not touched). Tell the user which questions are pending (`lint` shows them).
 
 ## Writing rules
 
@@ -97,7 +97,7 @@ These protect text the user types in the app.
 - Change an existing node with a targeted Edit (for example `status: open` to `status: chosen`). If the Edit fails because the file changed, re-read the file and redo the edit against what is there now.
 - Never touch the `## Notes` section or anything below it.
 - Never delete a node file. To drop an idea, set `status: rejected`; the user can delete in the app.
-- Keep `title` and `summary` single-line. Never change an `id` or a file name. Set `parent` only to an existing id.
+- Keep `title` and `summary` single-line. Never change an `id` or a file name. Set `parent` only to an existing id. Never set `reviewed`: the app records there when the user last reviewed the idea.
 - The details (the text above `## Notes`) must never contain a line that is exactly `## Notes`: it starts the Notes section, so everything below it becomes the user's notes (and the app refuses to save such details).
 - Create no other files in the brainstorm folder and never edit the `.ideamap-*` files there.
 

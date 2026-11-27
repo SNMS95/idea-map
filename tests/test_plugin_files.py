@@ -1127,6 +1127,15 @@ class SkillTests(unittest.TestCase):
         # still never a line that is exactly "## Notes" in the details
         self.assertRegex(self.sections["Writing rules"], r"(?is)details.*line.*`## Notes`")
 
+    def test_skill_asks_to_report_pending_questions_and_never_to_set_reviewed(self):
+        rules = self.sections["During the session"]
+        self.assertIn("Tell the user which questions are pending (`lint` shows them).", rules)
+        self.assertRegex(rules, r'(?is)lint <folder>.*ideas changed since the user last reviewed them')
+        writing = self.sections["Writing rules"]
+        self.assertIn("Never set `reviewed`", writing)
+        # the template's fields stay as they were: Claude's new files never carry a `reviewed` line
+        self.assertNotRegex(self.text, r"(?m)^reviewed:")
+
     def test_skill_focus_section_carries_the_protocol(self):
         focus = self.sections["Focus"]
         for word in ("context", "focus", "State of play", "/clear", "Open in new terminal", "Set focus"):

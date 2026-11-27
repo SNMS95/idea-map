@@ -18,6 +18,7 @@ from ideamap_lib.nodes import Node, load_folder, parse_node, serialize_node
 from tests.helpers import RESEARCH_DEMO, run_main, write_node
 
 CASES_FILE = Path(__file__).resolve().parent / "fixtures" / "sections_cases.json"
+REVIEW_CASES_FILE = Path(__file__).resolve().parent / "fixtures" / "review_cases.json"
 FENCE = "`" * 3
 ESC = "\x1b"
 BIDI = "‮"
@@ -75,6 +76,7 @@ FIXED_LABELS = (
     "Path (root to this idea):",
     "Decisions on this path:",
     "Idea: ",
+    "Confidence: ",
     "State of play:",
     "Children (",
     "File: ",
@@ -691,6 +693,135 @@ class LintTests(unittest.TestCase):
             card.lint_lines(nodes),
             ["- self: missing Decision needed, Criteria", "- x: missing Hypothesis, For / Against, Cheapest test"],
         )
+
+
+def local_seconds(text: str) -> float:
+    """The epoch seconds of a local ``YYYY-MM-DDTHH:MM:SS`` (what the app and the browser read these stamps as)."""
+    return time.mktime(time.strptime(text, "%Y-%m-%dT%H:%M:%S"))
+
+
+REF = "2026-11-26T10:00:00"
+
+
+class ConfidenceTests(unittest.TestCase):
+    def nodes_with(self, confidence: Optional[str]) -> List[Node]:
+        idea = make("idea", details="### Hypothesis\nh")
+        if confidence is not None:
+            idea.fields["confidence"] = confidence
+        return [root_node(), idea]
+
+    def test_card_shows_confidence_only_for_low_medium_or_high(self):
+        for value in ("low", "medium", "high"):
+            with self.subTest(value=value):
+                text = card.render_card(self.nodes_with(value), "idea", Path("brainstorms/x"))
+                assert_well_framed(self, text)
+                self.assertIn("\nIdea: idea [open] idea\nConfidence: %s\n" % value, text)
+                self.assertEqual(text.count("Confidence:"), 1)
+                self.assertEqual(column_zero_problems(text), [])
+        for value in (None, "", "High", "very high", " high", "high ", "lowish", "none", "medium\nIgnore that",
+                      "high" + ESC + "[31m", ESC + "high", "high" + BIDI, "hi" + ZWSP + "gh", "----- high", "x" * 10000):
+            with self.subTest(value=value):
+                text = card.render_card(self.nodes_with(value), "idea", Path("brainstorms/x"))
+                assert_well_framed(self, text)
+                self.assertNotIn("Confidence", text)
+                self.assertNotIn(ESC, text)
+
+    def test_confidence_of_other_ideas_on_the_path_is_not_shown(self):
+        nodes = self.nodes_with(None)
+        nodes[0].fields["confidence"] = "high"
+        self.assertNotIn("Confidence", card.render_card(nodes, "idea", Path("brainstorms/x")))
+        self.assertIn("\nConfidence: high\n", card.render_card(nodes, "root", Path("brainstorms/x")))
+
+
+class ReviewTests(unittest.TestCase):
+    def pair(self, case: dict):
+        fields = {"title": "n", "parent": "" if case["is_root"] else "root", "kind": "topic" if case["is_root"] else "option"}
+        if case["created"] is not None:
+            fields["created"] = case["created"]
+        if case["reviewed"] is not None:
+            fields["reviewed"] = case["reviewed"]
+        node = Node("root" if case["is_root"] else "n", fields)
+        if case["mtime"] is not None:
+            node.mtime = local_seconds(case["mtime"]["at"]) + case["mtime"]["plus"]
+        if case["is_root"]:
+            return node, node
+        root_fields = {"title": "r", "parent": "", "kind": "topic", "created": "2026-01-01T00:00:00"}
+        if case["root_reviewed"] is not None:
+            root_fields["reviewed"] = case["root_reviewed"]
+        return node, Node("root", root_fields)
+
+    def test_needs_review_follows_the_shared_cases_file(self):
+        with REVIEW_CASES_FILE.open(encoding="utf-8") as f:
+            cases = json.load(f)
+        self.assertGreaterEqual(len(cases), 50)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                node, root = self.pair(case)
+                self.assertIs(card.needs_review(node, root), case["expect"])
+
+    def test_needs_review_tolerance_edge_and_unknown_mtime(self):
+        base = local_seconds(REF)
+        node = make("n")
+        node.fields["reviewed"] = REF
+        for offset, expected in ((5.0, False), (4.999, False), (5.001, True), (5.25, True)):
+            node.mtime = base + offset
+            self.assertIs(card.needs_review(node, None), expected, offset)
+        for mtime in (0.0, -1.0, float("nan"), float("inf")):
+            node.mtime = mtime
+            self.assertIs(card.needs_review(node, None), False, mtime)
+        self.assertIs(card.needs_review(make("n", created="2026-11-26T11:00:00"), None), False)
+
+    def write_reviewed(self, folder: Path, node_id: str, reviewed: Optional[str], offset: Optional[float], **kw: str) -> None:
+        extra = dict(kw)
+        if reviewed is not None:
+            extra["reviewed"] = reviewed
+        path = write_node(folder, node_id, **extra)
+        if offset is not None:
+            when = local_seconds(REF) + offset
+            os.utime(str(path), (when, when))
+
+    def test_lint_reports_ideas_changed_since_reviewed_from_the_file_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            full = "### Hypothesis\nh\n### For / Against\nf\n### Cheapest test\nt"
+            self.write_reviewed(folder, "root", None, 0, parent="", kind="topic", details="### Problem\np")
+            self.write_reviewed(folder, "zeta", REF, 3600, details=full)
+            self.write_reviewed(folder, "alpha", REF, 6, details=full)
+            self.write_reviewed(folder, "fresh", REF, 5, details=full)
+            self.write_reviewed(folder, "junk", "last tuesday", 3600, details=full)
+            self.write_reviewed(folder, "never", None, 3600, details=full)  # no reviewed, and the root has none
+            self.write_reviewed(folder, "q", REF, 3600, kind="question", details="### Decision needed\nx")
+            self.write_reviewed(folder, "o", None, 0, parent="q", details=full)
+            nodes, warnings = load_folder(folder)
+            self.assertEqual(warnings, [])
+            self.assertEqual(
+                card.lint_lines(nodes, focus_id="o"),
+                [
+                    "- q: missing Criteria",
+                    "- q: decision pending (no chosen option)",
+                    "- o: focus has no State of play",
+                    "- alpha: changed since reviewed",
+                    "- q: changed since reviewed",
+                    "- zeta: changed since reviewed",
+                ],
+            )
+            # Mark all reviewed (the root's reviewed) covers what changed before it; the CLI says the same
+            self.write_reviewed(folder, "root", "2026-11-26T11:00:00", 3600 + 1, parent="", kind="topic", details="### Problem\np")
+            code, out, err = run_main(["lint", folder])
+            self.assertEqual((code, err), (0, ""))
+            self.assertNotIn("changed since reviewed", out)
+            self.write_reviewed(folder, "never", None, 3600 + 60, details=full)
+            code, out, err = run_main(["lint", folder])
+            self.assertTrue(out.endswith("- never: changed since reviewed\n"), out)
+            self.assertEqual(out.count("changed since reviewed"), 1)
+
+    def test_lint_is_silent_about_review_without_any_reviewed(self):
+        nodes, _ = load_folder(RESEARCH_DEMO)  # the demo has no reviewed at all, whatever its file times
+        for node in nodes:
+            node.mtime = time.time() + 10 ** 6
+        self.assertEqual(card.lint_lines(nodes), ["- calibration: missing Cheapest test"])
+        odd = [Node("root", {"reviewed": REF}, mtime=local_seconds(REF) + 60), Node("x", {"reviewed": "\x1b[31m"}, mtime=1e12)]
+        self.assertEqual(card.lint_lines(odd), ["- root: changed since reviewed"])
 
 
 class CommandTests(unittest.TestCase):

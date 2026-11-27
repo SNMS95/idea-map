@@ -7,8 +7,8 @@
  *             button writes a new copy of the file, and a localStorage backup survives a crash.
  * Sections, in order:
  *   constants and state · page layout · text fitting · render · zoom · fold · selection ·
- *   banner · polling · local node updates · editor · focus and new terminal · standalone mode ·
- *   debug handle · start.
+ *   banner · polling · local node updates · editor · focus and new terminal · review aids ·
+ *   standalone mode · debug handle · start.
  *
  * Text that comes from idea files (titles, summaries, details, notes, the slug) is only ever
  * written with textContent (d3 .text()), form .value or into an SVG <title>; never innerHTML,
@@ -48,8 +48,9 @@
   // editor's, so it neither hides nor clears a refused save; it is dismissible.
   // "nobackup" (a backup could not be written) outranks the restore offer: it must be seen even
   // while an offer waits, and it is dismissible.
-  var BANNER_ORDER = ["conflict", "editor", "focus", "error", "nobackup", "backup", "skipped"];
-  var BANNER_DATA_KIND = { editor: "error", focus: "error" };
+  // "review" (Mark all reviewed failed) is a dismissible slot of its own, like "focus".
+  var BANNER_ORDER = ["conflict", "editor", "focus", "review", "error", "nobackup", "backup", "skipped"];
+  var BANNER_DATA_KIND = { editor: "error", focus: "error", review: "error" };
   var ROOT_ID = "root";
   var NO_ROOT_MESSAGE = "This brainstorm has no root idea (root.md), so there is nothing to draw.";
 
@@ -67,6 +68,8 @@
     changedUntil: new Map(),        // id -> time (ms) until which it is shown as changed
     detail: null,                   // "titles" | "summary" | "notes"
     layout: [],                     // the visible d3 hierarchy nodes of the last render
+    review: { pending: [], changed: [] }, // Model.reviewQueue of the last redraw
+    reviewSet: new Set(),           // review.changed, for drawNode
     writing: 0,                     // store writes (update/create/remove) in flight
     writeGen: 0                     // bumped when a write starts or ends: a poll that overlapped one is dropped
   };
@@ -125,6 +128,7 @@
     dom.slug = header.append("span").attr("class", "slug");
     header.append("span").attr("class", "spacer");
     buildFocusChip(header); // server mode only
+    buildReviewButton(header);
     var zoomBox = header.append("div").attr("class", "zoom").attr("role", "group").attr("aria-label", "Zoom");
     headerButton(zoomBox, "zoom-out", "−", "Zoom out").on("click", function () { zoomBy(1 / ZOOM_STEP); });
     headerButton(zoomBox, "zoom-in", "+", "Zoom in").on("click", function () { zoomBy(ZOOM_STEP); });
@@ -142,6 +146,7 @@
     dom.links = dom.viewport.append("g").attr("class", "links");
     dom.nodes = dom.viewport.append("g").attr("class", "nodes");
     dom.banner = wrap.append("div").attr("id", "banner").attr("role", "status").attr("hidden", "");
+    buildReviewQueue(wrap);
     // The editor panel for the selected idea (see the editor section).
     dom.editor = main.append("aside").attr("id", "editor").attr("aria-label", "Idea editor");
 
@@ -283,6 +288,7 @@
     var tall = summary !== "" || notes > 0;
     var h = tall ? CARD_H_TALL : CARD_H_SHORT;
     var gaps = templateGaps(node);
+    var review = state.reviewSet.has(id);
 
     g.attr("data-id", id)
       .attr("data-kind", kind)
@@ -291,6 +297,8 @@
       .attr("data-orphan", orphan ? "true" : "false")
       .attr("data-incomplete", gaps.length ? "true" : "false")
       .classed("incomplete", gaps.length > 0)
+      .attr("data-review", review ? "true" : "false")
+      .classed("needs-review", review)
       .attr("aria-level", d.depth + 1)
       .attr("aria-label", title);
     g.select("rect.halo").attr("x", -5).attr("y", -h / 2 - 5)
@@ -301,7 +309,7 @@
     var body = g.select("g.body");
     body.selectAll("*").remove();
     var showGaps = gaps.length > 0 && state.detail === "notes";
-    body.append("title").text(tooltipText(title, fields, orphan, showGaps ? gaps : []));
+    body.append("title").text(tooltipText(title, fields, orphan, showGaps ? gaps : [], review));
     body.append("rect").attr("class", "halo-select").attr("x", -3).attr("y", -h / 2 - 3)
       .attr("width", CARD_W + 6).attr("height", h + 6).attr("rx", 10);
     body.append("rect").attr("class", "card").attr("x", 0).attr("y", -h / 2)
@@ -310,9 +318,10 @@
     if (tall) drawSecondRow(body, summary, notes, 10);
     if (hasKids) drawFold(body, id, folded);
     if (showGaps) drawIncompleteMark(body, gaps, h);
+    if (review) drawReviewBadge(body, h);
   }
 
-  function tooltipText(title, fields, orphan, gaps) {
+  function tooltipText(title, fields, orphan, gaps, review) {
     var lines = [title];
     if (orphan) {
       var parent = oneLine(fields.parent);
@@ -320,6 +329,7 @@
         : "⚠ No parent; shown under the root.");
     }
     if (gaps.length) lines.push(missingText(gaps));
+    if (review) lines.push(REVIEW_TEXT);
     return lines.join("\n");
   }
 
@@ -348,6 +358,16 @@
     mark.append("title").text(missingText(gaps));
     mark.append("circle").attr("class", "incomplete-hit").attr("r", 9);
     mark.append("circle").attr("class", "incomplete-dot").attr("r", 5);
+  }
+
+  var REVIEW_TEXT = "● New or changed since you last reviewed it";
+
+  /** The mark of an idea to review (Model.needsReview): a small dot on the card's top edge, at every zoom level. */
+  function drawReviewBadge(body, h) {
+    var badge = body.append("g").attr("class", "review-badge")
+      .attr("transform", "translate(14," + (-h / 2) + ")");
+    badge.append("title").text(REVIEW_TEXT);
+    badge.append("circle").attr("class", "review-dot").attr("r", 4);
   }
 
   /** The title row: optional "⚠" (orphan) and "?" (question) marks, then the cut title. */
@@ -633,8 +653,10 @@
       state.orphans = new Set(state.tree.orphans);
       state.folded.forEach(function (id) { if (!state.byId.has(id)) state.folded.delete(id); });
       if (fx.focus !== null && !state.byId.has(fx.focus)) fx.focus = null; // e.g. deleted from the editor
+      computeReview();
       render();
       refreshFocusUi(); // the focused idea's title may have changed
+      updateReviewUi(); // the queue follows every redraw: no timer of its own
       state.stale = false;
       return true;
     } catch (e) {
@@ -723,12 +745,17 @@
    *    saved; a failed save keeps the editor where it is, with a banner saying why.
    *  - A save the server refused (e.g. 400) is not re-sent automatically: only a change to the
    *    text or an explicit Ctrl/Cmd+S sends it again.
+   *  - Every save the user makes also sets the idea's `reviewed` to now (they have just looked at it),
+   *    except the root's: its `reviewed` is the brainstorm's baseline ("Mark all reviewed"), which an
+   *    edit of the topic must not move. "Mark reviewed" is a save of the shown idea that is sent even
+   *    without a text change; it never marks any other idea (see save()).
    */
 
   var STATUSES = ["open", "chosen", "rejected", "parked"];
   var NEW_TITLE = "New idea";
   var KIND_LABELS = { topic: "Topic", question: "Question", option: "Option" };
-  var VALUE_KEYS = ["title", "status", "summary", "details", "notes"];
+  var CONFIDENCES = ["", "low", "medium", "high"];
+  var VALUE_KEYS = ["title", "status", "confidence", "summary", "details", "notes"];
   var PREVIEW_HEAD = "<!doctype html><html><head><meta charset=\"utf-8\">" +
     // no network from the preview: shared files must not be able to load remote images (tracking)
     "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">" +
@@ -772,6 +799,11 @@
 
     edDom.title = labelled(form, "Title", h("input", { type: "text", id: "f-title", autocomplete: "off", placeholder: "Untitled idea" }));
     edDom.status = labelled(form, "Status", h("select", { id: "f-status" }));
+    var reviewRow = form.appendChild(h("div", { class: "review-row" }));
+    edDom.confidence = labelled(reviewRow, "Confidence", h("select", { id: "f-confidence" }));
+    var reviewBox = reviewRow.appendChild(h("div", { class: "review-box" }));
+    edDom.reviewedState = reviewBox.appendChild(h("span", { id: "reviewed-state", class: "reviewed-state" }));
+    edDom.reviewBtn = reviewBox.appendChild(h("button", { type: "button", id: "btn-reviewed" }, "Mark reviewed"));
     edDom.summary = labelled(form, "Summary", h("input", {
       type: "text", id: "f-summary", autocomplete: "off", placeholder: "One line, shown on the map"
     }));
@@ -815,6 +847,12 @@
     edDom.addQuestion.addEventListener("click", function () { addChild("question"); });
     edDom.addOption.addEventListener("click", function () { addChild("option"); });
     edDom.deleteBtn.addEventListener("click", openConfirm);
+    edDom.reviewBtn.addEventListener("click", function () {
+      var id = ed.id;
+      markReviewed().then(function (ok) {
+        if (!ok && ed.id === id) refused();
+      });
+    });
     document.addEventListener("keydown", function (event) {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && String(event.key).toLowerCase() === "s") {
         event.preventDefault(); // never the browser's "save page" dialog
@@ -853,6 +891,7 @@
     return {
       title: Model.cleanValue(edDom.title.value),
       status: edDom.status.value,
+      confidence: edDom.confidence.value,
       summary: Model.cleanValue(edDom.summary.value),
       details: bodyText(edDom.details.value),
       notes: bodyText(edDom.notes.value)
@@ -864,6 +903,7 @@
     return {
       title: Model.cleanValue(str(fields.title)),
       status: str(fields.status),
+      confidence: str(fields.confidence),
       summary: Model.cleanValue(str(fields.summary)),
       details: bodyText(node && node.details),
       notes: bodyText(node && node.notes)
@@ -883,15 +923,20 @@
     var fields = {};
     var stored = base.fields || {};
     var old = nodeValues(base);
-    function put(key, value) { // defineProperty: a field named "__proto__" is just a field
-      Object.defineProperty(fields, key, { value: value, enumerable: true, writable: true, configurable: true });
+    function put(key, value) {
+      putField(fields, key, value);
     }
     Object.keys(stored).forEach(function (key) { put(key, stored[key]); });
-    ["title", "status", "summary"].forEach(function (key) {
+    ["title", "status", "confidence", "summary"].forEach(function (key) {
       // a key the file lacks is only added when the user set it (an empty status would be refused)
       if (hasOwn.call(fields, key) || values[key] !== old[key]) put(key, values[key]);
     });
     return { fields: fields, details: values.details, notes: values.notes };
+  }
+
+  /** Set a field of a fields object; defineProperty, so a field named "__proto__" is just a field. */
+  function putField(fields, key, value) {
+    Object.defineProperty(fields, key, { value: value, enumerable: true, writable: true, configurable: true });
   }
 
   function setValue(control, value) {
@@ -899,14 +944,18 @@
   }
 
   function setStatusOptions(current) {
-    var options = STATUSES.indexOf(current) >= 0 ? STATUSES : STATUSES.concat([current]);
-    var select = edDom.status;
+    setSelectOptions(edDom.status, STATUSES, current, "(none)");
+  }
+
+  /** The options of `select`: `known`, plus `current` when it is not one of them; then select `current`. */
+  function setSelectOptions(select, known, current, blankLabel) {
+    var options = known.indexOf(current) >= 0 ? known : known.concat([current]);
     var have = Array.prototype.map.call(select.options, function (o) { return o.value; });
     if (have.join("\n") !== options.join("\n")) {
       select.textContent = "";
       options.forEach(function (value) {
-        // a hand-written status the app does not know stays selectable, so saving keeps it
-        select.appendChild(h("option", { value: value }, value || "(none)"));
+        // a hand-written value the app does not know stays selectable, so saving keeps it
+        select.appendChild(h("option", { value: value }, value || blankLabel));
       });
     }
     setValue(select, current);
@@ -916,11 +965,12 @@
   function fillFields(node, keys) {
     var fields = node.fields || {};
     var raw = {
-      title: str(fields.title), status: str(fields.status), summary: str(fields.summary),
-      details: str(node.details), notes: str(node.notes)
+      title: str(fields.title), status: str(fields.status), confidence: str(fields.confidence),
+      summary: str(fields.summary), details: str(node.details), notes: str(node.notes)
     };
     (keys || VALUE_KEYS).forEach(function (key) {
       if (key === "status") setStatusOptions(raw.status);
+      else if (key === "confidence") setSelectOptions(edDom.confidence, CONFIDENCES, raw.confidence, "(not set)");
       else setValue(edDom[key], raw[key]);
     });
     if (ed.preview) updatePreview();
@@ -1045,24 +1095,30 @@
 
   /**
    * Save the editor's values if they differ from the idea's. `explicit` (Ctrl/Cmd+S, Enter)
-   * also re-sends a save that failed before. -> promise of whether the editor is now clean.
+   * also re-sends a save that failed before. `markFor` ("Mark reviewed"): the idea that must be
+   * marked; the save is sent even without a change, and only while the editor still shows that
+   * idea. Every save sets `reviewed` (see the editor's rules). -> promise of whether the editor
+   * is now clean.
    */
-  async function save(explicit) {
+  async function save(explicit, markFor) {
     while (ed.inflight) await ed.inflight; // one PUT at a time (no await between here and the PUT)
+    var marking = markFor !== undefined;
+    if (marking && markFor !== ed.id) return false; // the editor moved on: never mark another idea
     if (ed.id === null) return true;
     // A blur fired while loadEditor switches ideas: the fields still hold another idea's text, and
     // sending it would write that text into this idea's file. Never send it.
     if (ed.valuesFor !== ed.id) return false;
     if (ed.conflict || ed.gone || !ed.base) return false;
     var values = editorValues();
-    if (sameValues(values, nodeValues(ed.base))) {
+    if (!marking && sameValues(values, nodeValues(ed.base))) {
       showSaveState();
       return true;
     }
-    if (!explicit && ed.failed && sameValues(values, ed.failed)) return false;
+    if (!marking && !explicit && ed.failed && sameValues(values, ed.failed)) return false;
     var id = ed.id;
     var base = ed.base;
     var change = buildChange(base, values);
+    if (marking || id !== ROOT_ID) putField(change.fields, "reviewed", Model.nowIso());
     ed.inflight = runWrite(function () { return state.store.update(id, change, base.mtime); })
       .then(function (node) { saved(id, values, node); }, function (err) { saveFailed(id, values, err); })
       .catch(function (err) { saveFailed(id, values, err); })
@@ -1184,6 +1240,7 @@
   function setLocked(locked) {
     [edDom.title, edDom.summary, edDom.details, edDom.notes].forEach(function (c) { c.readOnly = locked; });
     edDom.status.disabled = locked;
+    edDom.confidence.disabled = locked;
     setActionsDisabled(locked || ed.busy);
   }
 
@@ -1200,6 +1257,7 @@
 
   function showSaveState() {
     updateDirty();
+    updateReviewControls();
     if (ed.id === null) return;
     var words = SAVE_STATE_TEXT[state.store.mode] || SAVE_STATE_TEXT.server;
     var text = words.ok;
@@ -1569,6 +1627,198 @@
     fxDom.cmd.hidden = true;
     fxDom.cmd.value = "";
     showCopyState("", 0);
+  }
+
+  /* ===== review aids ===== */
+  /*
+   * For a reviewer of many ideas Claude wrote: which ideas are new or changed since they last looked,
+   * and which questions still have no decision, without opening each file (Model.reviewQueue).
+   *  - An idea's optional `reviewed` (local YYYY-MM-DDTHH:MM:SS) is set by the user's own saves and by
+   *    "Mark reviewed" (#btn-reviewed); Claude never sets it. The root's `reviewed` is the baseline
+   *    that "Mark all reviewed" sets: what existed and was unchanged then counts as reviewed. A map
+   *    whose root has no `reviewed` (every older map) flags no idea that lacks its own.
+   *  - File times (mtime) only count in server mode; a shared file has only the dates in its data.
+   *  - The map marks an idea to review (data-review="true", a small dot); the header's "Review (n)"
+   *    (#review-count) opens #review-queue, listing the pending decisions and the ideas to review;
+   *    a click selects the idea (through the editor, which saves first).
+   *  - All of it is recomputed on each redraw (polls redraw only when something changed): no timers,
+   *    and the list is only rebuilt when what it shows changed, keeping the keyboard focus on it.
+   */
+
+  var rv = {
+    open: false,      // #review-queue is shown
+    busy: false,      // "Mark all reviewed" is running
+    listKey: null     // what the list shows, to rebuild it only when that changes
+  };
+  var rvDom = {};
+
+  function computeReview() {
+    state.review = Model.reviewQueue(state.nodes, state.tree, { useMtime: state.store.mode === "server" });
+    state.reviewSet = new Set(state.review.changed);
+  }
+
+  function buildReviewButton(header) {
+    rvDom.count = header.append("button").attr("type", "button").attr("id", "review-count")
+      .attr("aria-expanded", "false").attr("aria-controls", "review-queue")
+      .attr("title", "Ideas to review and decisions still pending")
+      .text("Review (0)").on("click", function () { toggleReviewQueue(!rv.open); }).node();
+  }
+
+  function buildReviewQueue(wrap) {
+    var panel = rvDom.panel = wrap.append("div").attr("id", "review-queue").attr("role", "region")
+      .attr("aria-label", "Review queue").attr("tabindex", "-1").attr("hidden", "").node();
+    var head = panel.appendChild(h("div", { class: "review-head" }));
+    head.appendChild(h("span", { class: "review-title" }, "To review"));
+    rvDom.all = head.appendChild(h("button", {
+      type: "button", id: "btn-review-all",
+      title: "Count everything as reviewed now (sets the root idea's reviewed time); pending decisions stay listed"
+    }, "Mark all reviewed"));
+    rvDom.list = panel.appendChild(h("ul", { id: "review-list" }));
+    rvDom.empty = panel.appendChild(h("p", { class: "review-empty", hidden: "" }, "Nothing to review"));
+    rvDom.all.addEventListener("click", markAllReviewed);
+    panel.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        toggleReviewQueue(false);
+        rvDom.count.focus();
+      }
+    });
+  }
+
+  function toggleReviewQueue(open) {
+    rv.open = open;
+    rvDom.panel.hidden = !open;
+    rvDom.count.setAttribute("aria-expanded", open ? "true" : "false");
+    rv.listKey = null; // rebuilt when shown
+    updateReviewUi();
+  }
+
+  /** The queue's entries: pending decisions, then ideas to review, each in map order. */
+  function reviewEntries() {
+    var entries = [];
+    state.review.pending.forEach(function (id) { entries.push({ id: id, reason: "pending" }); });
+    state.review.changed.forEach(function (id) { entries.push({ id: id, reason: "changed" }); });
+    return entries;
+  }
+
+  var REVIEW_REASONS = { pending: "Decision pending", changed: "New or changed since reviewed" };
+
+  function entryTitle(id) {
+    var node = state.byId.get(id);
+    return oneLine(str(node && node.fields && node.fields.title)) || id;
+  }
+
+  /** The header count, the queue (only rebuilt when it changed) and the editor's review controls. */
+  function updateReviewUi() {
+    if (!rvDom.count) return;
+    var entries = reviewEntries();
+    var label = "Review (" + entries.length + ")";
+    if (rvDom.count.textContent !== label) rvDom.count.textContent = label;
+    rvDom.count.setAttribute("data-count", String(entries.length));
+    rvDom.all.disabled = rv.busy || !state.byId.has(ROOT_ID);
+    updateReviewControls();
+    if (!rv.open) return;
+    var shown = entries.map(function (e) { return [e.id, e.reason, entryTitle(e.id)]; });
+    var key = JSON.stringify(shown);
+    if (key === rv.listKey) return;
+    rv.listKey = key;
+    var active = document.activeElement;
+    var focused = active && rvDom.list.contains(active) ? active.getAttribute("data-key") : null;
+    rvDom.list.textContent = "";
+    var refocus = null;
+    shown.forEach(function (item) {
+      var li = rvDom.list.appendChild(h("li"));
+      var button = li.appendChild(h("button", {
+        type: "button", class: "review-item", "data-id": item[0], "data-reason": item[1], "data-key": item[1] + ":" + item[0]
+      }));
+      button.appendChild(h("span", { class: "review-item-title" }, item[2]));
+      button.appendChild(h("span", { class: "review-item-reason" }, REVIEW_REASONS[item[1]]));
+      button.addEventListener("click", function () { reviewSelect(item[0]); });
+      if (focused === item[1] + ":" + item[0]) refocus = button;
+    });
+    rvDom.empty.hidden = shown.length > 0;
+    if (refocus) refocus.focus();
+    else if (focused !== null) rvDom.panel.focus();
+  }
+
+  /** Select a queued idea, unfolding the ideas above it so the map shows it. */
+  function reviewSelect(id) {
+    if (!state.byId.has(id)) return;
+    var parent = treeParent(id);
+    if (parent !== null) {
+      unfoldPath(parent);
+      render();
+    }
+    select(id);
+  }
+
+  /** The editor's "Mark reviewed" button and the line saying when the shown idea was reviewed. */
+  function updateReviewControls() {
+    if (!edDom.reviewBtn) return;
+    var id = ed.id;
+    var isRoot = id === ROOT_ID;
+    var label = isRoot ? "Mark all reviewed" : "Mark reviewed";
+    if (edDom.reviewBtn.textContent !== label) edDom.reviewBtn.textContent = label;
+    setAttr(edDom.reviewBtn, "title", isRoot
+      ? "Count everything as reviewed now (sets this root idea's reviewed time)"
+      : "Record that you have reviewed this idea now");
+    edDom.reviewBtn.disabled = id === null || ed.gone || !!ed.conflict || rv.busy;
+    var stamp = str(ed.base && ed.base.fields && ed.base.fields.reviewed);
+    var text = "";
+    if (id !== null) {
+      text = isFinite(Model.reviewStampMs(stamp)) ? "Reviewed " + stamp.replace("T", " ").slice(0, 16) : "Not reviewed yet";
+      if (state.reviewSet.has(id)) text += " · changed since";
+    }
+    if (edDom.reviewedState.textContent !== text) edDom.reviewedState.textContent = text;
+  }
+
+  /** "Mark reviewed": save the shown idea with `reviewed` = now (its unsaved text with it). -> whether it worked. */
+  function markReviewed() {
+    var id = ed.id;
+    if (id === null || ed.gone || ed.conflict) return Promise.resolve(false);
+    return save(true, id);
+  }
+
+  /**
+   * "Mark all reviewed": the root's `reviewed` becomes now. With the root in the editor this is its
+   * "Mark reviewed" (the editor's save, so its text and base stay in step); otherwise only that one
+   * field of root.md is sent (the editor and its text are not involved). A root changed on disk since
+   * the last poll is retried once against its current version: only `reviewed` changes.
+   */
+  async function markAllReviewed() {
+    if (rv.busy || !state.byId.has(ROOT_ID)) return;
+    rv.busy = true;
+    updateReviewUi();
+    try {
+      if (ed.id === ROOT_ID) {
+        if (!(await markReviewed()) && ed.id === ROOT_ID) refused();
+        return;
+      }
+      var fields = {};
+      putField(fields, "reviewed", Model.nowIso());
+      var mtime = state.byId.get(ROOT_ID).mtime;
+      for (var attempt = 0; ; attempt++) {
+        try {
+          var node = await runWrite(function () { return state.store.update(ROOT_ID, { fields: fields }, mtime); });
+          if (!node || typeof node !== "object" || node.id !== ROOT_ID) throw new Error("unexpected answer from the store");
+          putNode(node);
+          if (ed.id === ROOT_ID) editorSync(); // the editor moved to the root meanwhile: follow (or flag) the new version
+          setBanner("review", null);
+          return;
+        } catch (err) {
+          if (attempt === 0 && err && err.conflict && err.current && typeof err.current.mtime === "number") {
+            mtime = err.current.mtime;
+            continue;
+          }
+          setBanner("review", "Couldn’t mark everything reviewed: " + ((err && err.message) || err) + ".", "", [
+            { id: "review-dismiss", label: "OK", title: "Hide this message", onClick: function () { setBanner("review", null); } }
+          ]);
+          return;
+        }
+      }
+    } finally {
+      rv.busy = false;
+      updateReviewUi();
+    }
   }
 
   /* ===== standalone mode (a shared file opened from disk) ===== */
@@ -1952,6 +2202,7 @@
         return { id: ed.id, dirty: isDirty(), saving: !!ed.inflight, conflict: !!ed.conflict, gone: ed.gone };
       },
       get focus() { return fx.focus; },
+      review: function () { return { pending: state.review.pending.slice(), changed: state.review.changed.slice() }; },
       backupKey: function () { return sa.book ? sa.book.ownKey() : null; },
       backupOffers: function () {
         return sa.book ? sa.book.offers().map(function (o) { return { key: o.key, saved: o.saved }; }) : [];

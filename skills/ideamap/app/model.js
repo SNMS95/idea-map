@@ -4,7 +4,8 @@
  * slugify_unique, clean_value, now_iso), needed because the standalone (shared-file)
  * mode has no server. Keep both sides in step: tests/js/model.test.js and
  * tests/test_nodes.py pin the same cases. missingSections mirrors card.py's missing_sections
- * (both are held to tests/fixtures/sections_cases.json). The start-command helpers quote the
+ * (both are held to tests/fixtures/sections_cases.json), needsReview mirrors card.py's needs_review (both
+ * are held to tests/fixtures/review_cases.json). The start-command helpers quote the
  * project path for the "Open in new terminal" / "Copy start command" actions.
  *
  * Works as a plain <script src="model.js"> (window.IdeamapModel) and under Node
@@ -267,6 +268,107 @@
     return hasTemplateSections(node) ? missingSections(node) : [];
   }
 
+  /* -- review aids: a mirror of ideamap_lib/card.py (needs_review); both are held to
+   * tests/fixtures/review_cases.json --
+   * `reviewed` (optional) is when the user last looked at an idea, as local "YYYY-MM-DDTHH:MM:SS" (like
+   * `created`); the app sets it, Claude never does. The root's `reviewed` is the brainstorm's baseline
+   * ("Mark all reviewed"): everything that existed and was unchanged then counts as reviewed. A map whose
+   * root has no `reviewed` never flags an idea that lacks its own, so an older map is not flagged wholesale.
+   */
+
+  var REVIEW_TOLERANCE_MS = 5000; // a save writes `reviewed` (whole seconds) just before the file's mtime
+  var STAMP_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$/;
+
+  /** The local time of a "YYYY-MM-DDTHH:MM:SS" stamp in ms, or NaN for anything else (a day that does not exist too). */
+  function reviewStampMs(value) {
+    var m = typeof value === "string" ? STAMP_RE.exec(value) : null;
+    if (!m || Number(m[1]) < 1) return NaN;
+    var ms = Date.parse(value); // a date-time without an offset is local time
+    var d = new Date(ms);
+    if (!isFinite(ms) || d.getFullYear() !== Number(m[1]) || d.getMonth() + 1 !== Number(m[2]) || d.getDate() !== Number(m[3])) {
+      return NaN; // Date.parse rolls 2026-02-31 over into March
+    }
+    return ms;
+  }
+
+  function ownField(node, key) {
+    var fields = node && typeof node === "object" ? node.fields : null;
+    if (!fields || typeof fields !== "object" || !hasOwn.call(fields, key)) return "";
+    return typeof fields[key] === "string" ? fields[key] : "";
+  }
+
+  /** The file time of `node` in ms, or NaN when it has none (a shared file's memory store). */
+  function fileMs(node) {
+    var mtime = node && typeof node === "object" ? node.mtime : undefined;
+    return typeof mtime === "number" && isFinite(mtime) && mtime > 0 ? mtime * 1000 : NaN;
+  }
+
+  /**
+   * Whether the user should look at `node` again: it changed or appeared since they last reviewed it.
+   *  (a) Its file changed (server mode: `node.mtime`, epoch seconds) more than 5 s after the later of its own
+   *      `reviewed` and the root's `reviewed`.
+   *  (b) It has no `reviewed` of its own and was `created` after the root's `reviewed` (this works without
+   *      file times, so in a shared file too).
+   * A `reviewed` that is present but not a valid stamp never flags its idea; an invalid root `reviewed` is
+   * no baseline. `root` is the root node (`node` itself for the root). `nowMs` is part of the planned
+   * interface; no rule depends on the clock, so it is not read.
+   */
+  function needsReview(node, root, nowMs) {
+    if (!node || typeof node !== "object") return false;
+    var own = ownField(node, "reviewed");
+    var ownMs = own === "" ? NaN : reviewStampMs(own);
+    if (own !== "" && !isFinite(ownMs)) return false; // garbage: never flagged
+    var baseMs = reviewStampMs(ownField(root, "reviewed"));
+    var since = Math.max(isFinite(ownMs) ? ownMs : -Infinity, isFinite(baseMs) ? baseMs : -Infinity);
+    if (since === -Infinity) return false; // nothing has been reviewed yet
+    var changedMs = fileMs(node);
+    if (isFinite(changedMs) && changedMs > since + REVIEW_TOLERANCE_MS) return true;
+    if (own !== "" || !isFinite(baseMs)) return false;
+    var createdMs = reviewStampMs(ownField(node, "created"));
+    return isFinite(createdMs) && createdMs > baseMs;
+  }
+
+  /** The ids of tree `tree`'s nodes in preorder from the root (loop-safe), or []. */
+  function mapOrder(tree) {
+    if (!tree || typeof tree.root !== "string") return [];
+    return [tree.root].concat(descendants(tree, tree.root));
+  }
+
+  function nodeMap(nodes) {
+    var byId = new Map();
+    (Array.isArray(nodes) ? nodes : []).forEach(function (n) {
+      if (n && typeof n === "object" && typeof n.id === "string") byId.set(n.id, n);
+    });
+    return byId;
+  }
+
+  /** The questions that have options (children) but no `chosen` one, in map order (as lint's "decision pending"). */
+  function pendingDecisions(tree, nodes) {
+    var byId = nodeMap(nodes);
+    return mapOrder(tree).filter(function (id) {
+      if (!byId.has(id) || ownField(byId.get(id), "kind") !== "question") return false;
+      var kids = kidsOf(tree, id).filter(function (kid) { return byId.has(kid); });
+      return kids.length > 0 && !kids.some(function (kid) { return ownField(byId.get(kid), "status") === "chosen"; });
+    });
+  }
+
+  /**
+   * What the review queue lists, in map order: {pending: questions to decide, changed: ideas to look at}.
+   * File times only count with `options.useMtime` (server mode); without it, only (b) of needsReview applies.
+   */
+  function reviewQueue(nodes, tree, options) {
+    var useMtime = !!(options && options.useMtime);
+    var byId = nodeMap(nodes);
+    var root = tree && typeof tree.root === "string" && byId.has(tree.root) ? byId.get(tree.root) : null;
+    var now = Date.now();
+    var changed = mapOrder(tree).filter(function (id) {
+      if (!byId.has(id)) return false;
+      var node = byId.get(id);
+      return needsReview(useMtime ? node : { id: node.id, fields: node.fields }, root, now);
+    });
+    return { pending: pendingDecisions(tree, nodes), changed: changed };
+  }
+
   /* -- starting Claude on a branch (the "Open in new terminal" and "Copy start command" actions) -- */
 
   var ID_RE = /^[a-z0-9-]+$/;
@@ -342,6 +444,10 @@
     hasTemplateSections: hasTemplateSections,
     missingSections: missingSections,
     incompleteSections: incompleteSections,
+    reviewStampMs: reviewStampMs,
+    needsReview: needsReview,
+    pendingDecisions: pendingDecisions,
+    reviewQueue: reviewQueue,
     starterPrompt: starterPrompt,
     shellQuote: shellQuote,
     startCommand: startCommand,

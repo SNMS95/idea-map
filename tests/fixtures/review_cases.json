@@ -1,0 +1,617 @@
+[
+  {
+    "name": "no reviewed anywhere: nothing is flagged (an older map)",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 9999
+    },
+    "expect": false
+  },
+  {
+    "name": "no reviewed anywhere, standalone",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": null,
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "own reviewed, changed 4 s later: within the tolerance",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 4
+    },
+    "expect": false
+  },
+  {
+    "name": "own reviewed, changed exactly 5 s later: within the tolerance",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 5
+    },
+    "expect": false
+  },
+  {
+    "name": "own reviewed, changed 5.5 s later: stale",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 5.5
+    },
+    "expect": true
+  },
+  {
+    "name": "own reviewed, changed an hour later: stale",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": true
+  },
+  {
+    "name": "own reviewed, file older than the review",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": -100
+    },
+    "expect": false
+  },
+  {
+    "name": "own reviewed, standalone (no mtime): never stale",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "a reviewed before 1970 and no file time: still never stale",
+    "is_root": false,
+    "reviewed": "1960-01-01T00:00:00",
+    "created": "1950-01-01T00:00:00",
+    "root_reviewed": null,
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "no own reviewed, created after the root's reviewed: new (standalone)",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T10:00:01",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": null,
+    "expect": true
+  },
+  {
+    "name": "no own reviewed, created after the root's reviewed: new (server, within tolerance)",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T10:00:01",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": {
+      "at": "2026-11-26T10:00:01",
+      "plus": 0
+    },
+    "expect": true
+  },
+  {
+    "name": "no own reviewed, created at the same second as the root's reviewed",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T10:00:00",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "no own reviewed, created before the root's reviewed, standalone",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T09:59:59",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "no own reviewed, created before, changed a minute after the root's reviewed",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 60
+    },
+    "expect": true
+  },
+  {
+    "name": "no own reviewed, created before, changed 5 s after the root's reviewed",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 5
+    },
+    "expect": false
+  },
+  {
+    "name": "stale own reviewed, but a newer root reviewed (Mark all reviewed) covers it",
+    "is_root": false,
+    "reviewed": "2026-11-26T09:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": {
+      "at": "2026-11-26T09:30:00",
+      "plus": 0
+    },
+    "expect": false
+  },
+  {
+    "name": "stale own reviewed, changed after the newer root reviewed too",
+    "is_root": false,
+    "reviewed": "2026-11-26T09:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 60
+    },
+    "expect": true
+  },
+  {
+    "name": "own reviewed newer than the root's: the own one counts",
+    "is_root": false,
+    "reviewed": "2026-11-26T11:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": {
+      "at": "2026-11-26T10:30:00",
+      "plus": 0
+    },
+    "expect": false
+  },
+  {
+    "name": "own reviewed newer than the root's, changed after it",
+    "is_root": false,
+    "reviewed": "2026-11-26T11:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": {
+      "at": "2026-11-26T11:00:00",
+      "plus": 6
+    },
+    "expect": true
+  },
+  {
+    "name": "garbage own reviewed: never flagged",
+    "is_root": false,
+    "reviewed": "yesterday",
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "empty own reviewed counts as none",
+    "is_root": false,
+    "reviewed": "",
+    "created": "2026-11-26T10:00:01",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": null,
+    "expect": true
+  },
+  {
+    "name": "garbage root reviewed: no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "soon",
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "empty root reviewed: no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "",
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "garbage created, standalone: not new",
+    "is_root": false,
+    "reviewed": null,
+    "created": "tomorrow",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "missing created, standalone: not new",
+    "is_root": false,
+    "reviewed": null,
+    "created": null,
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "garbage created, changed after the root's reviewed (server)",
+    "is_root": false,
+    "reviewed": null,
+    "created": "tomorrow",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 60
+    },
+    "expect": true
+  },
+  {
+    "name": "the root: changed after its own reviewed",
+    "is_root": true,
+    "reviewed": "2026-11-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 60
+    },
+    "expect": true
+  },
+  {
+    "name": "the root: within the tolerance of its own reviewed",
+    "is_root": true,
+    "reviewed": "2026-11-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3
+    },
+    "expect": false
+  },
+  {
+    "name": "the root without reviewed: never flagged",
+    "is_root": true,
+    "reviewed": null,
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 9999
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-11-26T10:00:00Z': never flagged",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:00Z",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-11-26T10:00:00Z': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-11-26T10:00:00Z",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-11-26': never flagged",
+    "is_root": false,
+    "reviewed": "2026-11-26",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-11-26': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-11-26",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-11-26 10:00:00': never flagged",
+    "is_root": false,
+    "reviewed": "2026-11-26 10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-11-26 10:00:00': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-11-26 10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-02-31T10:00:00': never flagged",
+    "is_root": false,
+    "reviewed": "2026-02-31T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-02-31T10:00:00': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-02-31T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-11-26T24:00:00': never flagged",
+    "is_root": false,
+    "reviewed": "2026-11-26T24:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-11-26T24:00:00': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-11-26T24:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-11-26T10:60:00': never flagged",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:60:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-11-26T10:60:00': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-11-26T10:60:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-11-26T10:00:60': never flagged",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:60",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-11-26T10:00:60': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-11-26T10:00:60",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-13-01T10:00:00': never flagged",
+    "is_root": false,
+    "reviewed": "2026-13-01T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-13-01T10:00:00': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-13-01T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '0000-01-01T10:00:00': never flagged",
+    "is_root": false,
+    "reviewed": "0000-01-01T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '0000-01-01T10:00:00': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "0000-01-01T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-11-26T10:00:00.5': never flagged",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:00.5",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-11-26T10:00:00.5': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-11-26T10:00:00.5",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed ' 2026-11-26T10:00:00': never flagged",
+    "is_root": false,
+    "reviewed": " 2026-11-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed ' 2026-11-26T10:00:00': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": " 2026-11-26T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-1-26T10:00:00': never flagged",
+    "is_root": false,
+    "reviewed": "2026-1-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-1-26T10:00:00': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-1-26T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '\uff12\uff10\uff12\uff16-11-26T10:00:00': never flagged",
+    "is_root": false,
+    "reviewed": "\uff12\uff10\uff12\uff16-11-26T10:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '\uff12\uff10\uff12\uff16-11-26T10:00:00': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "\uff12\uff10\uff12\uff16-11-26T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "invalid own reviewed '2026-11-26T10:00:00\\n': never flagged",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:00\n",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "invalid root reviewed '2026-11-26T10:00:00\\n': no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T11:00:00",
+    "root_reviewed": "2026-11-26T10:00:00\n",
+    "mtime": null,
+    "expect": false
+  }
+]

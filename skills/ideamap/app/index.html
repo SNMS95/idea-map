@@ -42,6 +42,8 @@
   --focus-soft: rgba(124, 58, 237, 0.10);
   --focus-fg: #5b21b6;
   --incomplete: #b45309;
+  --review: #0e7490;
+  --review-soft: rgba(14, 116, 144, 0.10);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -78,6 +80,8 @@
     --focus-soft: rgba(167, 139, 250, 0.16);
     --focus-fg: #ddd6fe;
     --incomplete: #fbbf24;
+    --review: #22d3ee;
+    --review-soft: rgba(34, 211, 238, 0.14);
   }
 }
 * { box-sizing: border-box; }
@@ -114,6 +118,36 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 }
 #app > header #focus-clear::before { content: "\00d7"; font-size: 16px; }
 #app > header #focus-clear:hover { background: var(--focus-soft); border-color: var(--focus); }
+/* the review queue: "Review (n)" in the header opens a panel over the map's top right */
+#app > header #review-count:not([data-count="0"]) { color: var(--review); border-color: var(--review); background: var(--review-soft); }
+#review-queue {
+  position: absolute; top: 10px; right: 10px; z-index: 3; width: min(320px, calc(100% - 20px));
+  max-height: calc(100% - 20px); overflow: auto; padding: 10px 12px; border-radius: 8px;
+  background: var(--surface); border: 1px solid var(--border); box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
+}
+#review-queue[hidden] { display: none; }
+#review-queue:focus { outline: none; }
+#review-queue .review-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+#review-queue .review-title { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+#review-queue button {
+  font: inherit; cursor: pointer; color: var(--fg); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 6px;
+}
+#review-queue button:hover { border-color: var(--muted); }
+#review-queue button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#review-queue button:disabled { opacity: 0.5; cursor: default; }
+#btn-review-all { height: 26px; padding: 0 10px; font-size: 12px; }
+#review-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+#review-queue .review-item {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 1px; width: 100%;
+  padding: 5px 8px; text-align: left; background: transparent; border-color: transparent;
+}
+#review-queue .review-item:hover { background: var(--accent-soft); border-color: transparent; }
+.review-item-title { font-weight: 600; overflow-wrap: anywhere; }
+.review-item-reason { font-size: 12px; color: var(--muted); }
+.review-item[data-reason="changed"] .review-item-reason { color: var(--review); }
+.review-empty { margin: 6px 0 2px; color: var(--muted); }
+.review-empty[hidden] { display: none; }
 /* standalone mode (a shared file): the unsaved-changes indicator and Save */
 #dirty { font-size: 12px; color: var(--muted); white-space: nowrap; }
 #dirty[data-dirty="true"] { color: var(--warn); font-weight: 600; }
@@ -199,6 +233,13 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #editor button:disabled { opacity: 0.5; cursor: default; }
 #btn-preview { height: 26px; padding: 0 10px; font-size: 12px; }
 #btn-preview[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+/* confidence, and when the idea was last reviewed */
+.review-row { display: flex; align-items: flex-end; gap: 10px; }
+.review-row > .field { flex: 0 0 9.5em; }
+.review-box { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px 8px; }
+.reviewed-state { font-size: 12px; color: var(--muted); }
+#editor #btn-reviewed { color: var(--review); border-color: var(--review); }
+#editor #btn-reviewed:hover { background: var(--review-soft); }
 .editor-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border); }
 .editor-actions .spacer { flex: 1; }
 /* the focus row: Set focus, Open in new terminal, Copy start command (server mode only) */
@@ -268,6 +309,9 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #map .incomplete-mark { cursor: help; }
 #map .incomplete-hit { fill: transparent; }
 #map .incomplete-dot { fill: var(--surface); stroke: var(--incomplete); stroke-width: 1.6; stroke-dasharray: 1.6 1.8; }
+
+/* an idea new or changed since the user last reviewed it: a small dot on the card's top edge */
+#map .review-dot { fill: var(--review); stroke: var(--surface); stroke-width: 1.5; }
 
 /* external change: a glow that fades out over the 2 s the "changed" class is set */
 #map .halo { fill: none; stroke: var(--changed); stroke-width: 4; opacity: 0; }
