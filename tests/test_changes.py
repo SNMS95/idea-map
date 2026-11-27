@@ -479,6 +479,35 @@ class FifoTests(HostileRepoCase):
         self.assertEqual(self.changes().stdout, "")
 
 
+class ClosedOutputTests(HostileRepoCase):
+    """The hook always exits 0, also when whoever reads its output has gone away before it writes."""
+
+    def changes_into_a_closed_pipe(self):
+        read_end, write_end = os.pipe()
+        os.close(read_end)  # closed before the process starts: its first write meets a pipe without a reader
+        try:
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "changes"], cwd=str(self.root), stdout=write_end,
+                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=30,
+            )
+        finally:
+            os.close(write_end)
+        return result
+
+    def test_a_closed_output_pipe_exits_0_and_keeps_the_entries_for_the_next_prompt(self):
+        log_event(self.folder, "updated", "o1")
+        result = self.changes_into_a_closed_pipe()
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        self.assertFalse((self.folder / SEEN_NAME).exists())  # nothing was shown, so nothing is marked as seen
+        code, out, err = run_main(["changes"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, HEADER % "brainstorms/ok" + "- updated brainstorms/ok/o1.md\n")
+
+    def test_a_closed_output_pipe_with_nothing_to_say_exits_0(self):
+        result = self.changes_into_a_closed_pipe()
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+
+
 class OutputHardeningTests(HostileRepoCase):
     """What the hook prints is limited to three actions, short ids and at most 50 lines per folder."""
 

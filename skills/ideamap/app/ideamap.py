@@ -55,15 +55,13 @@ def current_focus_id(folder: Path) -> Optional[str]:
 
 
 def cmd_outline(args: argparse.Namespace) -> int:
-    folder = Path(args.folder)
-    if not folder.is_dir():
-        raise CliError("not a folder: %s" % folder)
-    nodes, warnings = load_folder(folder)
-    print_warnings(warnings)
+    """Print the idea tree. The skill sends Claude here when `context` fails, so the text from the files (titles,
+    summaries, statuses) is escaped to printable characters, as the folder in an error is: one line per idea."""
+    folder, nodes = load_brainstorm(args.folder)
     try:
-        sys.stdout.write(render_outline(nodes, current_focus_id(folder)))
+        sys.stdout.write(render_outline(nodes, current_focus_id(folder), printable_text))
     except NoRootError:
-        raise CliError("no root.md in %s" % folder) from None
+        raise CliError("no root.md in %s" % printable_path(folder)) from None
     return 0
 
 
@@ -480,6 +478,7 @@ def cmd_changes(args: argparse.Namespace) -> int:
                 print(text.encode("ascii", "backslashreplace").decode("ascii"))
             sys.stdout.flush()
         except Exception:  # nothing (or not everything) was shown: leave every offset where it was
+            discard_stdout()  # or the final flush at exit fails again, and the process exits 120
             return 0
     notice.commit()
     for pending in pendings:
@@ -488,6 +487,25 @@ def cmd_changes(args: argparse.Namespace) -> int:
         except Exception:
             pass
     return 0
+
+
+def discard_stdout() -> None:
+    """Point file descriptor 1 at the null device, so that what is still buffered for stdout goes nowhere.
+
+    After a failed write to a pipe nobody reads, Python flushes stdout once more at exit; that fails too and
+    makes the exit status 120. The hook must exit 0 whatever happens, so the descriptor is replaced first.
+    Nothing is done when stdout is not descriptor 1 (a caller that captures the output in memory).
+    """
+    try:
+        if sys.stdout.fileno() != 1:
+            return
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, 1)
+        finally:
+            os.close(null)
+    except (AttributeError, OSError, ValueError):  # no stdout, one without a descriptor (io.UnsupportedOperation), ...
+        pass
 
 
 def port_number(text: str) -> int:

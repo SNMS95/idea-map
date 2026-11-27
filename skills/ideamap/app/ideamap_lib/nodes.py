@@ -8,7 +8,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 SLUG_RE = re.compile(r"^[a-z0-9-]+\Z")
 KINDS = ("topic", "question", "option")
@@ -258,8 +258,12 @@ def slugify_unique(title: str, taken: Iterable[str]) -> str:
     return candidate
 
 
-def render_outline(nodes: List[Node], focus_id: Optional[str] = None) -> str:
-    """Plain-text outline of the tree, one indented line per node; the line of `focus_id` ends with `` (focus)``."""
+def render_outline(nodes: List[Node], focus_id: Optional[str] = None, clean: Callable[[str], str] = str) -> str:
+    """Plain-text outline of the tree, one indented line per node; the line of `focus_id` ends with `` (focus)``.
+
+    Every piece of text from a file goes through `clean` (the CLI passes `activity.printable_text`, which keeps
+    ordinary text as it is and escapes control, bidi and line-separator characters).
+    """
     by_id = {n.id: n for n in nodes}
     tree = build_tree(nodes)
     lines = []  # type: List[str]
@@ -267,9 +271,9 @@ def render_outline(nodes: List[Node], focus_id: Optional[str] = None) -> str:
     while stack:
         node_id, depth = stack.pop()
         node = by_id[node_id]
-        line = "%s%s [%s] %s" % ("  " * depth, node_id, node.status or "open", node.title)
+        line = "%s%s [%s] %s" % ("  " * depth, clean(node_id), clean(node.status or "open"), clean(node.title))
         if node.summary:
-            line += ": " + node.summary
+            line += ": " + clean(node.summary)
         if node_id in tree.orphans:
             line += " (orphan)"
         if node_id == focus_id:
