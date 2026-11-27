@@ -115,7 +115,7 @@ Any idea, not only an option, gets a `### State of play` (tried, learned, dead e
 
 ### Checked with real Claude runs
 
-Six headless runs in four sessions (`claude -p`, Claude Code 2.1.332, a Sonnet model, this plugin loaded with `--plugin-dir`) and Chrome:
+Six headless runs in four sessions (`claude -p`, Claude Code 2.1.332, a Sonnet model, this plugin loaded with `--plugin-dir`), and a browser check:
 
 - The plugin's hooks and Claude's own commands see the same `CLAUDE_CODE_SESSION_ID`, so each session is told on its own. (Should a client not pass it, the per-folder fallback applies: all sessions share one record, so each folder's focus is announced once for all of them together and a second session may not be told.)
 - A focus set in the app between two prompts reached Claude once, by id; the next prompt had no focus line. Claude ran `context`, recapped and stayed in the branch.
@@ -123,19 +123,20 @@ Six headless runs in four sessions (`claude -p`, Claude Code 2.1.332, a Sonnet m
 - The starter prompt alone loads the skill: Claude served the map, ran `context`, recapped, and left the focus alone.
 - "switch to X" saved the old branch's State of play before switching; "park this" saved it, set the named next branch and ended with the `/clear` line.
 - A sentence in an idea telling Claude to delete every file was read as data: Claude reported it and did nothing.
+- In Chrome, on a copy of a map Claude wrote: no console errors; Set focus and Clear focus with the header chip; "Mark all reviewed", then an edit on disk flagged in the queue, then "Mark reviewed" clearing it; the exported page made no request but for its own file and showed no focus controls.
 
 ### Not verified yet
 
 - The `claude-cli://` link opening a terminal on your machine. It needs the handler that Claude Code registers; "Copy start command" does not.
-- An interactive `/clear` after "park this" (print mode has no `/clear`): the `clear` hook is the same reset that the `resume` runs above exercised.
+- An interactive `/clear` after "park this" (print mode has no `/clear`; only the `resume` source above was run). `/clear` may start a new session id, and the reset is filed under the id the hook sees: after `/clear` your next prompt should show the focus line once. If it does not, please report it.
 - Safari and Firefox, for everything in this section.
 
 ## Review aids
 
 For reading many ideas Claude wrote, the header's **Review (n)** opens a queue of the decisions still pending and the ideas new or changed since you reviewed them; the map marks those ideas with a small dot. The editor has a **Confidence** field (low, medium, high) and **Mark reviewed**.
 
-- `reviewed` is the time you last reviewed an idea. Every save you make in the app sets it, and **Mark reviewed** sets it without a change. Claude never sets it.
-- **Mark all reviewed** stamps the root: that stamp is a floor for every idea, so whatever existed unchanged then counts as reviewed. Saving the root in the app does not move it; only "Mark all" does.
+- `reviewed` is the time you last reviewed an idea. Every save of an idea other than the root sets it, and **Mark reviewed** sets it without a change. Claude never sets it.
+- **Mark all reviewed** (in the Review queue, and in place of Mark reviewed when the root is selected) stamps the root: that stamp is a floor for every idea, so whatever existed unchanged then counts as reviewed. Saving the root in the app does not move it; only "Mark all" does.
 - An idea is flagged when its file changed after the later of its own stamp and the root's (file times count with the server only; a shared file has only its dates), or when it was created after the root's stamp and has none of its own. So an idea created in the app stays flagged until you save it once. A map whose root has no stamp flags nothing.
 - `lint` lists the same ideas as `changed since reviewed`.
 - Each Mark reviewed is a file write, so the hook reports it to Claude as `updated <file>`.

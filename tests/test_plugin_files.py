@@ -1350,12 +1350,16 @@ class ReadmeBranchTests(unittest.TestCase):
         self.assertRegex(text, r"(?is)through Claude.*detached.*CLAUDE_CODE_SESSION_ID.*first.*Set focus")
         checked = text[text.index("Checked with real Claude runs"):text.index("Not verified yet")]
         not_verified = text[text.index("Not verified yet"):]
-        # what the real runs showed, and the fallback should a client not pass the session id
-        for item in ("CLAUDE_CODE_SESSION_ID", "--resume", "SessionStart", "once", "data"):
-            self.assertIn(item, checked)
+        # what the real runs showed (each bullet by its own exact sentence: deleting any one fails), the client
+        # version the claim rests on, and the fallback should a client not pass the session id
+        self.assertIn("(`claude -p`, Claude Code 2.1.332, a Sonnet model, this plugin loaded with `--plugin-dir`)", checked)
+        for bullet in CHECKED_BULLETS:
+            self.assertIn("\n- " + bullet + "\n", checked + "\n")
         self.assertRegex(checked, r"(?is)per-folder fallback.*announced once for all of them")
         for item in ("claude-cli://", "interactive `/clear`", "Safari", "Firefox"):
             self.assertIn(item, not_verified)
+        # what to look for after a real /clear, since only the `resume` source was exercised
+        self.assertIn(CLEAR_ITEM, not_verified)
         self.assertNotIn("CLAUDE_CODE_SESSION_ID", not_verified)  # verified: it moved to the list above
         items = [line for line in not_verified.splitlines() if line.startswith("- ")]
         self.assertGreaterEqual(len(items), 3)
@@ -1365,6 +1369,30 @@ class ReadmeBranchTests(unittest.TestCase):
         self.assertRegex(limits, r"(?is)24")
         self.assertIn("Not verified yet", limits)
         self.assertNotRegex(limits, r"(?m)^- Not yet verified:.*Safari")  # moved to its own list
+
+
+CHECKED_BULLETS = (
+    "The plugin's hooks and Claude's own commands see the same `CLAUDE_CODE_SESSION_ID`, so each session is told on its own. "
+    "(Should a client not pass it, the per-folder fallback applies: all sessions share one record, so each folder's focus "
+    "is announced once for all of them together and a second session may not be told.)",
+    "A focus set in the app between two prompts reached Claude once, by id; the next prompt had no focus line. "
+    "Claude ran `context`, recapped and stayed in the branch.",
+    "`SessionStart` fires on `claude -p --resume <id>` (source `resume`), and the next prompt announced the standing "
+    "focus again.",
+    "The starter prompt alone loads the skill: Claude served the map, ran `context`, recapped, and left the focus alone.",
+    '"switch to X" saved the old branch\'s State of play before switching; "park this" saved it, set the named next '
+    "branch and ended with the `/clear` line.",
+    "A sentence in an idea telling Claude to delete every file was read as data: Claude reported it and did nothing.",
+    "In Chrome, on a copy of a map Claude wrote: no console errors; Set focus and Clear focus with the header chip; "
+    '"Mark all reviewed", then an edit on disk flagged in the queue, then "Mark reviewed" clearing it; the exported page '
+    "made no request but for its own file and showed no focus controls.",
+)
+
+CLEAR_ITEM = (
+    "An interactive `/clear` after \"park this\" (print mode has no `/clear`; only the `resume` source above was run). "
+    "`/clear` may start a new session id, and the reset is filed under the id the hook sees: after `/clear` your next "
+    "prompt should show the focus line once. If it does not, please report it."
+)
 
 
 class AcceptanceWordingTests(unittest.TestCase):
@@ -1378,6 +1406,13 @@ class AcceptanceWordingTests(unittest.TestCase):
         cls.readme = README.read_text(encoding="utf-8")
 
     def test_the_opening_condition_comes_before_the_steps_and_no_step_points_back_at_another(self):
+        # the ask is for a hook line only: "switch to X" from the user is a decision (changed in fix round 1)
+        self.assertIn(
+            'On a focus line, or when the user says "switch to X" or "work on X", follow these steps. A branch the user '
+            "names beats the hook line: on a focus line while you are deep in a branch the user named, ask in one line "
+            'before switching; "switch to X" is a decision, so do not ask.',
+            self.focus,
+        )
         ask = self.focus.index("ask in one line before switching")
         self.assertLess(ask, self.focus.index("\n1. "))
         self.assertNotIn("after step 1", self.focus)
@@ -1395,9 +1430,13 @@ class AcceptanceWordingTests(unittest.TestCase):
         # "park this" also set `status: parked` in a run: parking leaves the status alone
         self.assertIn(
             '"Park this" means stop working on the branch for now (its `status` stays as it is): do step 1, and step 2 '
-            "if the next branch is named (else ask which one comes next), then stop; the fresh context does steps 3-5.",
+            "if the next branch is named, then stop; the fresh context does steps 3-5. If none is named, ask which one "
+            "comes next: the answer completes the park (step 2, the `/clear` line, stop) unless the user wants to go on "
+            'here, which is a switch. "Done for today" with no branch named changes no focus: say the `/clear` line only '
+            "if a next branch is known, else just stop.",
             self.focus,
         )
+        self.assertIn("A focus line needs no `focus` run.", self.focus)
 
     def test_without_a_hook_the_handoff_is_the_starter_prompt_with_the_real_folder(self):
         starter = app_starter_prompt().replace("brainstorms/<slug>", "<folder>").replace("<id>", "<X>")
@@ -1441,6 +1480,9 @@ class AcceptanceWordingTests(unittest.TestCase):
                 self.assertEqual(state._base(), Path(tmp + "/a"))
                 del os.environ["IDEAMAP_STATE_DIR"]
                 self.assertEqual(state._base(), Path(tmp + "/x/ideamap"))
+                del os.environ["XDG_STATE_HOME"]
+                if os.name != "nt":  # Windows has its own last fallback (%LOCALAPPDATA%)
+                    self.assertEqual(state._base(), Path(tmp + "/h/.local/state/ideamap"))
 
     def test_readme_quotes_the_hook_line_as_the_hook_builds_it(self):
         line = ideamap.focus_line(Path("brainstorms/<slug>"), "<id>", None)
@@ -1456,15 +1498,30 @@ class AcceptanceWordingTests(unittest.TestCase):
     def test_readme_explains_the_review_aids(self):
         section = split_sections(self.readme)["Review aids"]
         for phrase in (
-            "Claude never sets it",
-            "floor for every idea",
-            "Saving the root in the app does not move it",
-            "stays flagged until you save it once",
+            "- `reviewed` is the time you last reviewed an idea. Every save of an idea other than the root sets it, and "
+            "**Mark reviewed** sets it without a change. Claude never sets it.",
+            "- **Mark all reviewed** (in the Review queue, and in place of Mark reviewed when the root is selected) stamps "
+            "the root: that stamp is a floor for every idea, so whatever existed unchanged then counts as reviewed. "
+            'Saving the root in the app does not move it; only "Mark all" does.',
+            "So an idea created in the app stays flagged until you save it once. A map whose root has no stamp flags nothing.",
             "`changed since reviewed`",
             "the hook reports it to Claude as `updated <file>`",
             "Confidence",
         ):
             self.assertIn(phrase, section)
+        self.assertNotIn("Every save you make in the app sets it", section)  # the root's own save does not
+
+    def test_readme_branch_sentences_settled_by_the_runs(self):
+        for sentence in (
+            "recaps in two or three lines where the branch stands",
+            'Say "switch to X" and Claude sets the focus itself and carries on with X in the same chat.',
+            "Claude saves the State of play (the idea's `status` stays as it is)",
+            "Where no hook announces the focus (no plugin, a folder the hook does not watch, more than 24 brainstorm "
+            "folders), Claude gives you the starter prompt below, with the real folder, to send after `/clear`.",
+            "- A new session is not told about a focus set before it started: start it with the starter prompt, or name "
+            "the branch.",
+        ):
+            self.assertIn(sentence, self.readme)
 
 
 class ChangesScopeTests(unittest.TestCase):
