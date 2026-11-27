@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import List, Optional, TextIO, Tuple
 
 from ideamap_lib.activity import format_changes, has_unread, printable_path, printable_text, read_pending
-from ideamap_lib.nodes import BRAINSTORMS_DIR, SLUG_RE, NoRootError, Node, load_folder, render_outline
+from ideamap_lib.nodes import BRAINSTORMS_DIR, ROOT_ID, SLUG_RE, NoRootError, Node, load_folder, render_outline
 
 
 MAX_FOLDER_NAME_LEN = 64  # the hook skips folders with a longer name (the skill makes short ones, like the id limit)
@@ -36,6 +36,20 @@ def print_warnings(messages: List[str]) -> None:
         print("warning: \u2026and %d more" % (len(messages) - MAX_WARNINGS), file=sys.stderr)
 
 
+def current_focus_id(folder: Path) -> Optional[str]:
+    """The idea this user has focused in `folder`, or None: none set, or the state is unavailable or invalid.
+
+    The state is a nicety for the commands that use this: whatever goes wrong with it, they carry on without it.
+    """
+    from ideamap_lib import state  # imported here so `changes`, which runs on every prompt, starts fast
+
+    try:
+        focus = state.read_focus(folder)
+    except Exception:  # read_focus does not raise; this keeps it that way for the commands
+        return None
+    return focus["id"] if focus else None
+
+
 def cmd_outline(args: argparse.Namespace) -> int:
     folder = Path(args.folder)
     if not folder.is_dir():
@@ -43,7 +57,7 @@ def cmd_outline(args: argparse.Namespace) -> int:
     nodes, warnings = load_folder(folder)
     print_warnings(warnings)
     try:
-        sys.stdout.write(render_outline(nodes))
+        sys.stdout.write(render_outline(nodes, current_focus_id(folder)))
     except NoRootError:
         raise CliError("no root.md in %s" % folder) from None
     return 0
@@ -73,6 +87,12 @@ def shown_on(stream: TextIO, text: str) -> str:
         return text.encode("ascii", "backslashreplace").decode("ascii")
 
 
+def check_idea_id(text: str) -> None:
+    """Raise `CliError` unless `text` can be an idea id: a slug of at most `MAX_ID_LEN` characters."""
+    if len(text) > MAX_ID_LEN or not SLUG_RE.match(text):
+        raise CliError("not an idea id (use a-z, 0-9 and '-', at most %d characters)" % MAX_ID_LEN)
+
+
 def cmd_context(args: argparse.Namespace) -> int:
     """Print the branch card of one idea: its context, rebuilt from the files, as untrusted data.
 
@@ -81,8 +101,7 @@ def cmd_context(args: argparse.Namespace) -> int:
     """
     from ideamap_lib import card  # imported here so `changes`, which runs on every prompt, starts fast
 
-    if len(args.id) > MAX_ID_LEN or not SLUG_RE.match(args.id):
-        raise CliError("not an idea id (use a-z, 0-9 and '-', at most %d characters)" % MAX_ID_LEN)
+    check_idea_id(args.id)
     folder, nodes = load_brainstorm(args.folder)
     stream = sys.stdout
 
@@ -104,11 +123,68 @@ def cmd_lint(args: argparse.Namespace) -> int:
 
     folder, nodes = load_brainstorm(args.folder)
     try:
-        lines = card.lint_lines(nodes)
+        lines = card.lint_lines(nodes, current_focus_id(folder))
     except NoRootError:
         raise CliError("no root.md in %s" % printable_path(folder)) from None
     for line in lines:
         print(line)
+    return 0
+
+
+def cmd_focus(args: argparse.Namespace) -> int:
+    """Show, set or clear this user's focus in a brainstorm (see `ideamap_lib.state`: it is kept outside the project).
+
+    Without an id and without ``--clear`` the current focus id is printed (nothing when there is none).
+    Setting checks the id (a slug) and that the idea exists, so the id is safe to print back; it then also
+    marks this Claude session as told, so the prompt hook does not announce a change the session made itself.
+    """
+    from ideamap_lib import state
+
+    if args.clear and args.id is not None:
+        raise CliError("give an idea id or --clear, not both")
+    if args.id is not None:
+        check_idea_id(args.id)
+    folder, nodes = load_brainstorm(args.folder)
+    if not any(node.id == ROOT_ID for node in nodes):
+        raise CliError("no root.md in %s" % printable_path(folder))
+    if args.clear:
+        if not state.clear_focus(folder):
+            raise CliError("cannot clear the focus (state folder unavailable)")
+        print("focus cleared")
+        return 0
+    if args.id is None:
+        focus = state.read_focus(folder)
+        if focus:
+            print(focus["id"])
+        return 0
+    if not any(node.id == args.id for node in nodes):
+        raise CliError("no such idea: %s" % args.id)
+    if not state.write_focus(folder, args.id):
+        raise CliError("cannot store the focus (state folder unavailable)")
+    sid = state.session_id()
+    if sid is not None:  # best effort: the focus itself is stored
+        record = state.read_session(sid)
+        key = state.folder_key(folder)
+        record["told"].pop(key, None)  # re-added last: the newest entry is the one kept when the list is cut
+        record["told"][key] = args.id
+        state.write_session(sid, record)
+    print("focus: %s" % args.id)
+    return 0
+
+
+def cmd_focus_reset(args: argparse.Namespace) -> int:
+    """Make the next prompt of this session announce the focus again (run by a SessionStart hook). Never fails.
+
+    Sets ``first_seen`` to 0 and forgets what the session was told. Does nothing when there is no usable
+    state folder yet (no focus can exist then), and prints nothing, whatever happens.
+    """
+    try:
+        from ideamap_lib import state
+
+        if state.state_dir() is not None:
+            state.write_session(state.session_id(), {"first_seen": 0.0, "told": {}})
+    except Exception:  # a hook that runs when a session starts must never get in its way
+        pass
     return 0
 
 
@@ -271,6 +347,17 @@ def build_parser() -> argparse.ArgumentParser:
     lint = sub.add_parser("lint", help="list ideas with missing template sections and undecided questions")
     lint.add_argument("folder", help="brainstorm folder")
     lint.set_defaults(func=cmd_lint)
+
+    focus = sub.add_parser("focus", help="show, set or clear the idea you are working on (kept outside the project)")
+    focus.add_argument("folder", help="brainstorm folder")
+    focus.add_argument("id", nargs="?", help="idea id to focus (default: show the current focus)")
+    focus.add_argument("--clear", action="store_true", help="remove the focus")
+    focus.set_defaults(func=cmd_focus)
+
+    # run by a hook, not by people, so it is not listed: no `help` makes argparse leave it out of the command list
+    # (`help=argparse.SUPPRESS` does not: it lists the command with the text "==SUPPRESS==")
+    focus_reset = sub.add_parser("focus-reset")
+    focus_reset.set_defaults(func=cmd_focus_reset)
 
     serve = sub.add_parser("serve", help="serve the idea map in the browser (reuses a running server)")
     serve.add_argument("folder", help="brainstorm folder")

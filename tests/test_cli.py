@@ -1,14 +1,17 @@
 import io
+import os
 import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
-from typing import List
+from typing import List, Optional
+from unittest import mock
 
 import ideamap
+from ideamap_lib import state
 from ideamap_lib.activity import printable_path, printable_text
-from tests.helpers import EXAMPLE, RESEARCH_DEMO, make_basic, run_main, write_node
+from tests.helpers import EXAMPLE, RESEARCH_DEMO, make_basic, run_main, symlink_or_skip, write_node
 
 
 class OutlineTests(unittest.TestCase):
@@ -155,6 +158,295 @@ class WarningOutputTests(unittest.TestCase):
         self.assertTrue(all(l.startswith(("warning: ", "error: ")) for l in lines), lines)
         self.assertEqual(sum(1 for l in lines if l.startswith("warning: ")), len(ODD_NAMES))
         self.assertTrue(lines[-1].startswith("error: "))
+
+
+UNAVAILABLE = "cannot store the focus (state folder unavailable)"
+
+
+class FocusCase(unittest.TestCase):
+    """A copy of the research demo and a state folder of this test's own (`IDEAMAP_STATE_DIR`, no session id)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.folder = self.root / "demo"
+        shutil.copytree(str(RESEARCH_DEMO), str(self.folder))
+        patcher = mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(self.state)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("CLAUDE_CODE_SESSION_ID", "XDG_STATE_HOME"):
+            os.environ.pop(name, None)
+
+    def break_state(self, how: str = "symlink") -> None:
+        """Make the state folder unusable: a symlink to a folder, or a plain file."""
+        if how == "symlink":
+            target = self.root / "elsewhere"
+            target.mkdir(exist_ok=True)
+            symlink_or_skip(target, self.state)
+        else:
+            self.state.write_text("not a folder", encoding="utf-8")
+
+    def focus_lines(self, out: str) -> List[str]:
+        return [line for line in out.splitlines() if line.endswith(" (focus)")]
+
+
+class FocusCommandTests(FocusCase):
+    def test_focus_command_sets_shows_and_clears(self):
+        self.assertEqual(run_main(["focus", self.folder]), (0, "", ""))
+        self.assertEqual(run_main(["focus", self.folder, "ensemble"]), (0, "focus: ensemble\n", ""))
+        self.assertEqual(state.read_focus(self.folder)["id"], "ensemble")
+        self.assertEqual(run_main(["focus", self.folder]), (0, "ensemble\n", ""))
+        self.assertEqual(run_main(["focus", self.folder, "calibration"]), (0, "focus: calibration\n", ""))
+        self.assertEqual(run_main(["focus", self.folder]), (0, "calibration\n", ""))
+        self.assertEqual(run_main(["focus", self.folder, "--clear"]), (0, "focus cleared\n", ""))
+        self.assertIsNone(state.read_focus(self.folder))
+        self.assertEqual(run_main(["focus", self.folder]), (0, "", ""))
+        self.assertEqual(run_main(["focus", self.folder, "--clear"]), (0, "focus cleared\n", ""))  # idempotent
+
+    def test_focus_is_kept_per_folder_and_found_through_another_spelling(self):
+        other = self.root / "other"
+        shutil.copytree(str(RESEARCH_DEMO), str(other))
+        link = self.root / "link"
+        symlink_or_skip(self.folder, link)
+        self.assertEqual(run_main(["focus", link, "ensemble"])[0], 0)
+        self.assertEqual(run_main(["focus", self.folder]), (0, "ensemble\n", ""))
+        self.assertEqual(run_main(["focus", other]), (0, "", ""))
+        self.assertEqual(run_main(["focus", other, "root"])[0], 0)
+        self.assertEqual(run_main(["focus", self.folder]), (0, "ensemble\n", ""))
+        self.assertEqual(run_main(["focus", other]), (0, "root\n", ""))
+
+    def test_focus_rejects_unknown_and_bad_ids(self):
+        code, out, err = run_main(["focus", self.folder, "no-such-idea"])
+        self.assertEqual((code, out, err), (2, "", "error: no such idea: no-such-idea\n"))
+        code, out, err = run_main(["focus", self.folder, "a" * 64])
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "error: no such idea: %s\n" % ("a" * 64))
+        for bad in ("../x", "Root", "a b", "x/y", "", "a" * 65, "\x1b[31mx", "root\n", "..", "ensemble.md", "caf\u00e9"):
+            with self.subTest(id=bad):
+                code, out, err = run_main(["focus", self.folder, bad])
+                self.assertEqual((code, out), (2, ""))
+                self.assertTrue(err.startswith("error: not an idea id"), err)
+                self.assertEqual(err.count("\n"), 1)
+                self.assertNotIn("\x1b", err)
+        self.assertFalse(self.state.exists())  # nothing was stored, not even the folder
+        self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)
+        self.assertEqual(run_main(["focus", self.folder, "no-such-idea"])[0], 2)
+        self.assertEqual(run_main(["focus", self.folder]), (0, "ensemble\n", ""))  # the old focus stays
+
+    def test_focus_needs_a_folder_with_a_root(self):
+        code, out, err = run_main(["focus", self.root / "missing", "root"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertTrue(err.startswith("error: not a folder"), err)
+        (self.folder / "root.md").unlink()
+        for argv in (["focus", self.folder, "ensemble"], ["focus", self.folder], ["focus", self.folder, "--clear"]):
+            with self.subTest(argv=argv[2:]):
+                code, out, err = run_main(argv)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("no root.md", err)
+        self.assertFalse(self.state.exists())
+
+    def test_focus_warns_about_skipped_files_through_the_shared_helper(self):
+        for i in range(12):
+            write_node(self.folder, "Bad_%02d" % i, parent="root")
+        code, out, err = run_main(["focus", self.folder, "ensemble"])
+        self.assertEqual((code, out), (0, "focus: ensemble\n"))
+        lines = err.splitlines()
+        self.assertEqual(len(lines), 11)
+        self.assertEqual(lines[10], "warning: \u2026and 2 more")
+
+    def test_focus_with_both_an_id_and_clear_is_an_error_and_changes_nothing(self):
+        self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)
+        code, out, err = run_main(["focus", self.folder, "calibration", "--clear"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertTrue(err.startswith("error: "), err)
+        self.assertEqual(run_main(["focus", self.folder]), (0, "ensemble\n", ""))
+
+    def test_focus_says_so_when_it_cannot_store_the_focus(self):
+        for how in ("symlink", "file"):
+            with self.subTest(state=how):
+                if self.state.exists() or self.state.is_symlink():
+                    self.state.unlink()
+                self.break_state(how)
+                self.assertEqual(run_main(["focus", self.folder, "ensemble"]), (2, "", "error: %s\n" % UNAVAILABLE))
+                self.assertEqual(run_main(["focus", self.folder]), (0, "", ""))  # showing is quiet
+                code, out, err = run_main(["focus", self.folder, "--clear"])
+                self.assertEqual((code, out), (2, ""))
+                self.assertTrue(err.startswith("error: "), err)
+        self.assertEqual(os.listdir(str(self.root / "elsewhere")), [])
+
+    def test_focus_marks_the_session_only_when_the_session_id_is_set(self):
+        key = state.folder_key(self.folder)
+        self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)
+        self.assertFalse((self.state / "sessions").exists())  # no session id: nothing about a session is stored
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "../x"}):
+            self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)
+        self.assertFalse((self.state / "sessions").exists())  # an invalid one counts as none
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-1"}):
+            self.assertEqual(run_main(["focus", self.folder, "ensemble"]), (0, "focus: ensemble\n", ""))
+            self.assertEqual(state.read_session("sess-1"), {"first_seen": None, "told": {key: "ensemble"}})
+            self.assertEqual(state.read_session(None), {"first_seen": None, "told": {}})
+            self.assertEqual(run_main(["focus", self.folder, "calibration"])[0], 0)
+            self.assertEqual(state.read_session("sess-1")["told"], {key: "calibration"})
+
+    def test_focus_keeps_the_rest_of_the_session_record(self):
+        key = state.folder_key(self.folder)
+        other_key = "ab" * 32
+        state.write_session("sess-1", {"first_seen": 5.0, "told": {other_key: "somewhere"}})
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-1"}):
+            self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)
+        self.assertEqual(state.read_session("sess-1"), {"first_seen": 5.0, "told": {other_key: "somewhere", key: "ensemble"}})
+
+    def test_focus_does_not_touch_the_session_when_the_focus_failed(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-1"}):
+            self.assertEqual(run_main(["focus", self.folder, "no-such-idea"])[0], 2)
+            self.assertEqual(run_main(["focus", self.folder, "../x"])[0], 2)
+        self.assertFalse(self.state.exists())
+
+    def test_focus_succeeds_even_when_only_the_session_record_cannot_be_written(self):
+        (self.state / "focus").mkdir(parents=True)
+        (self.state / "sessions").write_text("a file", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-1"}):
+            self.assertEqual(run_main(["focus", self.folder, "ensemble"]), (0, "focus: ensemble\n", ""))
+        self.assertEqual(state.read_focus(self.folder)["id"], "ensemble")
+
+    def test_focus_show_ignores_a_hostile_focus_file(self):
+        self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)
+        path = self.state / "focus" / (state.folder_key(self.folder) + ".json")
+        path.write_bytes(b'{"folder":"x","id":"\x1b[31mevil","set_at":1}' + b" " * 5000)
+        self.assertEqual(run_main(["focus", self.folder]), (0, "", ""))
+        path.write_bytes(b"\xff\xfe garbage")
+        self.assertEqual(run_main(["focus", self.folder]), (0, "", ""))
+
+
+class FocusResetTests(FocusCase):
+    def test_focus_reset_always_exits_0_even_without_state(self):
+        self.assertEqual(run_main(["focus-reset"]), (0, "", ""))
+        self.assertFalse(self.state.exists())  # no state folder: nothing to reset, nothing created
+        self.break_state("symlink")
+        self.assertEqual(run_main(["focus-reset"]), (0, "", ""))
+        self.assertEqual(os.listdir(str(self.root / "elsewhere")), [])
+        self.state.unlink()
+        self.break_state("file")
+        self.assertEqual(run_main(["focus-reset"]), (0, "", ""))
+        self.state.unlink()
+        self.state.mkdir()
+        (self.state / "sessions").write_text("a file", encoding="utf-8")
+        self.assertEqual(run_main(["focus-reset"]), (0, "", ""))
+        with mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": "relative", "XDG_STATE_HOME": "relative", "HOME": ""}):
+            self.assertEqual(run_main(["focus-reset"]), (0, "", ""))
+        with mock.patch("ideamap_lib.state.write_session", side_effect=RuntimeError("boom")):
+            self.assertEqual(run_main(["focus-reset"]), (0, "", ""))
+        with mock.patch("ideamap_lib.state.state_dir", side_effect=RuntimeError("boom")):
+            self.assertEqual(run_main(["focus-reset"]), (0, "", ""))
+
+    def test_focus_reset_sets_first_seen_to_zero_and_clears_told_for_this_session_only(self):
+        key = "cd" * 32
+        state.write_session("sess-1", {"first_seen": 123.0, "told": {key: "ensemble"}})
+        state.write_session("sess-2", {"first_seen": 456.0, "told": {key: "root"}})
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-1"}):
+            self.assertEqual(run_main(["focus-reset"]), (0, "", ""))
+        self.assertEqual(state.read_session("sess-1"), {"first_seen": 0.0, "told": {}})
+        self.assertEqual(state.read_session("sess-2"), {"first_seen": 456.0, "told": {key: "root"}})
+
+    def test_focus_reset_without_a_session_id_resets_the_shared_record(self):
+        key = "cd" * 32
+        state.write_session(None, {"first_seen": 123.0, "told": {key: "ensemble"}})
+        self.assertEqual(run_main(["focus-reset"]), (0, "", ""))
+        self.assertEqual(state.read_session(None), {"first_seen": 0.0, "told": {}})
+
+    def test_focus_reset_is_hidden_from_help_but_still_a_command(self):
+        help_text = ideamap.build_parser().format_help()
+        self.assertNotIn("focus-reset", help_text)
+        self.assertIn("focus", help_text)
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), self.assertRaises(SystemExit) as caught:
+            ideamap.main(["--help"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertNotIn("focus-reset", out.getvalue())
+        self.assertEqual(ideamap.build_parser().parse_args(["focus-reset"]).command, "focus-reset")
+
+
+class FocusMarksTests(FocusCase):
+    def test_outline_marks_the_focus(self):
+        code, plain, err = run_main(["outline", self.folder])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.focus_lines(plain), [])
+        self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)
+        code, out, err = run_main(["outline", self.folder])
+        self.assertEqual((code, err), (0, ""))
+        marked = [l for l in plain.splitlines() if l.strip().startswith("ensemble ")][0] + " (focus)"
+        self.assertEqual(self.focus_lines(out), [marked])
+        self.assertEqual(out.replace(" (focus)", ""), plain)
+        self.assertEqual(run_main(["focus", self.folder, "root"])[0], 0)
+        self.assertTrue(run_main(["outline", self.folder])[1].startswith("root [open] "))
+        self.assertTrue(run_main(["outline", self.folder])[1].splitlines()[0].endswith(" (focus)"))
+        self.assertEqual(run_main(["focus", self.folder, "--clear"])[0], 0)
+        self.assertEqual(run_main(["outline", self.folder]), (0, plain, ""))
+
+    def test_the_mark_comes_last_after_the_orphan_note(self):
+        write_node(self.folder, "lost", parent="ghost", title="Lost", created="2026-11-26T10:00:00")
+        self.assertEqual(run_main(["focus", self.folder, "lost"])[0], 0)
+        code, out, err = run_main(["outline", self.folder])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.splitlines()[-1].endswith("lost [open] Lost (orphan) (focus)"), out)
+
+    def test_outline_ignores_a_focus_on_an_idea_that_no_longer_exists_and_one_set_for_another_folder(self):
+        self.assertEqual(run_main(["focus", self.folder, "calibration"])[0], 0)
+        (self.folder / "calibration.md").unlink()
+        code, out, err = run_main(["outline", self.folder])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.focus_lines(out), [])
+        other = self.root / "other"
+        shutil.copytree(str(RESEARCH_DEMO), str(other))
+        self.assertEqual(self.focus_lines(run_main(["outline", other])[1]), [])
+
+    def test_outline_does_not_fail_or_mark_with_unavailable_or_hostile_state(self):
+        code, plain, err = run_main(["outline", self.folder])
+        self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)
+        path = self.state / "focus" / (state.folder_key(self.folder) + ".json")
+        for name, content in (("garbage", b"\x00\xff"), ("huge", b" " * 100000), ("bad id", b'{"id":"../x"}')):
+            with self.subTest(file=name):
+                path.write_bytes(content)
+                self.assertEqual(run_main(["outline", self.folder]), (0, plain, ""))
+        path.unlink()
+        path.mkdir()
+        self.assertEqual(run_main(["outline", self.folder]), (0, plain, ""))
+        for how in ("symlink", "file"):
+            with self.subTest(state=how):
+                shutil.rmtree(str(self.state), ignore_errors=True)
+                if self.state.exists() or self.state.is_symlink():
+                    self.state.unlink()
+                self.break_state(how)
+                self.assertEqual(run_main(["outline", self.folder]), (0, plain, ""))
+        with mock.patch("ideamap_lib.state.read_focus", side_effect=RuntimeError("boom")):
+            self.assertEqual(run_main(["outline", self.folder]), (0, plain, ""))
+
+    def test_lint_flags_a_focused_node_without_state_of_play(self):
+        calibration = "- calibration: missing Cheapest test\n"
+        self.assertEqual(run_main(["lint", self.folder]), (0, calibration, ""))
+        self.assertEqual(run_main(["focus", self.folder, "calibration"])[0], 0)
+        self.assertEqual(
+            run_main(["lint", self.folder]), (0, calibration + "- calibration: focus has no State of play\n", "")
+        )
+        self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)  # has a State of play
+        self.assertEqual(run_main(["lint", self.folder]), (0, calibration, ""))
+        self.assertEqual(run_main(["focus", self.folder, "calibration"])[0], 0)
+        self.assertEqual(run_main(["focus", self.folder, "--clear"])[0], 0)
+        self.assertEqual(run_main(["lint", self.folder]), (0, calibration, ""))
+
+    def test_lint_does_not_fail_or_flag_with_unavailable_or_hostile_state(self):
+        calibration = "- calibration: missing Cheapest test\n"
+        self.assertEqual(run_main(["focus", self.folder, "calibration"])[0], 0)
+        path = self.state / "focus" / (state.folder_key(self.folder) + ".json")
+        path.write_bytes(b"not json")
+        self.assertEqual(run_main(["lint", self.folder]), (0, calibration, ""))
+        shutil.rmtree(str(self.state))
+        self.break_state("symlink")
+        self.assertEqual(run_main(["lint", self.folder]), (0, calibration, ""))
+        with mock.patch("ideamap_lib.state.read_focus", side_effect=RuntimeError("boom")):
+            self.assertEqual(run_main(["lint", self.folder]), (0, calibration, ""))
 
 
 if __name__ == "__main__":

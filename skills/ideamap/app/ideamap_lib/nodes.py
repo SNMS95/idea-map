@@ -8,7 +8,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 SLUG_RE = re.compile(r"^[a-z0-9-]+\Z")
 KINDS = ("topic", "question", "option")
@@ -258,8 +258,8 @@ def slugify_unique(title: str, taken: Iterable[str]) -> str:
     return candidate
 
 
-def render_outline(nodes: List[Node]) -> str:
-    """Plain-text outline of the tree, one indented line per node."""
+def render_outline(nodes: List[Node], focus_id: Optional[str] = None) -> str:
+    """Plain-text outline of the tree, one indented line per node; the line of `focus_id` ends with `` (focus)``."""
     by_id = {n.id: n for n in nodes}
     tree = build_tree(nodes)
     lines = []  # type: List[str]
@@ -272,6 +272,8 @@ def render_outline(nodes: List[Node]) -> str:
             line += ": " + node.summary
         if node_id in tree.orphans:
             line += " (orphan)"
+        if node_id == focus_id:
+            line += " (focus)"
         lines.append(line + "\n")
         stack.extend((child, depth + 1) for child in reversed(tree.children[node_id]))
     return "".join(lines)

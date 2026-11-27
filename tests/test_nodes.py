@@ -393,6 +393,26 @@ class OutlineTest(unittest.TestCase):
             "  lost [open] Lost (orphan)\n",
         )
 
+    def test_render_outline_marks_the_focus_last_on_its_line(self):
+        nodes = [
+            mk("root", parent="", title="Idea", kind="topic", status="open"),
+            mk("q1", title="Which way?", kind="question", summary="pick one", created="2026-01-01T00:00:01"),
+            mk("o1", parent="q1", title="A", status="chosen", created="2026-01-01T00:00:02"),
+            mk("lost", parent="ghost", title="Lost", created="2026-01-01T00:00:04"),
+        ]
+        plain = render_outline(nodes)
+        self.assertEqual(render_outline(nodes, None), plain)
+        self.assertEqual(render_outline(nodes, "no-such-id"), plain)
+        self.assertEqual(
+            render_outline(nodes, "q1"),
+            "root [open] Idea\n"
+            "  q1 [open] Which way?: pick one (focus)\n"
+            "    o1 [chosen] A\n"
+            "  lost [open] Lost (orphan)\n",
+        )
+        self.assertEqual(render_outline(nodes, "root").splitlines()[0], "root [open] Idea (focus)")
+        self.assertEqual(render_outline(nodes, "lost").splitlines()[-1], "  lost [open] Lost (orphan) (focus)")
+
     def test_render_outline_without_root_raises(self):
         with self.assertRaises(NoRootError):
             render_outline([mk("a", parent="z")])
