@@ -1346,19 +1346,125 @@ class ReadmeBranchTests(unittest.TestCase):
         text = self.branches
         self.assertRegex(text, r"(?is)at most 24 brainstorm folders per project")
         self.assertRegex(text, r"(?is)hook only watches `\./brainstorms/<slug>`.*symlink")
-        self.assertRegex(text, r"(?is)through Claude.*detached.*first.*Set focus")
+        # the first Set focus is announced because the hook and `serve` see the same session id (checked in Task 8)
+        self.assertRegex(text, r"(?is)through Claude.*detached.*CLAUDE_CODE_SESSION_ID.*first.*Set focus")
+        checked = text[text.index("Checked with real Claude runs"):text.index("Not verified yet")]
         not_verified = text[text.index("Not verified yet"):]
-        for item in ("claude-cli://", "CLAUDE_CODE_SESSION_ID", "Safari", "Firefox"):
+        # what the real runs showed, and the fallback should a client not pass the session id
+        for item in ("CLAUDE_CODE_SESSION_ID", "--resume", "SessionStart", "once", "data"):
+            self.assertIn(item, checked)
+        self.assertRegex(checked, r"(?is)per-folder fallback.*announced once for all of them")
+        for item in ("claude-cli://", "interactive `/clear`", "Safari", "Firefox"):
             self.assertIn(item, not_verified)
+        self.assertNotIn("CLAUDE_CODE_SESSION_ID", not_verified)  # verified: it moved to the list above
         items = [line for line in not_verified.splitlines() if line.startswith("- ")]
         self.assertGreaterEqual(len(items), 3)
-        self.assertRegex(not_verified, r"(?is)per-folder fallback")
 
     def test_known_limits_mention_the_focus_and_point_at_what_is_not_verified(self):
         limits = self.sections["Known limits"]
         self.assertRegex(limits, r"(?is)24")
         self.assertIn("Not verified yet", limits)
         self.assertNotRegex(limits, r"(?m)^- Not yet verified:.*Safari")  # moved to its own list
+
+
+class AcceptanceWordingTests(unittest.TestCase):
+    """Sentences settled by the real Claude runs of Task 8 (and the Ruling 13 wording pass): each test fails when
+    its sentence is changed, so a later edit has to look at what the runs showed first."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.skill = SKILL.read_text(encoding="utf-8")
+        cls.focus = split_sections(cls.skill.split("---\n", 2)[2])["Focus"]
+        cls.readme = README.read_text(encoding="utf-8")
+
+    def test_the_opening_condition_comes_before_the_steps_and_no_step_points_back_at_another(self):
+        ask = self.focus.index("ask in one line before switching")
+        self.assertLess(ask, self.focus.index("\n1. "))
+        self.assertNotIn("after step 1", self.focus)
+        # the order the runs followed: old State of play, record the named focus, card, recap
+        self.assertRegex(self.focus, r"(?s)\n1\. .*State of play.*\n2\. .*focus <folder> <id>.*\n3\. .*context <folder> <id>.*\n4\. Recap")
+
+    def test_the_recap_and_the_starter_prompt_rules(self):
+        self.assertIn("4. Recap in two or three lines where the branch stands.", self.focus)
+        # a fresh session served nothing when the rule said "if no map is open" (run R4): serve comes first
+        self.assertIn("first run `serve <folder>` and give the URL (it reuses a running server)", self.focus)
+        self.assertIn("The starter prompt does not set the focus; do not set it unless asked.", self.focus)
+
+    def test_a_switch_and_a_park_cannot_both_load_the_card(self):
+        self.assertIn("A switch continues in this conversation; never add the `/clear` line to it.", self.focus)
+        # "park this" also set `status: parked` in a run: parking leaves the status alone
+        self.assertIn(
+            '"Park this" means stop working on the branch for now (its `status` stays as it is): do step 1, and step 2 '
+            "if the next branch is named (else ask which one comes next), then stop; the fresh context does steps 3-5.",
+            self.focus,
+        )
+
+    def test_without_a_hook_the_handoff_is_the_starter_prompt_with_the_real_folder(self):
+        starter = app_starter_prompt().replace("brainstorms/<slug>", "<folder>").replace("<id>", "<X>")
+        self.assertIn("`/clear now, then send: %s`" % starter, self.focus)
+        self.assertRegex(self.focus, r"(?s)no hook announces the focus \(no plugin, a folder the hook does not watch, or more than 24")
+
+    def test_the_focus_section_covers_a_cleared_focus_a_failed_card_and_listed_files(self):
+        self.assertIn("A focus cleared in the app sends no line: stay in the branch until the user says otherwise.", self.focus)
+        self.assertIn("If it fails, say so in one line, run `outline` and ask which idea is meant.", self.focus)
+        self.assertIn("read other branches only when asked (files the hook lists are still read)", self.focus)
+
+    def test_commands_are_spelled_out_one_per_call(self):
+        # runs R3 and R4 chained `focus && context` through a shell variable, which a `python3` rule did not allow
+        self.assertIn("one command per Bash call with the path written out (no shell variables, no `&&`)", self.skill)
+
+    def test_the_lint_sentences_match_what_lint_prints(self):
+        root = parse_node("root", "---\nid: root\ntitle: T\nparent:\nkind: topic\nstatus: open\nsummary:\n"
+                                  "created: 2026-11-25T14:00:00\n---\n### Problem\nP.\n\n## Notes\n")
+        q = parse_node("q", "---\nid: q\ntitle: Q\nparent: root\nkind: question\nstatus: open\nsummary:\n"
+                            "created: 2026-11-25T14:01:00\n---\n### Decision needed\nD.\n### Criteria\nC.\n\n## Notes\n")
+        o = parse_node("o", "---\nid: o\ntitle: O\nparent: q\nkind: option\nstatus: open\nsummary:\n"
+                            "created: 2026-11-25T14:02:00\n---\n### Hypothesis\nH.\n### For / Against\nF.\n"
+                            "### Cheapest test\nC.\n\n## Notes\n")
+        from ideamap_lib.card import lint_lines
+        lines = lint_lines([root, q, o], "o")
+        self.assertEqual(lines, ["- q: decision pending (no chosen option)", "- o: focus has no State of play"])
+        quoted = "`<id>: focus has no State of play`"
+        self.assertEqual(lines[1].replace("- o", "- <id>"), "- " + quoted.strip("`"))
+        self.assertIn("questions that have options but none chosen, %s, and ideas changed since the user last reviewed "
+                      "them in the app" % quoted, self.skill)
+        self.assertIn("the questions that have options but none chosen, the focused idea when it has no State of play "
+                      "(%s), and the ideas changed since you reviewed them" % quoted, self.readme)
+        self.assertNotIn("questions with no chosen option", self.skill)
+
+    def test_readme_state_dir_order_matches_the_code(self):
+        self.assertIn("`$IDEAMAP_STATE_DIR` if set, else `$XDG_STATE_HOME/ideamap`, else `~/.local/state/ideamap`",
+                      self.readme)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"IDEAMAP_STATE_DIR": tmp + "/a", "XDG_STATE_HOME": tmp + "/x", "HOME": tmp + "/h"}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(state._base(), Path(tmp + "/a"))
+                del os.environ["IDEAMAP_STATE_DIR"]
+                self.assertEqual(state._base(), Path(tmp + "/x/ideamap"))
+
+    def test_readme_quotes_the_hook_line_as_the_hook_builds_it(self):
+        line = ideamap.focus_line(Path("brainstorms/<slug>"), "<id>", None)
+        self.assertIn("`%s`" % line, self.readme)
+
+    def test_readme_export_state_of_play_and_file_format_sentences(self):
+        self.assertIn("`export` writes one file, `<slug>.html`, in the current directory.", self.readme)
+        self.assertIn("Any idea, not only an option, gets a `### State of play`", self.readme)
+        self.assertIn("a file loads without them, and only `lint` asks for them.", self.readme)
+        self.assertNotIn("none is required", self.readme)
+        self.assertNotIn("a required section", self.readme)
+
+    def test_readme_explains_the_review_aids(self):
+        section = split_sections(self.readme)["Review aids"]
+        for phrase in (
+            "Claude never sets it",
+            "floor for every idea",
+            "Saving the root in the app does not move it",
+            "stays flagged until you save it once",
+            "`changed since reviewed`",
+            "the hook reports it to Claude as `updated <file>`",
+            "Confidence",
+        ):
+            self.assertIn(phrase, section)
 
 
 class ChangesScopeTests(unittest.TestCase):
