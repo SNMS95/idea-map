@@ -7,7 +7,14 @@ from pathlib import Path
 from unittest import mock
 
 from ideamap_lib import safeio
-from ideamap_lib.safeio import UnsafeFileError, create_temp, open_regular, read_regular, write_atomically
+from ideamap_lib.safeio import (
+    UnsafeFileError,
+    create_temp,
+    open_regular,
+    read_regular,
+    read_regular_owned,
+    write_atomically,
+)
 from tests.helpers import symlink_or_skip
 
 VICTIM_BYTES = b"precious user data\n"
@@ -83,6 +90,79 @@ class OpenRegularTests(SafeIoCase):
             worker.join(5)
             self.assertFalse(worker.is_alive(), "blocked on a named pipe")
             self.assertEqual(outcome, ["refused"])
+
+
+class ReadRegularOwnedTests(SafeIoCase):
+    def test_returns_the_bytes_and_the_owner_of_the_file_that_was_read(self):
+        self.target.write_bytes(b"abc")
+        data, owner = read_regular_owned(self.target, 10)
+        self.assertEqual(data, b"abc")
+        self.assertEqual(owner, os.stat(str(self.target)).st_uid)
+        if hasattr(os, "getuid"):
+            self.assertEqual(owner, os.getuid())
+        self.assertEqual(read_regular_owned(self.target, 2)[0], b"ab")
+        self.assertEqual(read_regular_owned(self.target, 0)[0], b"")
+
+    def test_the_owner_comes_from_the_opened_descriptor_not_from_a_look_at_the_path(self):
+        self.target.write_bytes(b"abc")
+        real_fstat = os.fstat
+
+        def fstat(fd):
+            values = list(real_fstat(fd))
+            values[stat.ST_UID] += 12345
+            return os.stat_result(values)
+
+        with mock.patch("os.fstat", fstat):  # open_regular's own check looks at the file type only, unchanged here
+            self.assertEqual(read_regular_owned(self.target, 10), (b"abc", os.stat(str(self.target)).st_uid + 12345))
+
+    def test_refuses_what_read_regular_refuses_and_raises_the_same_errors(self):
+        with self.assertRaises(FileNotFoundError):
+            read_regular_owned(self.target, 10)
+        self.target.mkdir()
+        with self.assertRaises(UnsafeFileError):
+            read_regular_owned(self.target, 10)
+        self.target.rmdir()
+        symlink_or_skip(self.victim, self.target)
+        with self.assertRaises(UnsafeFileError):
+            read_regular_owned(self.target, 10)
+        self.target.unlink()
+        symlink_or_skip(self.dir / "not-there", self.target)  # dangling
+        with self.assertRaises(UnsafeFileError):
+            read_regular_owned(self.target, 10)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_pipe_is_refused_without_blocking(self):
+        os.mkfifo(str(self.target))
+        outcome = []
+
+        def attempt():
+            try:
+                read_regular_owned(self.target, 10)
+                outcome.append("read")
+            except UnsafeFileError:
+                outcome.append("refused")
+
+        worker = threading.Thread(target=attempt, daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "blocked on a named pipe")
+        self.assertEqual(outcome, ["refused"])
+
+    def test_closes_the_descriptor(self):
+        self.target.write_bytes(b"abc")
+        opened = []
+        real_open = os.open
+
+        def tracking_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+
+        with mock.patch("os.open", tracking_open):
+            read_regular_owned(self.target, 10)
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
 
 
 class CreateTempTests(SafeIoCase):

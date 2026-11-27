@@ -173,6 +173,7 @@ class FocusCase(unittest.TestCase):
         self.state = self.root / "state"
         self.folder = self.root / "demo"
         shutil.copytree(str(RESEARCH_DEMO), str(self.folder))
+        self.addCleanup(os.umask, os.umask(0o077))  # folders made by hand are private whatever the umask is
         patcher = mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(self.state)})
         patcher.start()
         self.addCleanup(patcher.stop)

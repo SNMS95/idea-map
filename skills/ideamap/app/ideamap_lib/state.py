@@ -10,16 +10,28 @@ The files live outside every project (a cloned repository must never be able to 
 The prompt hook reads these on every prompt, so everything here is built to be quiet and cheap:
 
 * Bad state never raises (`write_focus` raises ValueError for an id that is no slug, which is the caller's bug).
-  A state folder that is a symlink, is not a directory, or belongs to somebody else (where ``os.getuid``
-  exists) is "unavailable": reads find nothing, writes report ``False``, and the feature does nothing.
-  A pre-existing folder is never chmodded; new ones are made ``0o700``, files ``0o600``.
-* Every file is read with `safeio.read_regular` and written with `safeio.write_atomically`, so a symlink or
+  A state folder (the base, ``focus/`` or ``sessions/``) that is a symlink, is not a directory, belongs to
+  somebody else, or can be written to by its group or by others (where ``os.getuid`` exists; Windows has no
+  such modes) is "unavailable": reads find nothing, writes report ``False``, and the feature does nothing.
+  A pre-existing folder is never chmodded. Every folder made here, parents included, is ``0o700`` whatever
+  the umask, and files are ``0o600``. A file that its reader does not own is ignored.
+* Every file is read with `safeio.read_regular_owned` and written with `safeio.write_atomically`, so a symlink or
   a pipe planted at a file name is neither followed nor waited for (a write replaces the link itself).
 * Files are tiny and bounded (`MAX_BYTES`), and whatever is read is validated field by field: ids must be
   slugs of at most `MAX_ID_LEN` characters, numbers finite, the stored folder must be the folder asked
   about. A file that fails any check counts as missing.
+* `prune_sessions` removes only files named like the ones `write_session` makes (64 lowercase hex characters
+  and ``.json``), through a descriptor of the folder where the system has them.
 * Only the standard modules ``os``, ``json``, ``hashlib``, ``stat``, ``time`` (and ``re``, which `nodes`
   has loaded anyway) are imported, and nothing at import time touches the disk.
+
+What this does not do, as `safeio` says of its own files: only the last component of the state folder's path
+is looked at, and there is a gap between that look and the use of a folder. Somebody who can write to the
+folder holding the state folder (``~/.local/state``) could swap the state folder, or ``focus/``, for a symlink in
+that gap, and a write would then create its new file (named by a hash, mode ``0o600``) in the folder the link
+points to; nothing that exists there is read, changed or removed by it. A prune keeps clear of that too where
+folder descriptors exist (the folder is opened without following a link and re-checked on the descriptor), and
+otherwise can only remove files whose names are session file names. A foreign-writable folder is refused outright.
 
 `told` keeps at most `MAX_TOLD` entries (the most recently added ones: a writer that wants an entry to count
 as the newest removes it and adds it again) so that a session file always fits in `MAX_BYTES`.
@@ -45,7 +57,18 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}\Z")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _INF = float("inf")
 
+_SESSION_FILE_RE = re.compile(r"^[0-9a-f]{64}\.json\Z")  # what `write_session` names its files
+_FOREIGN_WRITE = stat.S_IWGRP | stat.S_IWOTH  # 0o022
+
 _OK, _MISSING, _UNSAFE = "ok", "missing", "unsafe"
+
+# prune through a descriptor of the folder (nothing is followed or looked up by path again) where the system can
+_FD_PRUNE = (
+    os.scandir in os.supports_fd
+    and os.unlink in os.supports_dir_fd
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+)
 
 
 def _base() -> Optional[Path]:
@@ -63,20 +86,48 @@ def _base() -> Optional[Path]:
     return Path(home) / ".local" / "state" / "ideamap" if os.path.isabs(home) else None
 
 
+def _mine(uid: int) -> bool:
+    """Is `uid` the current user? Always true where there are no owners to compare (Windows)."""
+    getuid = getattr(os, "getuid", None)
+    return getuid is None or uid == getuid()
+
+
+def _acceptable(info: os.stat_result) -> bool:
+    """Can a folder with this ``stat`` result hold the state: a real directory, the current user's, that neither
+    group nor others can write to (a symlink is no directory under ``lstat``/``O_NOFOLLOW``)? The mode is only
+    judged where ``os.getuid`` exists: Windows reports ``0o777`` for every folder."""
+    if not stat.S_ISDIR(info.st_mode) or not _mine(info.st_uid):
+        return False
+    return not hasattr(os, "getuid") or not info.st_mode & _FOREIGN_WRITE
+
+
 def _check(path: Path) -> str:
-    """`_OK` for a real directory (no symlink) of the current user, `_MISSING` when there is nothing, else `_UNSAFE`."""
+    """`_OK` for a folder that is `_acceptable`, `_MISSING` when there is nothing, else `_UNSAFE`."""
     try:
         info = os.lstat(str(path))
     except FileNotFoundError:
         return _MISSING
     except OSError:
         return _UNSAFE
-    if not stat.S_ISDIR(info.st_mode):  # a symlink is not one under lstat, nor is a file
-        return _UNSAFE
-    getuid = getattr(os, "getuid", None)
-    if getuid is not None and info.st_uid != getuid():
-        return _UNSAFE
-    return _OK
+    return _OK if _acceptable(info) else _UNSAFE
+
+
+def _make_private_dirs(path: Path) -> None:
+    """Make `path` and the folders missing above it, each with mode ``0o700`` (``os.makedirs`` would give the
+    parents the default mode, ``0o777`` less the umask). A folder that exists is left alone, whatever it is:
+    `_check` judges the last one. Raises OSError as ``os.mkdir`` does (a link that leads nowhere, a file in the way)."""
+    missing = []
+    current = path
+    while not os.path.lexists(str(current)):
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    for folder in reversed(missing):
+        try:
+            os.mkdir(str(folder), 0o700)
+        except FileExistsError:  # made by somebody else meanwhile; `_check` decides whether it will do
+            pass
 
 
 def state_dir(create: bool = False) -> Optional[Path]:
@@ -89,7 +140,7 @@ def state_dir(create: bool = False) -> Optional[Path]:
         return None
     if create:
         try:
-            os.makedirs(str(base), mode=0o700, exist_ok=True)
+            _make_private_dirs(base)
         except OSError:
             return None
     return base if _check(base) == _OK else None
@@ -140,12 +191,12 @@ def _number(value) -> Optional[float]:
 
 
 def _read_object(path: Path) -> Optional[dict]:
-    """The JSON object in the file at `path`, or None (missing, a symlink, too big, not UTF-8, not an object)."""
+    """The JSON object in the file at `path`, or None (missing, a symlink, somebody else's, too big, not UTF-8, ...)."""
     try:
-        raw = safeio.read_regular(path, MAX_BYTES + 1)
+        raw, owner = safeio.read_regular_owned(path, MAX_BYTES + 1)
     except OSError:  # missing, a symlink or other non-regular file, unreadable
         return None
-    if len(raw) > MAX_BYTES:
+    if len(raw) > MAX_BYTES or not _mine(owner):  # a file that somebody else made is not ours to believe
         return None
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -282,28 +333,55 @@ def write_session(sid: Optional[str], data: dict) -> bool:
     return _write_object(path, {"first_seen": first_seen, "told": told})
 
 
+def _prune_entries(entries, cutoff: float, max_unlinks: int, unlink) -> None:
+    """Call `unlink(name)` for up to `max_unlinks` of the `entries` that are session files (see `_SESSION_FILE_RE`),
+    regular files (never a link, folder or pipe), and older than `cutoff`. A failed removal counts too."""
+    attempts = 0
+    for entry in entries:
+        if attempts >= max_unlinks:
+            break
+        try:
+            if (
+                not _SESSION_FILE_RE.match(entry.name)
+                or not entry.is_file(follow_symlinks=False)
+                or entry.stat(follow_symlinks=False).st_mtime >= cutoff
+            ):
+                continue
+            attempts += 1
+            unlink(entry.name)
+        except OSError:
+            continue
+
+
+def _prune_by_descriptor(directory: Path, cutoff: float, max_unlinks: int) -> None:
+    """`_prune_entries` on a folder opened without following a link and judged again through its descriptor, so the
+    folder that was checked is the one that is listed and unlinked in, whatever happens to its name meanwhile."""
+    fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not _acceptable(os.fstat(fd)):
+            return
+        with os.scandir(fd) as entries:
+            _prune_entries(entries, cutoff, max_unlinks, lambda name: os.unlink(name, dir_fd=fd))
+    finally:
+        os.close(fd)
+
+
 def prune_sessions(max_age: float = 14 * 86400, max_unlinks: int = 20) -> None:
     """Remove up to `max_unlinks` session files not modified for `max_age` seconds. Never raises, never follows links.
 
-    Only regular files are removed (a link, a folder or a pipe in the way stays). A failed removal counts
-    against `max_unlinks` too, so the work of one call is bounded.
+    Only files named like `write_session`'s (64 lowercase hex characters and ``.json``) are candidates, and only
+    regular ones (a link, a folder or a pipe in the way stays): whatever else is in the folder is not ours.
+    A failed removal counts against `max_unlinks` too, so the work of one call is bounded.
     """
     try:
         directory = _subdir("sessions", False)
         if directory is None:
             return
         cutoff = time.time() - max_age
-        attempts = 0
-        with os.scandir(str(directory)) as entries:
-            for entry in entries:
-                if attempts >= max_unlinks:
-                    break
-                try:
-                    if not entry.is_file(follow_symlinks=False) or entry.stat(follow_symlinks=False).st_mtime >= cutoff:
-                        continue
-                    attempts += 1
-                    os.unlink(entry.path)
-                except OSError:
-                    continue
+        if _FD_PRUNE:
+            _prune_by_descriptor(directory, cutoff, max_unlinks)
+        else:
+            with os.scandir(str(directory)) as entries:
+                _prune_entries(entries, cutoff, max_unlinks, lambda name: os.unlink(os.path.join(str(directory), name)))
     except (OSError, ValueError):
         return

@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -47,6 +48,9 @@ class StateCase(unittest.TestCase):
         self.state = self.root / "state"
         self.folder = self.root / "brainstorm"
         self.folder.mkdir()
+        # folders the tests make by hand must be private too (a folder others can write to is refused), so the
+        # developer's umask must not matter
+        self.addCleanup(os.umask, os.umask(0o077))
         patcher = mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(self.state)})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -81,6 +85,9 @@ class PrivateStateDirTests(unittest.TestCase):
         self.assertEqual(value, tests._STATE_DIR)
         self.assertTrue(os.path.isabs(value))
         self.assertFalse(value.startswith(os.path.expanduser("~/.local")))
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(os.stat(value).st_mode) & 0o077, 0)  # private, so it is accepted as state
+        self.assertEqual(state.state_dir(), Path(value))
 
 
 class StateDirTests(StateCase):
@@ -256,6 +263,143 @@ class StateDirTests(StateCase):
         self.assertEqual(state.read_session("abc"), {"first_seen": None, "told": {}})
         state.prune_sessions(max_age=-1)
         self.assertEqual(link.read_text(encoding="utf-8"), "a file")
+
+
+class SharedFolderTests(StateCase):
+    """A folder that others can write to is no place for state: they could plant files or swap the folder."""
+
+    LOOSE_MODES = (0o777, 0o770, 0o775, 0o757, 0o720, 0o702, 0o772, 0o722)
+
+    def setUp(self) -> None:
+        super().setUp()
+        if not hasattr(os, "getuid"):
+            self.skipTest("folder modes mean nothing without os.getuid (Windows reports 0o777 for every folder)")
+
+    def test_a_state_folder_that_group_or_others_can_write_to_is_unavailable_and_left_alone(self):
+        self.state.mkdir()
+        self.assertTrue(state.write_focus(self.folder, "idea"))
+        self.assertTrue(state.write_session("abc", {"first_seen": 1.0, "told": {}}))
+        before = sorted(os.listdir(str(self.state)))
+        for mode in self.LOOSE_MODES:
+            with self.subTest(mode=oct(mode)):
+                os.chmod(str(self.state), mode)
+                self.assertIsNone(state.state_dir())
+                self.assertIsNone(state.state_dir(create=True))
+                self.assertFalse(state.write_focus(self.folder, "other"))
+                self.assertFalse(state.write_session("abc", {"first_seen": 2.0, "told": {}}))
+                self.assertIsNone(state.read_focus(self.folder))
+                self.assertEqual(state.read_session("abc"), {"first_seen": None, "told": {}})
+                self.assertFalse(state.clear_focus(self.folder))
+                state.prune_sessions(max_age=-1)
+                self.assertEqual(stat.S_IMODE(os.stat(str(self.state)).st_mode), mode)  # never chmodded
+                self.assertEqual(sorted(os.listdir(str(self.state))), before)
+        os.chmod(str(self.state), 0o700)
+        self.assertEqual(state.read_focus(self.folder)["id"], "idea")  # nothing was touched meanwhile
+        self.assertEqual(state.read_session("abc")["first_seen"], 1.0)
+
+    def test_private_and_read_only_for_others_folders_work(self):
+        for mode in (0o700, 0o750, 0o755):
+            with self.subTest(mode=oct(mode)):
+                shutil.rmtree(str(self.state), ignore_errors=True)
+                self.state.mkdir()
+                os.chmod(str(self.state), mode)
+                self.assertEqual(state.state_dir(), self.state)
+                self.assertTrue(state.write_focus(self.folder, "idea"))
+                self.assertEqual(state.read_focus(self.folder)["id"], "idea")
+                self.assertTrue(state.clear_focus(self.folder))
+
+    def test_a_subfolder_that_group_or_others_can_write_to_is_unavailable(self):
+        self.assertTrue(state.write_focus(self.folder, "idea"))
+        self.assertTrue(state.write_session("abc", {"first_seen": 1.0, "told": {HEX64: "idea"}}))
+        old = self.state / "sessions" / ("%064x.json" % 1)
+        old.write_text("{}", encoding="utf-8")
+        os.utime(str(old), (1, 1))
+        for mode in self.LOOSE_MODES:
+            with self.subTest(mode=oct(mode)):
+                os.chmod(str(self.state / "focus"), mode)
+                self.assertIsNone(state.read_focus(self.folder))
+                self.assertFalse(state.write_focus(self.folder, "other"))
+                self.assertFalse(state.clear_focus(self.folder))
+                self.assertTrue(state.write_session("abc", {"first_seen": 2.0, "told": {}}))  # sessions are separate
+                os.chmod(str(self.state / "focus"), 0o700)
+                os.chmod(str(self.state / "sessions"), mode)
+                self.assertEqual(state.read_session("abc"), {"first_seen": None, "told": {}})
+                self.assertFalse(state.write_session("abc", {"first_seen": 3.0, "told": {}}))
+                state.prune_sessions(max_age=1)
+                self.assertTrue(old.exists())  # nothing is removed from a folder others can write to
+                self.assertEqual(stat.S_IMODE(os.stat(str(self.state / "sessions")).st_mode), mode)
+                os.chmod(str(self.state / "sessions"), 0o700)
+        self.assertEqual(state.read_focus(self.folder)["id"], "idea")
+
+    def test_files_owned_by_somebody_else_are_ignored(self):
+        """The owner of a file is looked at on the descriptor that is read: faked by making `os.fstat` report
+        another user for regular files (the folders are judged by `os.lstat`, which stays true)."""
+        self.assertTrue(state.write_focus(self.folder, "idea"))
+        key = "ab" * 32
+        self.assertTrue(state.write_session("abc", {"first_seen": 7.0, "told": {key: "idea"}}))
+        real_fstat = os.fstat
+
+        def fstat(fd):
+            info = real_fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return info
+            values = list(info)
+            values[stat.ST_UID] = os.getuid() + 1
+            return os.stat_result(values)
+
+        with mock.patch("os.fstat", fstat):
+            self.assertIsNone(state.read_focus(self.folder))
+            self.assertEqual(state.read_session("abc"), {"first_seen": None, "told": {}})
+        # the same files, owned by this user again, are believed
+        self.assertEqual(state.read_focus(self.folder)["id"], "idea")
+        self.assertEqual(state.read_session("abc"), {"first_seen": 7.0, "told": {key: "idea"}})
+
+
+class MakingFoldersTests(StateCase):
+    def modes(self, *paths: Path) -> List[int]:
+        return [stat.S_IMODE(os.stat(str(p)).st_mode) for p in paths]
+
+    def test_every_folder_that_is_made_is_private_whatever_the_umask_and_existing_ones_are_left_alone(self):
+        if os.name == "nt":
+            self.skipTest("POSIX modes only")
+        pre = self.root / "pre"
+        pre.mkdir()
+        os.chmod(str(pre), 0o755)
+        deep = pre / "a" / "b" / "state"
+        previous = os.umask(0)  # the strictest case for "private": nothing is taken away by the umask
+        try:
+            with mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(deep)}):
+                self.assertTrue(state.write_focus(self.folder, "idea"))
+                self.assertTrue(state.write_session("abc", {"first_seen": 1.0, "told": {}}))
+            xdg = self.root / "x" / "y"
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg)}):
+                os.environ.pop("IDEAMAP_STATE_DIR")
+                self.assertEqual(state.state_dir(create=True), xdg / "ideamap")
+        finally:
+            os.umask(previous)
+        self.assertEqual(self.modes(pre / "a", pre / "a" / "b", deep, deep / "focus", deep / "sessions"), [0o700] * 5)
+        self.assertEqual(self.modes(self.root / "x", xdg, xdg / "ideamap"), [0o700] * 3)
+        self.assertEqual(self.modes(pre), [0o755])  # a folder that existed is not touched
+        for path in (deep / "focus").iterdir():
+            self.assertEqual(self.modes(path), [0o600])
+        for path in (deep / "sessions").iterdir():
+            self.assertEqual(self.modes(path), [0o600])
+
+    def test_a_dangling_link_or_a_file_among_the_parents_means_unavailable_and_creates_nothing(self):
+        target = self.root / "not-there"
+        link = self.root / "link"
+        symlink_or_skip(target, link)
+        for broken in (link / "state", link / "a" / "b" / "state"):
+            with self.subTest(base=str(broken.relative_to(self.root))):
+                with mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(broken)}):
+                    self.assertIsNone(state.state_dir(create=True))
+                    self.assertFalse(state.write_focus(self.folder, "idea"))
+                self.assertFalse(target.exists())
+        plain = self.root / "plain"
+        plain.write_text("a file", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(plain / "a" / "state")}):
+            self.assertIsNone(state.state_dir(create=True))
+        self.assertEqual(plain.read_text(encoding="utf-8"), "a file")
 
 
 class FolderKeyTests(StateCase):
@@ -488,7 +632,7 @@ class FocusFileTests(StateCase):
 
     def test_a_read_failure_other_than_a_missing_file_is_no_focus(self):
         self.assertTrue(state.write_focus(self.folder, "idea"))
-        with mock.patch("ideamap_lib.state.safeio.read_regular", side_effect=PermissionError("no")):
+        with mock.patch("ideamap_lib.state.safeio.read_regular_owned", side_effect=PermissionError("no")):
             self.assertIsNone(state.read_focus(self.folder))
         self.assertTrue(state.write_session("abc", {"first_seen": 1.0, "told": {}}))
         with mock.patch("ideamap_lib.state.json.loads", side_effect=RecursionError("deep")):
@@ -645,11 +789,18 @@ class SessionFileTests(StateCase):
 
 
 class PruneSessionsTests(StateCase):
-    def make_sessions(self, count: int, age_days: float) -> List[Path]:
+    serial = 0
+
+    def session_name(self) -> str:
+        """A name like the ones `write_session` makes: 64 lowercase hex characters and ``.json``."""
+        PruneSessionsTests.serial += 1
+        return "%064x.json" % PruneSessionsTests.serial
+
+    def make_sessions(self, count: int, age_days: float, names: Optional[List[str]] = None) -> List[Path]:
         (self.state / "sessions").mkdir(parents=True, exist_ok=True)
         paths = []
         for i in range(count):
-            path = self.state / "sessions" / ("%s-%d-%d.json" % (int(age_days * 10), count, i))
+            path = self.state / "sessions" / (names[i] if names else self.session_name())
             path.write_text("{}", encoding="utf-8")
             stamp = time.time() - age_days * DAY
             os.utime(str(path), (stamp, stamp))
@@ -680,6 +831,171 @@ class PruneSessionsTests(StateCase):
         self.assertEqual(sum(p.exists() for p in files), 7)
         state.prune_sessions(max_age=4 * DAY, max_unlinks=100)
         self.assertEqual(sum(p.exists() for p in files), 0)
+
+    def test_only_ideamaps_own_session_files_are_ever_removed(self):
+        """Files with any other name are somebody else's, however old: even a mix-up of folders must not cost them."""
+        sessions = self.state / "sessions"
+        old = [self.make_sessions(1, 60)[0] for _ in range(3)]
+        keep_names = [
+            "notes.txt",
+            "README",
+            ".hidden",
+            "thesis.tex",
+            "data.csv",
+            "a.json",
+            ("%063x.json" % 1),  # 63 hex characters
+            ("%065x.json" % 1),  # 65
+            "AB" * 32 + ".json",  # upper-case hex
+            ("%064x.JSON" % 1),
+            ("%064x.json.bak" % 1),
+            ("%064x" % 1),
+            (" %064x.json" % 1),
+            ("%064x.json " % 1),
+            ("%064x.json\n" % 1),
+            ("." + ("%064x.json" % 1) + ".0123456789abcdef.tmp"),
+            ("g" * 64 + ".json"),
+        ]
+        kept = []
+        for name in keep_names:
+            path = sessions / name
+            try:
+                path.write_text("data of " + name, encoding="utf-8")
+            except (OSError, ValueError):
+                continue  # a file system that refuses such a name
+            os.utime(str(path), (1, 1))  # as old as can be
+            kept.append(path)
+        self.assertGreaterEqual(len(kept), 12)
+        state.prune_sessions(max_age=1, max_unlinks=100)
+        self.assertEqual([p.exists() for p in old], [False] * 3)
+        for path in kept:
+            with self.subTest(name=path.name):
+                self.assertEqual(path.read_text(encoding="utf-8"), "data of " + path.name)
+
+    def test_the_three_files_of_the_review_survive_a_prune(self):
+        sessions = self.state / "sessions"
+        sessions.mkdir(parents=True)
+        for name in ("notes.txt", "README", ".hidden"):
+            (sessions / name).write_text(name, encoding="utf-8")
+            os.utime(str(sessions / name), (1, 1))
+        state.prune_sessions()
+        self.assertEqual(sorted(os.listdir(str(sessions))), [".hidden", "README", "notes.txt"])
+
+    def swap_for_a_link_after_the_check(self, folder_name: str, victim: Path):
+        """Wrap `state._check` so that, right after it approves `<state>/<folder_name>`, that folder is renamed and
+        replaced by a symlink to `victim`: what somebody who can write to the state folder (or its parent) could do
+        in the gap between the check and the use. Returns the patcher and the list that says whether it happened."""
+        target = self.state / folder_name
+        real_check = state._check
+        swapped = []
+
+        def swapping(path):
+            result = real_check(path)
+            if path.name == folder_name and result == "ok" and not swapped:
+                os.rename(str(target), str(self.state / (folder_name + "-moved")))
+                symlink_or_skip(victim, target)
+                swapped.append(True)
+            return result
+
+        return mock.patch.object(state, "_check", swapping), swapped
+
+    def prune_modes(self):
+        """The ways `prune_sessions` can work: through a folder descriptor where the system has them, and by path."""
+        return ([True] if state._FD_PRUNE else []) + [False]
+
+    def test_a_sessions_folder_swapped_for_a_link_after_the_check_costs_nothing_outside(self):
+        """What is guaranteed: a swapped-in link never gets files with other names removed (their names do not
+        match), and where folder descriptors exist the link is not even followed, so nothing in the folder it
+        points to is removed at all, a file named like a session file included."""
+        for fd_mode in self.prune_modes():
+            with self.subTest(by_descriptor=fd_mode):
+                shutil.rmtree(str(self.state), ignore_errors=True)
+                victim = self.root / "victim"
+                shutil.rmtree(str(victim), ignore_errors=True)
+                victim.mkdir()
+                mine = self.make_sessions(2, 30)
+                outside = [victim / "thesis.tex", victim / "data.csv", victim / "README"]
+                decoy = victim / self.session_name()
+                for path in outside + [decoy]:
+                    path.write_text("not yours", encoding="utf-8")
+                    os.utime(str(path), (1, 1))
+                patcher, swapped = self.swap_for_a_link_after_the_check("sessions", victim)
+                with mock.patch.object(state, "_FD_PRUNE", fd_mode), patcher:
+                    state.prune_sessions(max_age=1)
+                self.assertEqual(swapped, [True])
+                for path in outside:
+                    self.assertEqual(path.read_text(encoding="utf-8"), "not yours")
+                if fd_mode:
+                    self.assertTrue(decoy.exists())
+                    self.assertTrue(all(p.exists() for p in [self.state / "sessions-moved" / m.name for m in mine]))
+
+    def test_a_sessions_folder_replaced_after_the_check_by_a_folder_others_can_write_to_is_not_pruned(self):
+        """Only where folder descriptors exist: the folder that is opened is judged again, on its descriptor."""
+        if not state._FD_PRUNE or not hasattr(os, "getuid"):
+            self.skipTest("needs folder descriptors and folder modes")
+        self.make_sessions(1, 30)
+        loose = self.root / "loose"
+        loose.mkdir()
+        os.chmod(str(loose), 0o777)
+        decoy = loose / self.session_name()
+        decoy.write_text("not yours", encoding="utf-8")
+        os.utime(str(decoy), (1, 1))
+        sessions = self.state / "sessions"
+        real_check = state._check
+        swapped = []
+
+        def swapping(path):
+            result = real_check(path)
+            if path.name == "sessions" and result == "ok" and not swapped:
+                os.rename(str(sessions), str(self.state / "moved"))
+                os.rename(str(loose), str(sessions))
+                swapped.append(True)
+            return result
+
+        with mock.patch.object(state, "_check", swapping):
+            state.prune_sessions(max_age=1)
+        self.assertEqual(swapped, [True])
+        self.assertTrue((sessions / decoy.name).exists())
+
+    def test_a_focus_folder_swapped_for_a_link_after_the_check_never_overwrites_or_deletes_what_is_there(self):
+        """What is NOT guaranteed (see the module docstring): in that gap a write can still land in the folder the
+        link points to, as a new file of this user's. What is: nothing that exists there is changed or removed."""
+        victim = self.root / "victim"
+        victim.mkdir()
+        (victim / "thesis.tex").write_text("not yours", encoding="utf-8")
+        self.assertTrue(state.write_focus(self.folder, "idea"))
+        patcher, swapped = self.swap_for_a_link_after_the_check("focus", victim)
+        with patcher:
+            state.write_focus(self.folder, "other")
+            state.clear_focus(self.folder)
+            state.read_focus(self.folder)
+        self.assertEqual(swapped, [True])
+        self.assertEqual((victim / "thesis.tex").read_text(encoding="utf-8"), "not yours")
+
+    def test_without_folder_descriptors_the_path_based_prune_removes_the_same_files(self):
+        old = self.make_sessions(5, 30)
+        (self.state / "sessions" / "notes.txt").write_text("keep", encoding="utf-8")
+        os.utime(str(self.state / "sessions" / "notes.txt"), (1, 1))
+        fresh = self.make_sessions(2, 1)
+        with mock.patch.object(state, "_FD_PRUNE", False):
+            state.prune_sessions(max_unlinks=3)
+            self.assertEqual(sum(p.exists() for p in old), 2)
+            state.prune_sessions()
+        self.assertEqual(sum(p.exists() for p in old), 0)
+        self.assertTrue(all(p.exists() for p in fresh))
+        self.assertTrue((self.state / "sessions" / "notes.txt").exists())
+
+    def test_a_sessions_folder_that_is_a_link_is_not_opened_by_descriptor_either(self):
+        if not state._FD_PRUNE:
+            self.skipTest("no folder descriptors on this platform")
+        victim = self.root / "victim"
+        victim.mkdir()
+        old = victim / self.session_name()
+        old.write_text("{}", encoding="utf-8")
+        os.utime(str(old), (1, 1))
+        self.state.mkdir()
+        symlink_or_skip(victim, self.state / "sessions")
+        state.prune_sessions(max_age=1)
+        self.assertTrue(old.exists())
 
     def test_what_is_not_a_regular_file_is_never_removed_or_followed(self):
         victim = self.victim()

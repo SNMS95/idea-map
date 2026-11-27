@@ -75,6 +75,17 @@ def read_regular(path, limit: int) -> bytes:
         return f.read(limit)
 
 
+def read_regular_owned(path, limit: int) -> Tuple[bytes, int]:
+    """Like `read_regular`, plus the owner of the file: ``(up to `limit` bytes, st_uid)``.
+
+    The owner is what ``fstat`` says about the descriptor that was read, so it is the owner of the very
+    file whose bytes are returned (no gap between looking at the path and reading it). On Windows ``st_uid``
+    is always 0: compare it only where ``os.getuid`` exists.
+    """
+    with os.fdopen(open_regular(path, os.O_RDONLY), "rb") as f:
+        return f.read(limit), os.fstat(f.fileno()).st_uid
+
+
 def create_temp(path, mode: int = 0o600) -> Tuple[int, str]:
     """A new temporary file in the folder of `path`: ``(open descriptor, its path)``.
 
