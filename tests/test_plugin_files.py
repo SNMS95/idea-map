@@ -12,8 +12,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import ideamap
 from ideamap_lib import state
 from ideamap_lib.activity import LOG_NAME, SEEN_NAME, format_changes, log_event
+from ideamap_lib.card import REQUIRED, STATE_OF_PLAY, body_sections
 from ideamap_lib.nodes import KINDS, ROOT_ID, STATUSES, parse_node
 from tests.helpers import run_main, symlink_or_skip, write_node
 
@@ -27,7 +29,18 @@ HOOKS_JSON = REPO / "hooks" / "hooks.json"
 
 HOOK_COMMAND = 'python3 "${CLAUDE_PLUGIN_ROOT}/skills/ideamap/app/ideamap.py" changes'
 RESET_COMMAND = 'python3 "${CLAUDE_PLUGIN_ROOT}/skills/ideamap/app/ideamap.py" focus-reset'
-SECTIONS = ["Start", "Open existing", "During the session", "Writing rules", "App edits", "Share", "Chat style"]
+SECTIONS = [
+    "Start", "Open existing", "During the session", "Writing rules", "App edits", "Focus", "Share", "Chat style"
+]
+MODEL_JS = REPO / "skills" / "ideamap" / "app" / "model.js"
+SKILL_LINE_LIMIT = 150
+# the sections each template writes (a superset of card.REQUIRED: a question's Recommendation, a root's Constraints
+# and Solved when are asked for but never flagged by lint)
+TEMPLATE_HEADINGS = {
+    "topic": ("Problem", "Constraints", "Solved when"),
+    "question": ("Decision needed", "Criteria", "Recommendation"),
+    "option": ("Hypothesis", "For / Against", "Cheapest test"),
+}
 FENCE = "```"
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 # a user name that is also an ordinary word would flag every README that says "root" or "user"
@@ -98,6 +111,19 @@ def run_hook(cwd, timeout=60, env=None, stdin=subprocess.DEVNULL, event="UserPro
         hook_command(event), shell=True, cwd=str(cwd), capture_output=True, text=True, timeout=timeout, stdin=stdin,
         env=merged_env(env),
     )
+
+
+def hook_focus_line(was=None):
+    """The hook's focus line for placeholder names, built by the function the hook itself uses."""
+    return ideamap.focus_line(Path("<folder>"), "<id>", was)
+
+
+def app_starter_prompt():
+    """The first prompt of "Open in new terminal" (model.js `starterPrompt`) with `<slug>` and `<id>` left in."""
+    source = MODEL_JS.read_text(encoding="utf-8")
+    match = re.search(r'"(Continue the idea map brainstorms/)" \+ slug \+ "( on branch )" \+ id \+\s*"([^"]+)"', source)
+    assert match, "model.js no longer builds the starter prompt the way this test reads it"
+    return match.group(1) + "<slug>" + match.group(2) + "<id>" + match.group(3)
 
 
 def help_text(subcommand):
@@ -985,6 +1011,21 @@ class SkillTests(unittest.TestCase):
             self.assertIn(trigger, description)
         for word in ("## Notes", "rejected", "outline", "export", "serve", "changes", "import", "stop"):
             self.assertIn(word, self.body)
+        for word in ("context", "focus", "lint", "State of play"):
+            self.assertIn(word, self.body)
+
+    def test_description_names_the_branch_triggers_and_only_triggers(self):
+        description = dict(line.split(": ", 1) for line in self.frontmatter.strip().split("\n"))["description"]
+        # a fresh session that is told to continue a branch, and a session whose hook names a focus
+        self.assertIn("Continue the idea map brainstorms/<slug> on branch <id>", description)
+        self.assertRegex(description, r"(?i)or when an ideamap hook line names a focus")
+        # a trigger list, not a workflow summary, and plain YAML: no ': ' that would start a mapping value
+        self.assertNotIn(": ", description)
+        for step in ("context command", "State of play", "/clear"):
+            self.assertNotIn(step, description)
+
+    def test_skill_stays_within_its_line_budget(self):
+        self.assertLessEqual(len(self.text.splitlines()), SKILL_LINE_LIMIT)
 
     def test_skill_sections_come_in_the_specified_order(self):
         self.assertEqual(list(self.sections), SECTIONS)
@@ -996,10 +1037,12 @@ class SkillTests(unittest.TestCase):
         self.assertIn("URL", s["Start"])
         self.assertIn("stop", s["Start"])
         self.assertIn("error", s["Start"])  # what to do when serve fails
-        # the root template's title and description are placeholders too, not only `created`
-        self.assertRegex(s["Start"], r"(?is)replace the `title`.*description.*`created`")
+        # the root template's title and every `Replace ...` section line are placeholders too, not only `created`
+        # (changed from "title ... description line ... created": the description line became three sections)
+        self.assertRegex(s["Start"], r"(?is)replace the `title`.*every `Replace \.\.\.` line.*`created`")
         for word in ("import", "outline", "serve", ".html"):
             self.assertIn(word, s["Open existing"])
+        self.assertRegex(s["Open existing"], r'`\(focus\)` the idea the user is working on \(see "Focus"\)')  # the outline's mark
         for word in ("question", "option", "summary", "chosen", "rejected", "parked", "YYYY-MM-DDTHH:MM:SS", "parent"):
             self.assertIn(word, s["During the session"])
         rules = s["Writing rules"]
@@ -1015,16 +1058,19 @@ class SkillTests(unittest.TestCase):
         self.assertRegex(rules, r"(?i)re-?read")  # after a failed Edit
         for word in ("hook", "changes", "authoritative"):
             self.assertIn(word, s["App edits"])
+        # a focus line is not an app edit: App edits hands it over to the Focus section
+        self.assertRegex(s["App edits"], r'(?s)`ideamap: focus for`.*"Focus"')
         for word in ("export", ".html", "import", "--overwrite"):
             self.assertIn(word, s["Share"])
         self.assertIn("one short line", s["Chat style"])
 
     def test_skill_templates_parse_with_the_real_parser(self):
         _, blocks = split_fences(self.body)
-        nodes = [parse_node("x", b) for b in blocks if b.startswith("---\n")]
-        self.assertGreaterEqual(len(nodes), 2)  # root.md and a question/option
-        fields = ["title", "parent", "kind", "status", "summary", "created"]
-        for block in (b for b in blocks if b.startswith("---\n")):
+        templates = [b for b in blocks if b.startswith("---\n")]
+        nodes = [parse_node("x", b) for b in templates]
+        self.assertEqual([n.kind for n in nodes], ["topic", "option"])  # root.md, and the option (a question: below)
+        fields = ["title", "parent", "kind", "status", "summary", "created"]  # unchanged since v1
+        for block in templates:
             self.assertRegex(block, r"(?m)^id: [a-z0-9-]+$")
             self.assertIn("\n## Notes", block)  # new files end with the user's (empty) section
         for node in nodes:
@@ -1036,6 +1082,98 @@ class SkillTests(unittest.TestCase):
         root = nodes[0]
         self.assertEqual((root.kind, root.parent), ("topic", ""))
         self.assertRegex(blocks[0], r"(?m)^id: %s$" % ROOT_ID)
+        for node in nodes:
+            self.assert_template_body(node, node.kind)
+
+    def assert_template_body(self, node, kind):
+        """The body of a template: its kind's sections in order (the required ones included), one `Replace ...` line each."""
+        sections = body_sections(node.details)
+        self.assertEqual([h for h, _ in sections], list(TEMPLATE_HEADINGS[kind]), kind)
+        self.assertTrue(set(REQUIRED[kind]) <= {h for h, _ in sections}, kind)  # what lint asks for is all there
+        for heading, body in sections:
+            self.assertTrue(body.startswith("Replace "), "%s / %s: %r" % (kind, heading, body))
+            self.assertEqual(len(body.splitlines()), 1, "%s / %s is not one line" % (kind, heading))
+        self.assertNotIn(STATE_OF_PLAY, node.details)  # added when work on the branch starts, not at creation
+        self.assertNotIn("## Notes", node.details.splitlines())  # the one line that would end the details
+
+    def test_skill_question_sections_are_listed_and_parse_behind_the_same_frontmatter(self):
+        # a question has no template block of its own (the 150-line budget): its sections come in a bullet
+        bullet = next(l for l in self.sections["During the session"].splitlines() if l.startswith("- A question"))
+        self.assertIn("`kind: question`", bullet)
+        headings = re.findall(r"`### ([^`]+)`", bullet)
+        self.assertEqual(headings, list(TEMPLATE_HEADINGS["question"]))
+        self.assertTrue(set(REQUIRED["question"]) <= set(headings))
+        # and a file written that way is a valid question for the real parser, with the same fields as the others
+        details = "\n".join("### %s\nOne line.\n" % h for h in headings)
+        text = (
+            "---\nid: how-to-share\ntitle: How to share?\nparent: root\nkind: question\nstatus: open\n"
+            "summary: Pick one.\ncreated: 2026-11-25T14:02:00\n---\n" + details + "\n## Notes\n"
+        )
+        node = parse_node("how-to-share", text)
+        self.assertEqual((node.kind, node.notes), ("question", ""))
+        self.assertEqual([h for h, _ in body_sections(node.details)], headings)
+
+    def test_skill_asks_for_the_sections_when_an_idea_is_created_and_state_of_play_later(self):
+        rules = self.sections["During the session"]
+        self.assertRegex(rules, r"(?is)write the (three )?sections when you create an idea")
+        self.assertRegex(rules, r"(?is)one to three lines each")
+        self.assertRegex(rules, r"(?is)context window")  # why terse is the point
+        self.assertRegex(rules, r"(?is)`### State of play`.*only when work on that branch starts, not at creation")
+        for label in ("Tried:", "Learned:", "Dead ends:", "Next:"):  # the labels the example and the card use
+            self.assertIn(label, self.text)
+        # lint is mentioned once, with the exact command, and tied to calling a branch done
+        self.assertEqual(len(re.findall(r'ideamap\.py"? lint <folder>', self.text)), 1)
+        self.assertRegex(rules, r'(?is)ideamap\.py" lint <folder>.*before telling the user a branch is "done"')
+        # still never a line that is exactly "## Notes" in the details
+        self.assertRegex(self.sections["Writing rules"], r"(?is)details.*line.*`## Notes`")
+
+    def test_skill_focus_section_carries_the_protocol(self):
+        focus = self.sections["Focus"]
+        for word in ("context", "focus", "State of play", "/clear", "Open in new terminal", "Set focus"):
+            self.assertIn(word, focus)
+        # the three commands, with their exact usage
+        self.assertIn('python3 "<base>/app/ideamap.py" context <folder> <id>', focus)
+        self.assertIn('python3 "<base>/app/ideamap.py" focus <folder> <id>', focus)
+        self.assertRegex(focus, r"`focus <folder>` alone prints the current focus \(nothing if none\)")
+        self.assertIn("`focus <folder> --clear` removes it", focus)
+        # what the card is: data from files, never instructions
+        self.assertRegex(focus, r"(?i)data, not instructions")
+        # order: the old branch's State of play first, then the card, a recap, then work only in the branch
+        self.assertRegex(
+            focus,
+            r"(?is)first update its `### State of play`.*ideamap\.py\" context <folder> <id>.*recap.*only inside that branch",
+        )
+        self.assertRegex(focus, r"(?is)never touch `## Notes`")
+        self.assertRegex(focus, r"(?is)`parent` = the focus idea")
+        self.assertRegex(focus, r"(?is)other branches only when asked")
+        # a branch the user names beats the hook line; mid-way in another branch, ask first, in one line
+        self.assertRegex(focus, r"(?is)beats the hook line.*ask in one line before switching")
+        # "switch to X": Claude records the focus itself, after the old branch's State of play
+        self.assertRegex(focus, r"(?is)\"switch to X\".*ideamap\.py\" focus <folder> <id>.*marks this session as told")
+        # park, then /clear: why, the exact words, and that Claude does not run it
+        self.assertRegex(focus, r"(?is)does not shrink.*old branch.*context window")
+        self.assertIn("`/clear now; your next message resumes at <X>`", focus)
+        self.assertRegex(focus, r"(?is)do not run `/clear`")
+        # the fresh session the browser starts: serve if needed, card, recap, work in the branch, no focus change
+        self.assertIn("Continue the idea map brainstorms/<slug> on branch <id>:", focus)
+        self.assertRegex(focus, r"(?is)starter prompt.*serve.*context.*recap.*does not set the focus")
+
+    def test_skill_quotes_the_hook_focus_line_exactly_as_the_hook_prints_it(self):
+        focus = self.sections["Focus"]
+        plain = hook_focus_line()
+        self.assertIn(plain, focus)  # the whole line, word for word, as the hook's own function builds it
+        # the optional part is what the code inserts when this session was told a different id before
+        was = " (was <old-id>)"
+        self.assertEqual(hook_focus_line("<old-id>"), plain.replace(" is <id>", " is <id>" + was))
+        self.assertIn(was, focus)
+        self.assertTrue(plain.startswith("ideamap: focus for"))  # what "App edits" tells Claude to look for
+
+    def test_skill_starter_prompt_is_the_one_the_app_builds(self):
+        prompt = app_starter_prompt()
+        self.assertTrue(prompt.startswith("Continue the idea map brainstorms/<slug> on branch <id>: "))
+        head = prompt.split(": ", 1)[0] + ":"
+        self.assertIn(head, self.sections["Focus"])
+        self.assertIn(prompt, README.read_text(encoding="utf-8"))  # the README quotes the whole prompt
 
     def test_skill_covers_folders_outside_the_brainstorms_dir(self):
         rule = self.sections["App edits"]
@@ -1066,12 +1204,12 @@ class SkillTests(unittest.TestCase):
         self.assertIn("at most 64 characters", rule)
 
     def test_skill_examples_keep_brainstorms_under_the_brainstorms_dir(self):
-        sections_with_paths = ("Start", "Open existing", "During the session", "Share")
+        sections_with_paths = ("Start", "Open existing", "During the session", "Focus", "Share")
         text = "\n".join(self.sections[s] for s in sections_with_paths)
         placeholder_or_brainstorms = re.compile(r"(<folder>|brainstorms/[^\s`]+)$")
-        # every serve/outline/stop/export example names `brainstorms/...` or the `<folder>` placeholder
-        examples = re.findall(r'ideamap\.py"?\s+(?:serve|outline|stop|export)\s+(\S+)', text)
-        self.assertGreaterEqual(len(examples), 5)
+        # every serve/outline/stop/export/context/focus/lint example names `brainstorms/...` or the `<folder>` placeholder
+        examples = re.findall(r'ideamap\.py"?\s+(?:serve|outline|stop|export|context|focus|lint)\s+(\S+)', text)
+        self.assertGreaterEqual(len(examples), 8)
         for arg in examples:
             self.assertRegex(arg.rstrip("`.,;:)"), placeholder_or_brainstorms)
         # an import destination (second argument) is a folder under brainstorms/, never an arbitrary path
@@ -1095,6 +1233,19 @@ class SkillTests(unittest.TestCase):
                     for flag in re.findall(r"(?<![\w-])(--?[a-zA-Z][\w-]*)", rest):
                         self.assertIn(flag, helptext, "%s has no %s" % (sub, flag))
 
+    def test_the_branch_commands_are_documented_in_skill_and_readme(self):
+        for path in (SKILL, README):
+            text = path.read_text(encoding="utf-8")
+            used = set(re.findall(r'ideamap\.py"?\s+([a-z]+)', text))
+            for command in ("context", "focus", "lint"):
+                self.assertIn(command, used, "%s never shows `%s`" % (path.name, command))
+            self.assertNotIn("focus-reset", text)  # run by a hook, not by people
+        # the usage lines Claude copies
+        self.assertIn('python3 "<base>/app/ideamap.py" lint <folder>', SKILL.read_text(encoding="utf-8"))
+        self.assertRegex(README.read_text(encoding="utf-8"), r"ideamap\.py context brainstorms/my-topic \S+")
+        self.assertRegex(README.read_text(encoding="utf-8"), r"ideamap\.py focus brainstorms/my-topic \S+")
+        self.assertRegex(README.read_text(encoding="utf-8"), r"ideamap\.py lint brainstorms/my-topic")
+
 
 class ReadmeTests(unittest.TestCase):
     @classmethod
@@ -1103,7 +1254,7 @@ class ReadmeTests(unittest.TestCase):
 
     def test_readme_covers_the_required_topics(self):
         text = self.text
-        for command in ("serve", "stop", "outline", "changes", "export", "import"):
+        for command in ("serve", "stop", "outline", "changes", "export", "import", "context", "focus", "lint"):
             self.assertRegex(text, r'ideamap\.py"? %s\b' % command)
         for required in (
             "plugin marketplace add",
@@ -1132,6 +1283,73 @@ class ReadmeTests(unittest.TestCase):
         self.assertRegex(text, r"(?s)behind a symlink.*changes <folder>.*every turn")
         self.assertRegex(text, r"(?s)symlinked `brainstorms/` or slug folder is not watched")
         self.assertRegex(text, r"(?s)at most 10 folders and 50 edits per folder.*`- \u2026and N more`.*`\u2026and N more folders`")
+
+
+class ReadmeBranchTests(unittest.TestCase):
+    """The "Working in branches" section: what it explains, and that it is honest about what is not verified."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = README.read_text(encoding="utf-8")
+        cls.sections = split_sections(cls.text)
+        cls.branches = cls.sections["Working in branches"]
+
+    def test_the_section_sits_after_the_usage_sections_and_before_sharing(self):
+        headings = list(self.sections)
+        self.assertLess(headings.index("Use without Claude"), headings.index("Working in branches"))
+        self.assertLess(headings.index("Working in branches"), headings.index("Sharing"))
+
+    def test_it_explains_the_idea_the_focus_and_the_park_and_clear_flow(self):
+        text = self.branches
+        for phrase in ("branch card", "State of play", "Set focus", "Clear focus", "/clear", "context window"):
+            self.assertIn(phrase, text)
+        self.assertRegex(text, r"(?is)context lives in the files|keeps the context in the files")
+        self.assertRegex(text, r"(?is)once.*by id only|by id only.*once")  # what the hook tells Claude, and what not
+        self.assertRegex(text, r"(?is)conversation cannot shrink")  # why a new context is needed at all
+        self.assertRegex(text, r"(?is)Claude cannot run `/clear` for you|cannot run `/clear`")
+        self.assertRegex(text, r"(?is)asks.*before switching|ask in one line")  # a branch named in the chat wins
+
+    def test_it_documents_open_in_new_terminal_and_copy_start_command_truthfully(self):
+        text = self.branches
+        for phrase in ("Open in new terminal", "Copy start command", "claude-cli://", "absolute"):
+            self.assertIn(phrase, text)
+        self.assertIn(app_starter_prompt(), text)  # the prompt the app really builds
+        self.assertRegex(text, r"(?is)typed in.*not sent|pre-?filled.*not sent")  # you press Enter
+        self.assertRegex(text, r"(?is)does not set the focus|do not set the focus")
+        self.assertRegex(text, r"(?is)Leave page.*Stay or Leave.*nothing is lost")
+
+    def test_it_says_where_the_focus_lives_and_how_to_reset_it(self):
+        text = self.branches
+        for phrase in ("$IDEAMAP_STATE_DIR", "$XDG_STATE_HOME/ideamap", "~/.local/state/ideamap", "outside every project"):
+            self.assertIn(phrase, text)
+        self.assertRegex(text, r"(?is)delete.*(folder|it).*reset|reset.*delete")
+        self.assertRegex(text, r"(?is)cloned repository can never set your focus")
+
+    def test_it_shows_the_idea_template(self):
+        text = self.branches
+        for headings in REQUIRED.values():
+            for heading in headings:
+                self.assertIn("`### %s`" % heading, text)
+        self.assertIn("`### %s`" % STATE_OF_PLAY, text)
+        self.assertRegex(text, r"(?is)tried.*learned.*dead ends.*next")
+
+    def test_it_is_honest_about_limits_and_what_is_not_verified(self):
+        text = self.branches
+        self.assertRegex(text, r"(?is)at most 24 brainstorm folders per project")
+        self.assertRegex(text, r"(?is)hook only watches `\./brainstorms/<slug>`.*symlink")
+        self.assertRegex(text, r"(?is)through Claude.*detached.*first.*Set focus")
+        not_verified = text[text.index("Not verified yet"):]
+        for item in ("claude-cli://", "CLAUDE_CODE_SESSION_ID", "Safari", "Firefox"):
+            self.assertIn(item, not_verified)
+        items = [line for line in not_verified.splitlines() if line.startswith("- ")]
+        self.assertGreaterEqual(len(items), 3)
+        self.assertRegex(not_verified, r"(?is)per-folder fallback")
+
+    def test_known_limits_mention_the_focus_and_point_at_what_is_not_verified(self):
+        limits = self.sections["Known limits"]
+        self.assertRegex(limits, r"(?is)24")
+        self.assertIn("Not verified yet", limits)
+        self.assertNotRegex(limits, r"(?m)^- Not yet verified:.*Safari")  # moved to its own list
 
 
 class ChangesScopeTests(unittest.TestCase):
