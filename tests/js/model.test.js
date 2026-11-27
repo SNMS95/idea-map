@@ -308,7 +308,7 @@ function idea(kind, details) {
 }
 
 test("exports the v2 helpers", () => {
-  for (const name of ["pathTo", "missingSections", "sectionsOf", "hasTemplateSections", "starterPrompt",
+  for (const name of ["pathTo", "missingSections", "incompleteSections", "sectionsOf", "hasTemplateSections", "starterPrompt",
     "shellQuote", "startCommand", "launchLink"]) {
     assert.equal(typeof M[name], "function", name);
   }
@@ -357,8 +357,7 @@ test("the research-demo example: only calibration is incomplete; visual-id has n
       const body = text.split("\n---\n").slice(1).join("\n---\n").split("\n## Notes")[0];
       return { name, node: idea(kind, body) };
     });
-  const flagged = nodes.filter((n) => M.hasTemplateSections(n.node) && M.missingSections(n.node).length > 0)
-    .map((n) => n.name);
+  const flagged = nodes.filter((n) => M.incompleteSections(n.node).length > 0).map((n) => n.name);
   assert.deepEqual(flagged, ["calibration.md"]);
   const cal = nodes.find((n) => n.name === "calibration.md").node;
   assert.deepEqual(M.missingSections(cal), ["Cheapest test"]);
@@ -366,7 +365,26 @@ test("the research-demo example: only calibration is incomplete; visual-id has n
   for (const name of fs.readdirSync(visual).filter((n) => n.endsWith(".md"))) {
     const text = fs.readFileSync(path.join(visual, name), "utf8");
     assert.equal(M.hasTemplateSections(idea("option", text)), false, name);
+    assert.deepEqual(M.incompleteSections(idea("option", text)), [], name);
   }
+});
+
+test("incompleteSections flags only ideas that started the template", () => {
+  const calibration = idea("option", "### Hypothesis\nA guess.\n\n### For / Against\nFor: x.\n");
+  assert.deepEqual(M.incompleteSections(calibration), ["Cheapest test"]);
+  assert.deepEqual(M.incompleteSections(idea("option", "### Hypothesis\nA.\n### For / Against\nB.\n### Cheapest test\nC.\n")), []);
+  assert.deepEqual(M.incompleteSections(idea("question", "### Decision needed\n\n")), ["Decision needed", "Criteria"]);
+  // unstructured: no "### " section at all (missingSections alone would flag every section)
+  assert.deepEqual(M.missingSections(idea("option", "Just prose.\n#### deeper\n ### indented")).length, 3);
+  assert.deepEqual(M.incompleteSections(idea("option", "Just prose.\n#### deeper\n ### indented")), []);
+  assert.deepEqual(M.incompleteSections(idea("option", "")), []);
+  assert.deepEqual(M.incompleteSections(idea("topic", "```\n### Problem\n```\n")), []); // only a fenced fake heading
+  for (const odd of [null, undefined, {}, { id: "x" }, { fields: null, details: "### Problem\n" },
+    { fields: { kind: "option" }, details: 7 }, { fields: { kind: "option" }, details: ["### Hypothesis"] }]) {
+    assert.deepEqual(M.incompleteSections(odd), [], JSON.stringify(odd));
+  }
+  assert.deepEqual(M.incompleteSections(idea("idea", "### Hypothesis\n")), []); // unknown kind
+  assert.deepEqual(M.incompleteSections(idea("constructor", "### Hypothesis\n")), []);
 });
 
 test("pathTo returns root..id, [] for unknown, and survives ids like constructor", () => {
@@ -452,7 +470,11 @@ test("startCommand and launchLink encode a project path with spaces and quotes a
   assert.equal(url.searchParams.get("q"), prompt);
   assert.equal(M.launchLink("/a&q=evil#x", prompt), "claude-cli://open?cwd=%2Fa%26q%3Devil%23x&q=" + encodeURIComponent(prompt));
 
-  for (const bad of ["/a\nb", "/a\rb", "/a\tb", "/a\x00", "/a\x1b[31m", "", "/", null, undefined, 5, "\ud800"]) {
+  for (const bad of ["/a\nb", "/a\rb", "/a\tb", "/a\x00", "/a\x1b[31m", "", "/", null, undefined, 5, "\ud800",
+    // a hostile or broken server: relative paths, a scheme-looking string, hidden characters
+    "relative/dir", "p", "-rf", "~/proj", "javascript:alert(1)", "C:\\Users\\me", "/a\u202Eevil", "/a\u2066b",
+    "/a\u200Bb", "/a\u0085b", "/a\u2028b", "/a\u2029b", "/a\u0080b", "/a\u009fb", "/a\u00adb", "/a\ufeffb",
+    "/a\udc00b", "/a\ud800"]) {
     assert.equal(M.startCommand(bad, prompt), null, JSON.stringify(bad));
     assert.equal(M.launchLink(bad, prompt), null, JSON.stringify(bad));
   }
@@ -461,4 +483,9 @@ test("startCommand and launchLink encode a project path with spaces and quotes a
     assert.equal(M.launchLink("/p", badPrompt), null, JSON.stringify(badPrompt));
   }
   assert.equal(M.startCommand("/p", prompt), "cd '/p' && claude " + M.shellQuote(prompt));
+  // ordinary non-ASCII paths are still fine
+  for (const ok of ["/Users/José/日本語 proj", "/home/me/\u{1F600}", "/a\u00a0b", "/-dash", "/p/"]) {
+    assert.equal(M.startCommand(ok, prompt), "cd " + M.shellQuote(ok) + " && claude " + M.shellQuote(prompt), ok);
+    assert.equal(M.launchLink(ok, prompt), "claude-cli://open?cwd=" + encodeURIComponent(ok) + "&q=" + encodeURIComponent(prompt), ok);
+  }
 });

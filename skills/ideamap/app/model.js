@@ -259,6 +259,14 @@
     return required.filter(function (heading) { return !filled.has(headingKey(heading)); });
   }
 
+  /**
+   * What the map flags as incomplete: the missing sections of an idea that started the template (has
+   * at least one "### " section), else []. An unstructured idea (every v1 idea) is never flagged.
+   */
+  function incompleteSections(node) {
+    return hasTemplateSections(node) ? missingSections(node) : [];
+  }
+
   /* -- starting Claude on a branch (the "Open in new terminal" and "Copy start command" actions) -- */
 
   var ID_RE = /^[a-z0-9-]+$/;
@@ -290,9 +298,23 @@
     }
   }
 
-  /** A project folder Claude may be started in: plain text, not the filesystem root, not option-like. */
+  // Characters that may hide or visually reorder a path in the copy box: format characters (bidi
+  // controls, zero-width), line and paragraph separators and C1 controls. Built at run time with a
+  // fallback, so an engine without Unicode property escapes still loads this file.
+  var HIDDEN_CHARS_RE = (function () {
+    try {
+      return new RegExp("[\\p{Cf}\\p{Zl}\\p{Zp}\\u0080-\\u009f]", "u");
+    } catch (e) {
+      return /[\u0080-\u009f\u00ad\u0600-\u0605\u061c\u06dd\u070f\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]/;
+    }
+  }());
+
+  /**
+   * A project folder Claude may be started in: an absolute path (it is the deep link's cwd) of plain
+   * text with no hidden characters, and not the filesystem root. The server refuses all of these too.
+   */
   function startableProject(project) {
-    return plainText(project) && project !== "/" && project.charAt(0) !== "-";
+    return plainText(project) && project.charAt(0) === "/" && project !== "/" && !HIDDEN_CHARS_RE.test(project);
   }
 
   /** `cd <project> && claude <prompt>`, both quoted for a POSIX shell; null if either cannot be. */
@@ -319,6 +341,7 @@
     sectionsOf: sectionsOf,
     hasTemplateSections: hasTemplateSections,
     missingSections: missingSections,
+    incompleteSections: incompleteSections,
     starterPrompt: starterPrompt,
     shellQuote: shellQuote,
     startCommand: startCommand,

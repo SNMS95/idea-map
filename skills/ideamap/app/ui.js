@@ -335,7 +335,7 @@
     if (!node || typeof node !== "object") return [];
     var gaps = gapsCache.get(node);
     if (!gaps) {
-      gaps = Model.hasTemplateSections(node) ? Model.missingSections(node) : [];
+      gaps = Model.incompleteSections(node);
       gapsCache.set(node, gaps);
     }
     return gaps;
@@ -747,7 +747,8 @@
     gone: false,       // the idea was deleted on disk while the editor had unsaved edits
     busy: false,       // an add or delete is running
     preview: false,    // the Markdown preview replaces the details/notes textareas
-    switchToken: 0     // the latest selection request (an older one that waited on a save gives up)
+    switchToken: 0,    // the latest selection request (an older one that waited on a save gives up)
+    valuesFor: null    // the idea whose text the fields hold; differs from id only while loadEditor switches
   };
   var edDom = {};
 
@@ -927,10 +928,22 @@
 
   // -- showing an idea --
 
-  /** Make the editor show `id` (null: the empty prompt), dropping whatever state it had. */
+  /**
+   * Make the editor show `id` (null: the empty prompt), dropping whatever state it had.
+   *
+   * Hiding, disabling, removing or refilling a focused control can fire blur/focusout (and so a
+   * save) synchronously, in the middle of the switch. So, while ed.id/ed.base and the fields still
+   * all describe the old idea: the focus leaves the editor (a save that blur triggers runs against
+   * the old idea with its own text), and the controls this switch would hide go. Only then does the
+   * state switch; and until the fields hold the new idea's values, ed.valuesFor (whose text the
+   * fields hold) differs from ed.id, so save() refuses to send anything (see there).
+   */
   function loadEditor(id) {
     var node = id === null ? null : state.byId.get(id) || null;
+    releaseEditorFocus();
     closeConfirm();
+    hideStartCommand();
+    ed.valuesFor = null; // from here until fillFields below, the fields belong to no idea
     ed.id = node ? id : null;
     ed.base = node;
     ed.conflict = null;
@@ -942,7 +955,6 @@
     setLocked(false);
     edDom.empty.hidden = node !== null;
     edDom.form.hidden = node === null;
-    hideStartCommand();
     updateFocusActions();
     if (!node) return;
     var kind = str(node.fields && node.fields.kind);
@@ -950,9 +962,18 @@
     edDom.file.textContent = id + ".md";
     edDom.file.title = id + ".md";
     fillFields(node);
+    ed.valuesFor = id; // the fields now hold this idea's text
     if (id === ROOT_ID) edDom.deleteBtn.remove(); // the root cannot be deleted: no button at all
     else edDom.actions.appendChild(edDom.deleteBtn);
     showSaveState();
+  }
+
+  /** Move the keyboard focus out of the editor (firing its blur/focusout, and so its save, now). */
+  function releaseEditorFocus() {
+    var active = document.activeElement;
+    if (active && active !== document.body && dom.editor.node().contains(active) && typeof active.blur === "function") {
+      active.blur();
+    }
   }
 
   /**
@@ -1029,6 +1050,9 @@
   async function save(explicit) {
     while (ed.inflight) await ed.inflight; // one PUT at a time (no await between here and the PUT)
     if (ed.id === null) return true;
+    // A blur fired while loadEditor switches ideas: the fields still hold another idea's text, and
+    // sending it would write that text into this idea's file. Never send it.
+    if (ed.valuesFor !== ed.id) return false;
     if (ed.conflict || ed.gone || !ed.base) return false;
     var values = editorValues();
     if (sameValues(values, nodeValues(ed.base))) {
@@ -1793,7 +1817,7 @@
   /** The store's nodes plus the editor's text that is not applied yet (never lost to a crash). */
   function backupNodes() {
     var nodes = state.store.snapshot();
-    if (ed.id !== null && !ed.gone && ed.base && isDirty()) {
+    if (ed.id !== null && ed.valuesFor === ed.id && !ed.gone && ed.base && isDirty()) {
       for (var i = 0; i < nodes.length; i++) {
         if (nodes[i].id !== ed.id) continue;
         try {
