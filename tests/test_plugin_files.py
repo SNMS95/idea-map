@@ -1505,11 +1505,14 @@ class AcceptanceWordingTests(unittest.TestCase):
             'Saving the root in the app does not move it; only "Mark all" does.',
             "So an idea created in the app stays flagged until you save it once. A map whose root has no stamp flags nothing.",
             "`changed since reviewed`",
-            "the hook reports it to Claude as `updated <file>`",
+            # a stamp alone is not reported by the hook (fix wave: it made Claude re-read every marked file)
+            "- Marking ideas reviewed does not make Claude re-read them: only changes to an idea's content are reported "
+            "to Claude.",
             "Confidence",
         ):
             self.assertIn(phrase, section)
         self.assertNotIn("Every save you make in the app sets it", section)  # the root's own save does not
+        self.assertNotIn("the hook reports it to Claude as `updated <file>`", section)
 
     def test_readme_branch_sentences_settled_by_the_runs(self):
         for sentence in (

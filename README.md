@@ -139,7 +139,7 @@ For reading many ideas Claude wrote, the header's **Review (n)** opens a queue o
 - **Mark all reviewed** (in the Review queue, and in place of Mark reviewed when the root is selected) stamps the root: that stamp is a floor for every idea, so whatever existed unchanged then counts as reviewed. Saving the root in the app does not move it; only "Mark all" does.
 - An idea is flagged when its file changed after the later of its own stamp and the root's (file times count with the server only; a shared file has only its dates), or when it was created after the root's stamp and has none of its own. So an idea created in the app stays flagged until you save it once. A map whose root has no stamp flags nothing.
 - `lint` lists the same ideas as `changed since reviewed`.
-- Each Mark reviewed is a file write, so the hook reports it to Claude as `updated <file>`.
+- Marking ideas reviewed does not make Claude re-read them: only changes to an idea's content are reported to Claude.
 
 ## Sharing
 

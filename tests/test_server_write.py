@@ -11,9 +11,9 @@ from unittest import mock
 from urllib.parse import urlsplit
 
 from ideamap_lib import state
-from ideamap_lib.activity import log_event
+from ideamap_lib.activity import log_event, pending_changes, printable_path
 from ideamap_lib.server import MAX_BODY, create_server
-from tests.helpers import make_basic, req, req_raw, serving, symlink_or_skip, write_node
+from tests.helpers import make_basic, req, req_raw, run_main, serving, symlink_or_skip, write_node
 
 HAND_WRITTEN = """\
 ---
@@ -98,6 +98,75 @@ class PutTests(WriteApiTestCase):
         last = self.log()[-1]
         self.assertEqual((last["action"], last["id"]), ("updated", "o1"))
         self.assertRegex(last["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$")
+
+    def put_like_the_app(self, node_id: str, **changes: str):
+        """PUT the node as the app sends it (all fields, details and notes), with `changes` merged into its fields."""
+        node = self.get_node(node_id)
+        fields = dict(node["fields"], **changes)
+        return req(self.base, "PUT", "/api/nodes/" + node_id, {
+            "mtime": node["mtime"], "fields": fields, "details": node["details"], "notes": node["notes"]})
+
+    def test_marking_reviewed_writes_the_file_but_is_not_reported_to_claude(self):
+        # "Mark reviewed" changes only the `reviewed` stamp: the hook must not make Claude re-read the file for it
+        write_node(self.folder, "full", parent="q1", summary="S", details="Details here", notes="Notes here",
+                   confidence="low")
+        self.age("full")
+        before = self.text("full")
+        status, resp = self.put_like_the_app("full", reviewed="2026-11-27T10:00:00")  # none before: added
+        self.assertEqual(status, 200)
+        after = self.text("full")
+        self.assertIn("reviewed: 2026-11-27T10:00:00\n", after)
+        self.assertEqual(after.replace("reviewed: 2026-11-27T10:00:00\n", ""), before)  # nothing else changed
+        self.assertEqual(resp["mtime"], self.path("full").stat().st_mtime)
+        self.age("full")
+        status, _ = self.put_like_the_app("full", reviewed="2026-11-27T11:00:00")  # a stamp replaced
+        self.assertEqual(status, 200)
+        self.assertIn("reviewed: 2026-11-27T11:00:00\n", self.text("full"))
+        self.assertEqual(self.log(), [])
+        self.assertEqual(pending_changes(self.folder), [])
+        self.assertEqual(run_main(["changes", self.folder]), (0, "", ""))
+
+    def test_clearing_the_reviewed_stamp_alone_is_not_reported_either(self):
+        # the API merges fields, so a client cannot drop the key: the nearest it gets is an empty stamp
+        write_node(self.folder, "full", parent="q1", reviewed="2026-11-27T10:00:00")
+        self.age("full")
+        status, resp = self.put_like_the_app("full", reviewed="")
+        self.assertEqual((status, resp["fields"]["reviewed"]), (200, ""))
+        self.age("full")
+        status, _ = req(self.base, "PUT", "/api/nodes/full", {"mtime": self.get_node("full")["mtime"]})  # no change
+        self.assertEqual(status, 200)
+        self.assertEqual(self.log(), [])
+
+    def test_a_change_besides_the_reviewed_stamp_is_reported(self):
+        cases = (
+            {"confidence": "high"},  # what the Confidence field sends: a change of content
+            {"reviewed": "2026-11-27T10:00:00", "summary": "new summary"},  # what a full-form save sends
+            {"reviewed": "2026-11-27T10:00:00", "status": "chosen"},
+            {"reviewed": "2026-11-27T10:00:00", "title": "New title"},
+            {"reviewed": "2026-11-27T10:00:00", "mood": "calm"},  # an unknown key
+        )
+        for i, changes in enumerate(cases):
+            with self.subTest(changes=changes):
+                self.age("o1")
+                status, _ = self.put_like_the_app("o1", **changes)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(self.log()), i + 1)
+                self.assertEqual((self.log()[-1]["action"], self.log()[-1]["id"]), ("updated", "o1"))
+        for body in ({"details": "new details"}, {"notes": "new notes"}):
+            with self.subTest(body=body):
+                self.age("o1")
+                node = self.get_node("o1")
+                count = len(self.log())
+                status, _ = req(self.base, "PUT", "/api/nodes/o1", dict(
+                    body, mtime=node["mtime"], fields=dict(node["fields"], reviewed="2026-11-27T12:00:00")))
+                self.assertEqual(status, 200)
+                self.assertEqual(len(self.log()), count + 1)
+        self.assertEqual({e["id"] for e in pending_changes(self.folder)}, {"o1"})
+
+    def test_creating_an_idea_is_still_reported(self):
+        status, created = req(self.base, "POST", "/api/nodes", {"parent": "q1", "kind": "option", "title": "New one"})
+        self.assertEqual(status, 201)
+        self.assertEqual([(e["action"], e["id"]) for e in self.log()], [("created", created["id"])])
 
     def test_put_with_the_returned_mtime_succeeds_again(self):
         self.age("o1")
