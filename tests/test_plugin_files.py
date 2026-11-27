@@ -663,6 +663,86 @@ class HookToldRecordTests(FocusHookCase):
         self.assertLessEqual(path.stat().st_size, state.MAX_BYTES)
 
 
+class HookServeSeedTests(FocusHookCase):
+    """The normal first use: the session starts in a project without a brainstorm, Claude starts one and serves it."""
+
+    def cli(self, *argv, **env):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT)] + [str(a) for a in argv], cwd=str(self.cwd), capture_output=True, text=True,
+            timeout=60, env=merged_env(dict(self.env, **env)), stdin=subprocess.DEVNULL,
+        )
+
+    def test_the_first_focus_of_a_session_that_began_without_a_brainstorm_is_announced(self):
+        shutil.rmtree(str(self.cwd / "brainstorms"))
+        self.assert_silent(self.hook())  # prompt 1: there is no brainstorm folder, so no state is made
+        self.assertFalse(self.state.exists())
+        self.folder.mkdir(parents=True)  # Claude starts the brainstorm ...
+        write_node(self.folder, "root", parent="", kind="topic")
+        write_node(self.folder, "o1")
+        self.addCleanup(self.cli, "stop", "brainstorms/demo")  # whatever happens below, the server is stopped
+        served = self.cli("serve", "brainstorms/demo", "--no-browser", "--port", "0")  # ... and serves it
+        self.assertEqual(served.returncode, 0, served.stderr)
+        self.assertRegex(served.stdout, r"^http://127\.0\.0\.1:\d+/\n$")  # nothing but the URL
+        self.assertTrue(self.session_file(self.SID).is_file())  # the session now has its first_seen
+        record = json.loads(self.session_file(self.SID).read_text(encoding="utf-8"))
+        self.assertIsInstance(record["first_seen"], float)
+        self.assertEqual(record["told"], {})
+        self.set_focus("o1")  # ... and the user clicks "Set focus"
+        with self.in_process():
+            self.assertGreater(state.read_focus(self.folder)["set_at"], record["first_seen"])
+        self.assert_announced(self.hook(), "o1")  # prompt 2 tells Claude, once
+        self.assert_silent(self.hook())
+
+    def test_serving_again_leaves_the_session_as_the_hook_made_it(self):
+        self.assert_silent(self.hook())
+        self.addCleanup(self.cli, "stop", "brainstorms/demo")
+        raw = self.session_file(self.SID).read_bytes()
+        self.assertEqual(self.cli("serve", "brainstorms/demo", "--no-browser", "--port", "0").returncode, 0)
+        self.assertEqual(self.session_file(self.SID).read_bytes(), raw)
+        self.assertEqual(self.cli("serve", "brainstorms/demo", "--no-browser").returncode, 0)  # a reused server
+        self.assertEqual(self.session_file(self.SID).read_bytes(), raw)
+
+
+class HookBudgetEncodingTests(FocusHookCase):
+    """The 9,000 characters are counted as they are shown, on a stream that cannot show every character too."""
+
+    def test_the_budget_counts_what_an_ascii_stream_will_show(self):
+        folder = self.cwd / "notes" / ("é" * 60)  # printable, so the path is kept; an ASCII stream shows it as \xe9
+        try:
+            folder.mkdir(parents=True)
+        except (OSError, UnicodeError):
+            self.skipTest("this file system cannot make such a folder")
+        write_node(folder, "root", parent="", kind="topic")
+        write_node(folder, "o1")
+
+        def changes(encoding):
+            return subprocess.run(
+                [sys.executable, str(SCRIPT), "changes", str(folder)], cwd=str(self.cwd), capture_output=True,
+                timeout=60, env=merged_env(dict(self.env, PYTHONIOENCODING=encoding)), stdin=subprocess.DEVNULL,
+            )
+
+        self.assertEqual(changes("ascii").stdout, b"")  # the session's first run
+        self.age_session()
+        self.set_focus("o1", folder)
+        for i in range(40):
+            log_event(folder, "updated", "n%02d" % i)  # as text 3 KB; shown with escapes about 10 KB
+        shown = changes("ascii")
+        self.assertEqual((shown.returncode, shown.stderr), (0, b""))
+        out = shown.stdout.decode("ascii")  # nothing but ASCII was written
+        self.assertLessEqual(len(out), 9000)
+        self.assertEqual(out.count("ideamap: focus for"), 1)
+        self.assertNotIn("edits made", out)  # the report did not fit as it is shown: it is for a later prompt
+        self.assertIn("\\u2026and 1 more folders", out)
+        self.assertFalse((folder / SEEN_NAME).exists())
+        with self.in_process():
+            self.assertEqual(run_main(["focus-reset"]), (0, "", ""))
+        utf8 = changes("utf-8").stdout.decode("utf-8")  # the same on a stream that shows every character: it fits
+        self.assertEqual(utf8.count("ideamap: focus for"), 1)
+        self.assertEqual(utf8.count("- updated"), 40)
+        self.assertLessEqual(len(utf8), 9000)
+        self.assertTrue((folder / SEEN_NAME).is_file())
+
+
 class HookInjectionTests(unittest.TestCase):
     """The hook's stdout becomes Claude's context: a folder name from a cloned repo must not reach it."""
 

@@ -18,7 +18,7 @@ MAX_WARNINGS = 10  # warnings one command prints about skipped files; the others
 MAX_FOLDERS_REPORTED = 10  # folders named in one run of the hook; the others wait for the next prompts
 MAX_FOLDERS_READ = 40  # folders whose log is read in one run (reading costs time even when nothing is printed)
 MAX_RUN_CANDIDATES = 50000  # lines that look like entries that one run examines in all, over all folders
-MAX_OUTPUT_CHARS = 9000  # what one run prints in all: the focus lines, the change reports and the count line
+MAX_OUTPUT_CHARS = 9000  # what the change reports and the count line may bring one run to, after its focus lines
 MORE_FOLDERS_RESERVE = 40  # room kept for the ``\u2026and N more folders`` line when deciding whether a report fits
 
 
@@ -192,6 +192,29 @@ def cmd_focus_reset(args: argparse.Namespace) -> int:
     return 0
 
 
+def seed_session() -> None:
+    """Give this Claude session its ``first_seen`` if it has none yet (`cmd_serve` runs this). Never raises, silent.
+
+    The prompt hook only knows a session once it has looked at a brainstorm folder, and a session that began in
+    a project without one would then take the first focus the user sets for something that was there before it.
+    Serving a brainstorm means the user is using ideamap in this session, and has to come before any "Set focus",
+    so the session's record is made here: the state folder too, which is wanted now. What the session was told
+    stays as it is. Nothing happens without a usable session id (the shared record is the hook's business).
+    """
+    try:
+        from ideamap_lib import state
+
+        sid = state.session_id()
+        if sid is None:
+            return
+        record = state.read_session(sid)
+        if record["first_seen"] is None:  # 0 (a reset session) is a time, not "none"
+            record["first_seen"] = time.time()
+            state.write_session(sid, record)  # False for an unusable state: then there is nothing to do
+    except Exception:  # serving a brainstorm must never fail, or change what it prints, because of this
+        pass
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     from ideamap_lib import lifecycle  # imported here so `changes`, which runs on every prompt, starts fast
 
@@ -199,6 +222,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         url = lifecycle.serve(Path(args.folder), args.port, args.foreground, not args.no_browser)
     except (NoRootError, RuntimeError, OSError) as e:
         raise CliError(e) from None
+    seed_session()  # (not reached by a foreground server until it ends: the skill serves detached)
     print(url)
     return 0
 
@@ -314,7 +338,9 @@ class FocusNotice:
         """Record what was told, and the session's first prompt; prune old session files on that first record.
 
         Nothing is written when there is nothing new to record. A state that cannot be written is a state
-        without this feature: the same lines come again with the next prompt. Never raises.
+        without this feature: once the session has a ``first_seen`` the same lines come again with the next
+        prompt; if even the first write fails there is no ``first_seen`` and nothing is ever announced to the
+        session (bounded, and safe). Never raises.
         """
         if self._state is None or self._session is None:
             return
@@ -333,7 +359,11 @@ class FocusNotice:
 
 
 def announce_focus(folders: List[Path]) -> FocusNotice:
-    """The focus announcements for `folders` (at most `MAX_FOLDERS_READ` of them are looked at). Never raises.
+    """The focus announcements for `folders`. Never raises.
+
+    At most `MAX_FOLDERS_READ` or `state.MAX_TOLD` of the folders (the fewer) are looked at: a session's record
+    can then hold everything it was told (no endless re-announcing), and the lines (at most 24 of about 290
+    characters) stay well inside the budget, though they are never dropped for it.
 
     The focus is the user's, kept outside every project (`ideamap_lib.state`), so what it says about a folder
     is only trusted as far as its validation goes: an idea id that is a slug. The idea must exist as a regular
@@ -353,7 +383,7 @@ def announce_focus(folders: List[Path]) -> FocusNotice:
         sid = state.session_id()
         session = state.read_session(sid)  # once per run: it is the same record for every folder
         announced = []
-        for folder in folders[:MAX_FOLDERS_READ]:
+        for folder in folders[: min(MAX_FOLDERS_READ, state.MAX_TOLD)]:
             try:
                 focus = state.read_focus(folder)
                 if focus is None or not regular_file(folder / (focus["id"] + ".md")):

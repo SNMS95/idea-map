@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -1244,6 +1245,27 @@ class FocusBudgetTests(FocusChangesCase):
         for entries in reported.values():
             self.assertEqual(len(entries), 50)  # the per-folder cap of 50 is still there
 
+    def test_the_budget_boundary_is_exact_and_every_line_costs_its_line_end(self):
+        """A report that brings the total to exactly the budget (line ends and the count line's room included) is
+        printed; one character more and it is dropped."""
+        ids = ["%s%03d" % ("x" * 20, i) for i in range(10)]
+        report = len(format_changes(Path("brainstorms") / "aaa", [{"action": "updated", "id": i} for i in ids]))
+        for name in ("aaa", "bbb", "ccc"):
+            self.make_brainstorm(name, nodes=(), log=b"".join(entry_line(i) for i in ids))
+        exact = 2 * (report + 1) + ideamap.MORE_FOLDERS_RESERVE  # two reports with their line ends, and the room
+        for budget, shown, count in ((exact, ["aaa", "bbb"], 1), (exact - 1, ["aaa"], 2), (exact + report + 1, 3, 0)):
+            with self.subTest(budget=budget - exact):
+                with mock.patch.object(ideamap, "MAX_OUTPUT_CHARS", budget):
+                    out = self.run_changes()
+                self.assertLessEqual(len(out), budget)
+                found = [n.rsplit("/", 1)[1] for n in sections(out)]
+                self.assertEqual(found, shown if count else ["aaa", "bbb", "ccc"])
+                self.assertEqual(out.splitlines()[-1].endswith("more folders"), bool(count))
+                for name in ("aaa", "bbb", "ccc"):  # start over for the next case
+                    seen = self.root / "brainstorms" / name / SEEN_NAME
+                    if seen.exists():
+                        seen.unlink()
+
     def test_the_count_line_is_counted_into_the_budget_too(self):
         ids = ["%s%03d" % ("x" * 60, i) for i in range(25)]
         report = len(format_changes(Path("brainstorms") / "aaa", [{"action": "updated", "id": i} for i in ids]))
@@ -1314,6 +1336,30 @@ class FocusRecordingTests(FocusChangesCase):
         self.assertIn("- updated brainstorms/ok/n1.md", self.run_changes())
         self.assertIsNotNone(state.read_session(self.SID)["first_seen"])
 
+    def test_a_folder_told_again_becomes_the_newest_entry_and_the_oldest_other_one_goes(self):
+        first, second = self.make_brainstorm("kkk", nodes=("o1", "o2")), self.make_brainstorm("nnn")
+        self.start_session()
+        key, fresh = state.folder_key(first), state.folder_key(second)
+        others = [hashlib.sha256(b"other%d" % i).hexdigest() for i in range(state.MAX_TOLD - 1)]
+        full = dict([(key, "o1")] + [(k, "o1") for k in others])  # a full list, and this folder's entry is the oldest
+        record = state.read_session(self.SID)
+        record["told"] = full
+        self.assertTrue(state.write_session(self.SID, record))
+        self.assertEqual(list(state.read_session(self.SID)["told"])[0], key)
+        self.assertTrue(state.write_focus(first, "o2"))  # a change in the folder whose entry is the oldest
+        self.assertTrue(state.write_focus(second, "o1"))  # and one more folder, which pushes the list over its cap
+        out = self.run_changes()
+        self.assertEqual(
+            out, focus_line("brainstorms/kkk", "o2", " (was o1)") + "\n" + focus_line("brainstorms/nnn", "o1") + "\n"
+        )
+        told = state.read_session(self.SID)["told"]
+        self.assertEqual(len(told), state.MAX_TOLD)
+        self.assertIn(key, told)  # it was added last again: it survives the cut ...
+        self.assertEqual(told[key], "o2")
+        self.assertEqual(list(told)[-2:], [key, fresh])
+        self.assertNotIn(others[0], told)  # ... and the entry that was the second oldest is the one that went
+        self.assertEqual(list(told)[:-2], others[1:])
+
     def test_only_announced_folders_are_recorded_and_the_newest_is_last(self):
         first, second = self.make_brainstorm("aaa"), self.make_brainstorm("bbb")
         self.start_session()
@@ -1326,6 +1372,114 @@ class FocusRecordingTests(FocusChangesCase):
         self.assertTrue(state.write_focus(first, "o1"))
         self.assertIn("focus for", self.run_changes())
         self.assertEqual(list(state.read_session(self.SID)["told"]), [state.folder_key(second), state.folder_key(first)])
+
+
+class SeedSessionTests(FocusChangesCase):
+    """``serve`` gives a session that has none yet its ``first_seen``, so a focus set after it is news to that session."""
+
+    URL = "http://127.0.0.1:8765/"
+
+    def serve(self, folder=None):
+        """``ideamap.py serve`` with the server itself replaced by a fake that returns a URL."""
+        with mock.patch("ideamap_lib.lifecycle.serve", return_value=self.URL):
+            return run_main(["serve", str(folder or self.root / "brainstorms" / "ok"), "--no-browser"])
+
+    def session_file(self, sid=None):
+        return self.state_dir / "sessions" / (hashlib.sha256((sid or "nosession").encode("utf-8")).hexdigest() + ".json")
+
+    def test_serve_makes_the_state_and_the_first_seen_and_still_prints_only_the_url(self):
+        self.assertFalse(self.state_dir.exists())
+        before = time.time()
+        self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
+        record = state.read_session(self.SID)
+        self.assertIsNotNone(record["first_seen"])
+        self.assertTrue(before <= record["first_seen"] <= time.time())
+        self.assertEqual(record["told"], {})
+
+    def test_a_session_that_has_a_first_seen_is_left_alone(self):
+        folder = self.make_brainstorm("ok")
+        for first_seen in (123.5, 0.0):  # an old session, and one that was reset (0 is not "none")
+            with self.subTest(first_seen=first_seen):
+                told = {state.folder_key(folder): "o1"}
+                self.assertTrue(state.write_session(self.SID, {"first_seen": first_seen, "told": told}))
+                raw = self.session_file(self.SID).read_bytes()
+                self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
+                self.assertEqual(self.session_file(self.SID).read_bytes(), raw)
+                self.assertEqual(state.read_session(self.SID), {"first_seen": first_seen, "told": told})
+
+    def test_what_the_session_was_told_is_kept(self):
+        folder = self.make_brainstorm("ok")
+        told = {state.folder_key(folder): "o1"}
+        self.assertTrue(state.write_session(self.SID, {"first_seen": None, "told": told}))
+        self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
+        record = state.read_session(self.SID)
+        self.assertIsNotNone(record["first_seen"])
+        self.assertEqual(record["told"], told)
+
+    def test_without_a_usable_session_id_nothing_is_written(self):
+        for sid in (None, "", "../x", "a" * 101, "has space"):
+            with self.subTest(session_id=sid):
+                with mock.patch.dict(os.environ):
+                    os.environ.pop("CLAUDE_CODE_SESSION_ID")
+                    if sid is not None:
+                        os.environ["CLAUDE_CODE_SESSION_ID"] = sid
+                    self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
+                self.assertFalse(self.state_dir.exists())  # not even the shared record
+
+    def test_unavailable_state_changes_neither_the_output_nor_the_exit_code(self):
+        self.state_dir.parent.mkdir(exist_ok=True)
+        self.state_dir.write_bytes(b"not a folder")
+        self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
+        self.assertEqual(self.state_dir.read_bytes(), b"not a folder")
+        self.state_dir.unlink()
+        symlink_or_skip(self.root / "nowhere", self.state_dir)
+        self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
+        self.assertFalse((self.root / "nowhere").exists())
+        self.state_dir.unlink()
+        for name in ("session_id", "read_session", "write_session"):
+            with self.subTest(failing=name), mock.patch.object(state, name, side_effect=RuntimeError("anything")):
+                self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
+
+    def test_seed_session_is_quiet_and_never_raises(self):
+        with mock.patch.object(state, "read_session", side_effect=OSError("anything")):
+            self.assertIsNone(ideamap.seed_session())
+        self.assertIsNone(ideamap.seed_session())
+        self.assertIsNotNone(state.read_session(self.SID)["first_seen"])
+
+    def test_a_serve_that_fails_seeds_nothing(self):
+        with mock.patch("ideamap_lib.lifecycle.serve", side_effect=RuntimeError("port 1 is already in use")):
+            code, out, err = run_main(["serve", str(self.root / "brainstorms" / "ok"), "--no-browser"])
+        self.assertEqual((code, out, err), (2, "", "error: port 1 is already in use\n"))
+        self.assertEqual(run_main(["serve", str(self.root / "nowhere"), "--no-browser"])[0], 2)  # no root.md
+        self.assertFalse(self.state_dir.exists())
+
+
+class FocusLookupCapTests(FocusChangesCase):
+    """Focus is looked at for at most as many folders as a session's record can remember."""
+
+    def test_forty_focused_folders_print_at_most_24_lines_and_are_not_announced_again_and_again(self):
+        folders, old, new = [], "a" * 64, "b" * 64  # folder names and idea ids of the longest kind
+        for i in range(40):
+            folders.append(self.make_brainstorm(("f%02d" % i).ljust(64, "x"), nodes=(old, new)))
+        self.start_session()
+        for folder in folders:
+            self.assertTrue(state.write_focus(folder, old))
+        first = self.run_changes()
+        self.assertEqual(first.count("\n"), state.MAX_TOLD)  # not 40 lines
+        self.assertEqual(
+            first.splitlines(), [focus_line("brainstorms/" + f.name, old) for f in folders[: state.MAX_TOLD]]
+        )
+        self.assertEqual(len(state.read_session(self.SID)["told"]), state.MAX_TOLD)  # all of them fit in the record
+        for folder in folders:  # a change everywhere: the longest lines there are, with "(was ...)"
+            self.assertTrue(state.write_focus(folder, new))
+        second = self.run_changes()
+        self.assertLessEqual(len(second), 9000)
+        self.assertEqual(
+            second.splitlines(),
+            [focus_line("brainstorms/" + f.name, new, " (was %s)" % old) for f in folders[: state.MAX_TOLD]],
+        )
+        for _ in range(3):  # and then nothing: the cap does not push the first 24 out again
+            self.assertEqual(self.run_changes(), "")
 
 
 class FocusNeverFailsTests(FocusChangesCase):
