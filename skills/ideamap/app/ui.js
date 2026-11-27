@@ -1661,7 +1661,10 @@
     rvDom.count = header.append("button").attr("type", "button").attr("id", "review-count")
       .attr("aria-expanded", "false").attr("aria-controls", "review-queue")
       .attr("title", "Ideas to review and decisions still pending")
-      .text("Review (0)").on("click", function () { toggleReviewQueue(!rv.open); }).node();
+      .text("Review (0)").on("click", function () { toggleReviewQueue(!rv.open, true); })
+      .on("keydown", function (event) {
+        if (event.key === "Escape" && rv.open) toggleReviewQueue(false, true);
+      }).node();
   }
 
   function buildReviewQueue(wrap) {
@@ -1677,19 +1680,25 @@
     rvDom.empty = panel.appendChild(h("p", { class: "review-empty", hidden: "" }, "Nothing to review"));
     rvDom.all.addEventListener("click", markAllReviewed);
     panel.addEventListener("keydown", function (event) {
-      if (event.key === "Escape") {
-        toggleReviewQueue(false);
-        rvDom.count.focus();
-      }
+      if (event.key === "Escape") toggleReviewQueue(false, true);
     });
   }
 
-  function toggleReviewQueue(open) {
+  /**
+   * Show or hide the queue. With `moveFocus` (the user opened or closed it): opening puts the keyboard
+   * focus on its first entry (or on the panel when it is empty), closing puts it back on "Review (n)".
+   * Only the queue and that button take the focus, so an editor field it leaves is blurred (and saved)
+   * as by any click, before anything else happens.
+   */
+  function toggleReviewQueue(open, moveFocus) {
     rv.open = open;
     rvDom.panel.hidden = !open;
     rvDom.count.setAttribute("aria-expanded", open ? "true" : "false");
     rv.listKey = null; // rebuilt when shown
     updateReviewUi();
+    if (!moveFocus) return;
+    if (open) (rvDom.list.querySelector("button") || rvDom.panel).focus();
+    else rvDom.count.focus();
   }
 
   /** The queue's entries: pending decisions, then ideas to review, each in map order. */

@@ -279,10 +279,15 @@
   var REVIEW_TOLERANCE_MS = 5000; // a save writes `reviewed` (whole seconds) just before the file's mtime
   var STAMP_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$/;
 
-  /** The local time of a "YYYY-MM-DDTHH:MM:SS" stamp in ms, or NaN for anything else (a day that does not exist too). */
+  var STAMP_YEARS = [1970, 9998]; // as card.py: datetime.timestamp() works for these years in every time zone
+
+  /**
+   * The local time of a "YYYY-MM-DDTHH:MM:SS" stamp in ms, or NaN for anything else: a day that does not
+   * exist, or a year outside 1970..9998.
+   */
   function reviewStampMs(value) {
     var m = typeof value === "string" ? STAMP_RE.exec(value) : null;
-    if (!m || Number(m[1]) < 1) return NaN;
+    if (!m || Number(m[1]) < STAMP_YEARS[0] || Number(m[1]) > STAMP_YEARS[1]) return NaN;
     var ms = Date.parse(value); // a date-time without an offset is local time
     var d = new Date(ms);
     if (!isFinite(ms) || d.getFullYear() !== Number(m[1]) || d.getMonth() + 1 !== Number(m[2]) || d.getDate() !== Number(m[3])) {

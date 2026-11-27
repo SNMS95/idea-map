@@ -30,6 +30,7 @@ CONFIDENCES = ("low", "medium", "high")  # the values of the optional `confidenc
 REVIEW_TOLERANCE = 5.0  # seconds: a save writes `reviewed` (whole seconds) just before the file's mtime
 _STAMP_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\Z")
 _STAMP_FORMAT = "%Y-%m-%dT%H:%M:%S"
+STAMP_YEARS = (1970, 9998)  # the years a `reviewed` or `created` stamp may have (inclusive)
 
 DEFAULT_BUDGET = 6000  # characters in a whole card, frame lines included
 DETAILS_LIMIT = 1500
@@ -346,8 +347,12 @@ def render_card(
 
 
 def _stamp_seconds(value: str) -> Optional[float]:
-    """The epoch seconds of a local ``YYYY-MM-DDTHH:MM:SS`` stamp, or None for anything else."""
-    if not _STAMP_RE.match(value):
+    """The epoch seconds of a local ``YYYY-MM-DDTHH:MM:SS`` stamp, or None for anything else.
+
+    Only the years `STAMP_YEARS` count (as in model.js): outside them ``datetime.timestamp()`` fails in some
+    time zones (year 1, or 9999 east of UTC), and the browser would read the stamp when lint does not.
+    """
+    if not _STAMP_RE.match(value) or not STAMP_YEARS[0] <= int(value[:4]) <= STAMP_YEARS[1]:
         return None
     try:
         return datetime.strptime(value, _STAMP_FORMAT).timestamp()

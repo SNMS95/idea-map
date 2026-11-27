@@ -547,6 +547,27 @@ test("needsReview: an mtime that is not a positive finite number means standalon
   assert.equal(M.needsReview(counter, root, Date.now()), false);
 });
 
+test("needsReview: only a number mtime is a file time; anything else never makes an idea stale (rule a)", () => {
+  const root = { id: "root", fields: { reviewed: REF } };
+  const far = 99999999999; // year 5138: far later than any review here
+  const staleIdea = (mtime) => ({ id: "n", fields: { reviewed: REF, created: "2026-11-26T09:00:00" }, mtime });
+  assert.equal(M.needsReview(staleIdea(far), root, 0), true); // the control: a number is read
+  for (const mtime of [String(far), [far], new Number(far), { valueOf: () => far }, true, undefined, null, NaN, Infinity]) {
+    assert.equal(M.needsReview(staleIdea(mtime), root, 0), false, String(mtime));
+    assert.equal(M.needsReview(staleIdea(mtime), null, 0), false, String(mtime));
+  }
+});
+
+test("needsReview: an mtime of 0 or below is no file time, even where 1970-01-01 local is before the epoch", () => {
+  // East of UTC a 1970-01-01T00:00:00 stamp is a negative epoch time, so only the mtime > 0 guard keeps a
+  // zero or negative mtime from counting as a change. Run in a fixed zone, whatever this machine's is.
+  const script = "const M = require(" + JSON.stringify(path.join(__dirname, "..", "..", "skills", "ideamap", "app", "model.js")) +
+    "); const n = (mtime) => ({ id: 'n', fields: { reviewed: '1970-01-01T00:00:00' }, mtime });" +
+    "console.log(JSON.stringify([0, -1, -1e-9, 1].map((t) => M.needsReview(n(t), null, 0))));";
+  const out = execFileSync(process.execPath, ["-e", script], { encoding: "utf8", env: Object.assign({}, process.env, { TZ: "Asia/Kolkata" }) });
+  assert.deepEqual(JSON.parse(out), [false, false, false, true]); // 1 s after the epoch is 5.5 h after that stamp
+});
+
 test("needsReview tolerates odd nodes and roots", () => {
   const root = { id: "root", fields: { reviewed: REF } };
   for (const odd of [null, undefined, 5, "n", {}, { fields: null }, { fields: 5 }, { id: "n" },
@@ -567,10 +588,14 @@ test("needsReview tolerates odd nodes and roots", () => {
 
 test("reviewStampMs reads only local YYYY-MM-DDTHH:MM:SS", () => {
   assert.equal(M.reviewStampMs(REF), new Date(2026, 10, 26, 10, 0, 0).getTime());
-  for (const bad of ["", "2026-11-26", "2026-02-29T00:00:00", "2026-11-26T10:00:00Z", null, 5, undefined]) {
+  for (const bad of ["", "2026-11-26", "2026-02-29T00:00:00", "2026-11-26T10:00:00Z", null, 5, undefined,
+    "1969-12-31T23:59:59", "0001-01-01T00:00:00", "9999-01-01T00:00:00", "9999-12-31T23:59:59"]) {
     assert.ok(Number.isNaN(M.reviewStampMs(bad)), JSON.stringify(bad));
   }
   assert.equal(M.reviewStampMs("2028-02-29T00:00:00"), new Date(2028, 1, 29).getTime()); // a leap day is fine
+  // the valid years are 1970..9998, as in card.py (where datetime.timestamp() is defined everywhere)
+  assert.equal(M.reviewStampMs("1970-01-01T00:00:00"), new Date(1970, 0, 1).getTime());
+  assert.equal(M.reviewStampMs("9998-12-31T23:59:59"), new Date(9998, 11, 31, 23, 59, 59).getTime());
 });
 
 function q(id, parent = "root", extra = {}) {

@@ -285,6 +285,120 @@
     "expect": true
   },
   {
+    "name": "own reviewed clears a new idea (standalone)",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:05",
+    "created": "2026-11-26T10:00:01",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "own reviewed clears a new idea (server, fresh file time)",
+    "is_root": false,
+    "reviewed": "2026-11-26T10:00:05",
+    "created": "2026-11-26T10:00:01",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": {
+      "at": "2026-11-26T10:00:05",
+      "plus": 2
+    },
+    "expect": false
+  },
+  {
+    "name": "own reviewed in 1969: invalid, never flagged",
+    "is_root": false,
+    "reviewed": "1969-12-31T23:59:59",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 3600
+    },
+    "expect": false
+  },
+  {
+    "name": "own reviewed at 1970-01-01T00:00:00: valid, changed later",
+    "is_root": false,
+    "reviewed": "1970-01-01T00:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 0
+    },
+    "expect": true
+  },
+  {
+    "name": "own reviewed in year 1: invalid, never flagged",
+    "is_root": false,
+    "reviewed": "0001-01-01T00:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "2026-11-26T10:00:00",
+      "plus": 0
+    },
+    "expect": false
+  },
+  {
+    "name": "own reviewed in 9999: invalid, never flagged",
+    "is_root": false,
+    "reviewed": "9999-01-01T00:00:00",
+    "created": "2026-11-26T09:00:00",
+    "root_reviewed": null,
+    "mtime": {
+      "at": "9999-01-01T00:00:00",
+      "plus": 60
+    },
+    "expect": false
+  },
+  {
+    "name": "root reviewed at 1970-01-01T00:00:00: a valid baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T10:00:00",
+    "root_reviewed": "1970-01-01T00:00:00",
+    "mtime": null,
+    "expect": true
+  },
+  {
+    "name": "root reviewed in 1969: no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "2026-11-26T10:00:00",
+    "root_reviewed": "1969-12-31T23:59:59",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "root reviewed in 9999: no baseline",
+    "is_root": false,
+    "reviewed": null,
+    "created": "9999-06-01T00:00:00",
+    "root_reviewed": "9999-01-01T00:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
+    "name": "created at 9998-12-31T23:59:59: valid, new",
+    "is_root": false,
+    "reviewed": null,
+    "created": "9998-12-31T23:59:59",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": null,
+    "expect": true
+  },
+  {
+    "name": "created in 9999: invalid, not new",
+    "is_root": false,
+    "reviewed": null,
+    "created": "9999-01-01T00:00:00",
+    "root_reviewed": "2026-11-26T10:00:00",
+    "mtime": null,
+    "expect": false
+  },
+  {
     "name": "the root: changed after its own reviewed",
     "is_root": true,
     "reviewed": "2026-11-26T10:00:00",

@@ -771,6 +771,28 @@ class ReviewTests(unittest.TestCase):
             self.assertIs(card.needs_review(node, None), False, mtime)
         self.assertIs(card.needs_review(make("n", created="2026-11-26T11:00:00"), None), False)
 
+    @unittest.skipIf(os.name == "nt", "the TZ variable sets the local zone on POSIX only")
+    def test_an_mtime_of_zero_or_below_is_no_file_time_even_east_of_utc(self):
+        # East of UTC a 1970-01-01T00:00:00 stamp is a negative epoch time: only the mtime > 0 guard keeps a
+        # zero or negative mtime from counting as a change. Run in a fixed zone, whatever this machine's is.
+        app = str(Path(card.__file__).resolve().parent.parent)
+        script = (
+            "import json, sys; sys.path.insert(0, %r)\n"
+            "from ideamap_lib.card import needs_review\n"
+            "from ideamap_lib.nodes import Node\n"
+            "n = lambda t: Node('n', {'reviewed': '1970-01-01T00:00:00'}, mtime=t)\n"
+            "print(json.dumps([needs_review(n(t), None) for t in (0.0, -1.0, -1e-9, 1.0)]))\n" % app
+        )
+        env = dict(os.environ, TZ="Asia/Kolkata")
+        out = subprocess.run([sys.executable, "-I", "-c", script], env=env, capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), [False, False, False, True])  # 1 s after the epoch is 5.5 h after that stamp
+
+    def test_stamps_are_valid_only_for_the_years_1970_to_9998(self):
+        self.assertEqual(card._stamp_seconds("1970-01-01T00:00:00"), local_seconds("1970-01-01T00:00:00"))
+        self.assertIsNotNone(card._stamp_seconds("9998-12-31T23:59:59"))
+        for bad in ("1969-12-31T23:59:59", "0001-01-01T00:00:00", "9999-01-01T00:00:00", "9999-12-31T23:59:59"):
+            self.assertIsNone(card._stamp_seconds(bad), bad)
+
     def write_reviewed(self, folder: Path, node_id: str, reviewed: Optional[str], offset: Optional[float], **kw: str) -> None:
         extra = dict(kw)
         if reviewed is not None:
