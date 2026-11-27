@@ -9,9 +9,10 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit
 
+from ideamap_lib import state
 from ideamap_lib.nodes import NoRootError
-from ideamap_lib.server import create_server
-from tests.helpers import make_basic, req, req_raw, serving
+from ideamap_lib.server import create_server, project_dir
+from tests.helpers import make_basic, req, req_raw, serving, symlink_or_skip
 
 
 def get_without_host(base: str, path: str) -> int:
@@ -271,6 +272,148 @@ class ServerReadTests(unittest.TestCase):
             req(base, "GET", "/nope")
             req(base, "GET", "/", headers={"Host": "evil.example"})
         self.assertEqual(err.getvalue(), "")
+
+
+class NodesFocusAndProjectTests(unittest.TestCase):
+    """The two keys `GET /api/nodes` gained besides the nodes: `focus` and `project`."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))  # what the server resolves the folder to
+        patcher = mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(self.root / "state")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def brainstorm(self, *parts: str) -> Path:
+        folder = self.root.joinpath(*parts)
+        folder.mkdir(parents=True)
+        return make_basic(folder)
+
+    def listing(self, folder: Path) -> dict:
+        with serving(folder) as base:
+            status, body = req(base, "GET", "/api/nodes")
+        self.assertEqual(status, 200)
+        return body
+
+    def test_the_response_has_exactly_the_old_keys_and_the_two_new_ones(self):
+        body = self.listing(self.brainstorm("my-brainstorm"))
+        self.assertEqual(sorted(body), ["focus", "nodes", "project", "slug", "warnings"])
+        self.assertEqual((body["focus"], body["project"]), (None, None))
+
+    def test_project_is_the_grandparent_only_for_brainstorms_slug_folders(self):
+        for parts, expected in (  # each case has a project folder of its own: they are made one after the other
+            (("p1", "brainstorms", "demo"), self.root / "p1"),
+            (("brainstorms", "demo-2"), self.root),
+            (("a b", "brainstorms", "x"), self.root / "a b"),  # spaces and the like are fine: it is only shown
+            (("p4", "brainstorms"), None),  # the folder is "brainstorms" itself
+            (("p5", "stuff", "demo"), None),  # not under brainstorms
+            (("p6", "Brainstorms", "demo"), None),
+            (("p7", "brainstorms", "My Ideas"), None),  # not a slug
+            (("p8", "brainstorms", "Demo"), None),
+            (("p9", "brainstorms", "demo", "deeper"), None),  # brainstorms is the grandparent, not the parent
+            (("loose-brainstorm",), None),
+        ):
+            with self.subTest(parts=parts):
+                body = self.listing(self.brainstorm(*parts))
+                self.assertEqual(body["project"], None if expected is None else str(expected))
+
+    def test_the_project_follows_the_real_folder_not_the_spelling(self):
+        real = self.brainstorm("proj", "brainstorms", "demo")
+        link = self.root / "shortcut"
+        symlink_or_skip(real, link)
+        self.assertEqual(self.listing(link)["project"], str(self.root / "proj"))
+        elsewhere = self.brainstorm("elsewhere", "somewhere")  # a folder in a project that is only linked to
+        symlink_or_skip(elsewhere, self.root / "proj" / "brainstorms" / "linked")
+        self.assertIsNone(self.listing(self.root / "proj" / "brainstorms" / "linked")["project"])
+
+    def test_a_project_path_that_is_not_one_plain_line_gives_null(self):
+        try:
+            folder = self.brainstorm("pro\nject", "brainstorms", "demo")
+        except (OSError, ValueError):
+            raise unittest.SkipTest("this filesystem has no file names with a line break")
+        self.assertIsNone(self.listing(folder)["project"])
+
+    def test_focus_is_the_stored_id_while_its_node_exists(self):
+        folder = self.brainstorm("my-brainstorm")
+        self.assertTrue(state.write_focus(folder, "o2"))
+        self.assertEqual(self.listing(folder)["focus"], "o2")
+        self.assertTrue(state.write_focus(folder, "gone"))  # no such node
+        self.assertIsNone(self.listing(folder)["focus"])
+
+    def test_get_nodes_reads_the_focus_once_and_never_writes_it(self):
+        folder = self.brainstorm("my-brainstorm")
+        self.assertTrue(state.write_focus(folder, "o2"))
+        with serving(folder) as base, \
+                mock.patch.object(state, "read_focus", wraps=state.read_focus) as read, \
+                mock.patch.object(state, "write_focus") as write, \
+                mock.patch.object(state, "clear_focus") as clear:
+            for _ in range(3):
+                self.assertEqual(req(base, "GET", "/api/nodes")[1]["focus"], "o2")
+        self.assertEqual(read.call_count, 3)
+        write.assert_not_called()
+        clear.assert_not_called()
+
+    def test_unusable_state_means_no_focus_not_an_error(self):
+        folder = self.brainstorm("my-brainstorm")
+        plain = self.root / "plain-file"
+        plain.write_bytes(b"x")
+        with mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(plain)}):
+            body = self.listing(folder)
+        self.assertEqual((body["focus"], len(body["nodes"])), (None, 4))
+
+
+class ProjectDirTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+
+    def folder(self, *parts: str) -> Path:
+        folder = self.root.joinpath(*parts)
+        folder.mkdir(parents=True)
+        return folder
+
+    def test_the_grandparent_of_a_brainstorms_slug_folder(self):
+        self.assertEqual(project_dir(self.folder("proj", "brainstorms", "demo")), str(self.root / "proj"))
+        self.assertEqual(project_dir(self.folder("a-b_c", "brainstorms", "x-1")), str(self.root / "a-b_c"))
+        self.assertEqual(project_dir(self.folder("brainstorms", "brainstorms")), str(self.root))  # a brainstorm named so
+
+    def test_none_everywhere_else(self):
+        for parts in (("proj", "brainstorms"), ("proj", "ideas", "demo"), ("proj", "brainstorms", "My Ideas"),
+                      ("proj", "brainstorms", "Demo"), ("proj", "brainstorms", "caf\u00e9"), ("demo",),
+                      ("proj", "brainstorms", "demo", "x")):
+            with self.subTest(parts=parts):
+                self.assertIsNone(project_dir(self.folder(*parts)))
+
+    def test_relative_spellings_and_symlinks_are_resolved_first(self):
+        folder = self.folder("proj", "brainstorms", "demo")
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(str(folder))
+        for given in (".", "..%s%s" % (os.sep, "demo"), Path(".")):
+            self.assertEqual(project_dir(given), str(self.root / "proj"), given)
+        link = self.root / "link"
+        symlink_or_skip(folder, link)
+        self.assertEqual(project_dir(link), str(self.root / "proj"))
+        self.assertEqual(project_dir(str(folder)), str(self.root / "proj"))  # a str is as good as a Path
+
+    def test_a_path_with_characters_that_are_not_printable_gives_none(self):
+        # a fake realpath, so that the test does not depend on what the filesystem lets a file be called
+        for bad in ("\n", "\r", "\t", "\x1b", "\x7f", "\u0085", "\u2028", "\u2029", "\u202e", "\u200b",
+                    "\udcff"):
+            with self.subTest(char=bad):
+                fake = os.sep.join(["", "tmp", "pro%sject" % bad, "brainstorms", "demo"])
+                with mock.patch("os.path.realpath", return_value=fake):
+                    self.assertIsNone(project_dir(Path("ignored")))
+        fine = os.sep.join(["", "tmp", "pro ject", "brainstorms", "demo"])
+        with mock.patch("os.path.realpath", return_value=fine):
+            self.assertEqual(project_dir(Path("ignored")), os.sep.join(["", "tmp", "pro ject"]))
+
+    def test_a_folder_that_cannot_be_resolved_gives_none(self):
+        for error in (OSError("boom"), ValueError("embedded null byte")):
+            with mock.patch("os.path.realpath", side_effect=error):
+                self.assertIsNone(project_dir(Path("x")))
 
 
 class CreateServerTests(unittest.TestCase):

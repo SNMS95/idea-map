@@ -15,9 +15,10 @@ from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import urlsplit
 
-from ideamap_lib import safeio
-from ideamap_lib.activity import log_event
+from ideamap_lib import safeio, state
+from ideamap_lib.activity import log_event, printable_path
 from ideamap_lib.nodes import (
+    BRAINSTORMS_DIR,
     KINDS,
     NOTES_HEADING,
     ROOT_ID,
@@ -48,7 +49,10 @@ CONTENT_TYPES = {
 }
 NODES_PATH = "/api/nodes"
 NODE_PREFIX = "/api/nodes/"
+FOCUS_PATH = "/api/focus"
 ALLOW = "GET, PUT, POST, DELETE"
+FOCUS_ALLOW = "PUT, DELETE"
+FOCUS_UNAVAILABLE = "cannot store the focus (state folder unavailable)"
 MAX_BODY = 1024 * 1024
 CREATABLE_KINDS = ("question", "option")
 ENUMS = {"status": STATUSES, "kind": KINDS}
@@ -70,6 +74,26 @@ class IdeamapServer(ThreadingHTTPServer):
 
     def handle_error(self, request: object, client_address: object) -> None:
         pass  # a dying connection must not dump a traceback on the terminal that started the server
+
+
+def project_dir(folder: Path) -> Optional[str]:
+    """The project that holds the brainstorm in `folder`, or None.
+
+    That is the real path's grandparent, and only for ``<project>/brainstorms/<slug>``: the parent folder
+    is named ``brainstorms``, the folder's name is a slug, and both paths are one plain line of text
+    (the browser puts the project path into a command for the user to run, so nothing odd may get through).
+    """
+    try:
+        real = os.path.realpath(str(folder))
+    except (OSError, ValueError):
+        return None
+    parent = os.path.dirname(real)
+    project = os.path.dirname(parent)
+    if os.path.basename(parent) != BRAINSTORMS_DIR.name or not SLUG_RE.match(os.path.basename(real)):
+        return None
+    if any(printable_path(Path(path)) != path for path in (real, project)):
+        return None
+    return project
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -117,7 +141,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": "internal error"})
 
     def _route(self, method: str, path: str) -> None:
-        if method == "GET":
+        if path == FOCUS_PATH:
+            self._route_focus(method)
+        elif method == "GET":
             if path == NODES_PATH:
                 self._get_nodes()
             else:
@@ -129,7 +155,19 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "DELETE" and path.startswith(NODE_PREFIX):
             self._delete_node(path[len(NODE_PREFIX):])
         else:
-            self._send_json(405, {"error": "method not allowed"}, {"Allow": ALLOW})
+            self._method_not_allowed(ALLOW)
+
+    def _route_focus(self, method: str) -> None:
+        """`/api/focus` takes PUT and DELETE only (GET would otherwise fall through to the static files)."""
+        if method == "PUT":
+            self._put_focus()
+        elif method == "DELETE":
+            self._delete_focus()
+        else:
+            self._method_not_allowed(FOCUS_ALLOW)
+
+    def _method_not_allowed(self, allow: str) -> None:
+        self._send_json(405, {"error": "method not allowed"}, {"Allow": allow})
 
     # -- guards --
 
@@ -155,9 +193,17 @@ class Handler(BaseHTTPRequestHandler):
         folder = self.server.folder
         nodes, warnings = load_folder(folder)
         slug = Path(os.path.abspath(str(folder))).name  # `serve .` has the folder name "": use the directory's own
+        focus = state.read_focus(folder)  # the one read of the state this poll makes
+        focused = focus["id"] if focus is not None and focus["id"] in {n.id for n in nodes} else None
         self._send_json(
             200,
-            {"slug": slug, "nodes": [n.to_json() for n in nodes], "warnings": warnings},
+            {
+                "slug": slug,
+                "nodes": [n.to_json() for n in nodes],
+                "warnings": warnings,
+                "focus": focused,
+                "project": project_dir(folder),
+            },
             {"Cache-Control": "no-store"},
         )
 
@@ -236,11 +282,42 @@ class Handler(BaseHTTPRequestHandler):
             ids = [node_id] + descendants(build_tree(nodes), node_id)
             for victim in reversed(ids):  # children first: an interrupted delete leaves no orphans
                 (folder / (victim + ".md")).unlink(missing_ok=True)
+            focus = state.read_focus(folder)
+            if focus is not None and focus["id"] in ids:
+                state.clear_focus(folder)  # best effort: the delete is done, and GET ignores a focus without a node
             for victim in ids:
                 log_event(folder, "deleted", victim)
         self._send_json(200, {"deleted": ids})
 
+    def _put_focus(self) -> None:
+        """Set the focus to the idea ``id``. It lives in the user's state folder, not in the brainstorm."""
+        node_id = self._focus_id(self._read_json_object())
+        folder = self.server.folder
+        with self.server.write_lock:
+            nodes, _ = load_folder(folder)
+            if node_id not in {n.id for n in nodes}:
+                raise ApiError(404, "no such idea: " + node_id)
+            if not state.write_focus(folder, node_id):
+                raise ApiError(503, FOCUS_UNAVAILABLE)
+        self._send_json(200, {"focus": node_id})
+
+    def _delete_focus(self) -> None:
+        """Clear the focus; fine when there is none."""
+        with self.server.write_lock:
+            if not state.clear_focus(self.server.folder):
+                raise ApiError(503, FOCUS_UNAVAILABLE)
+        self._send_json(200, {"focus": None})
+
     # -- helpers for the write handlers --
+
+    @classmethod
+    def _focus_id(cls, body: dict) -> str:
+        """The ``id`` of a focus request; 400 unless it is a slug of at most `state.MAX_ID_LEN` characters."""
+        node_id = body.get("id")
+        if not isinstance(node_id, str) or len(node_id) > state.MAX_ID_LEN:
+            raise ApiError(400, "invalid id (a string of a-z, 0-9 and '-', at most %d characters)" % state.MAX_ID_LEN)
+        cls._check_id(node_id)
+        return node_id
 
     @staticmethod
     def _check_id(node_id: str) -> None:

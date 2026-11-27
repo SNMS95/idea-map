@@ -10,8 +10,10 @@ from typing import Any, Dict, List
 from unittest import mock
 from urllib.parse import urlsplit
 
+from ideamap_lib import state
 from ideamap_lib.activity import log_event
-from tests.helpers import make_basic, req, serving, symlink_or_skip, write_node
+from ideamap_lib.server import MAX_BODY, create_server
+from tests.helpers import make_basic, req, req_raw, serving, symlink_or_skip, write_node
 
 HAND_WRITTEN = """\
 ---
@@ -616,6 +618,381 @@ class PlantedTempFileTests(WriteApiTestCase):
                     mode = stat.S_IMODE(self.path(node_id).stat().st_mode)
                     self.assertEqual(mode, expected, node_id)
                     self.assertEqual(mode & 0o002, 0)  # never world-writable, never forced to 0600
+
+
+STATE_ERROR = "cannot store the focus (state folder unavailable)"
+FOREIGN = (
+    ("Host", "evil.example"),
+    ("Origin", "http://evil.example"),
+    ("Origin", "null"),
+    ("Origin", "http://127.0.0.1:1"),
+)
+
+
+class FocusApiTestCase(WriteApiTestCase):
+    """A brainstorm served with a state folder of its own, patched in before the server starts."""
+
+    def setUp(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.state = Path(outside.name) / "state"  # nothing makes it until a focus is stored
+        patcher = mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(self.state)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+    def put_focus(self, node_id: str):
+        return req(self.base, "PUT", "/api/focus", {"id": node_id})
+
+    def reported(self):
+        """The focus GET /api/nodes reports."""
+        status, body = req(self.base, "GET", "/api/nodes")
+        self.assertEqual(status, 200)
+        return body["focus"]
+
+    def stored(self):
+        """The focus id in the state folder, whether or not its node exists (None if none)."""
+        found = state.read_focus(self.folder)
+        return None if found is None else found["id"]
+
+
+class FocusPutTests(FocusApiTestCase):
+    def test_put_focus_sets_it_and_get_nodes_reports_it(self):
+        self.assertEqual(self.put_focus("o1"), (200, {"focus": "o1"}))
+        self.assertEqual((self.reported(), self.stored()), ("o1", "o1"))
+        self.assertEqual(self.put_focus("q1"), (200, {"focus": "q1"}))  # a new focus replaces the old one
+        self.assertEqual((self.reported(), self.stored()), ("q1", "q1"))
+        self.assertEqual(self.put_focus("root"), (200, {"focus": "root"}))
+        self.assertEqual(self.reported(), "root")
+        self.assertEqual(self.put_focus("q1"), (200, {"focus": "q1"}))  # the same one again is fine
+        self.assertEqual(req(self.base, "PUT", "/api/focus?x=1", {"id": "o2"}), (200, {"focus": "o2"}))
+        self.assertEqual(self.reported(), "o2")
+
+    def test_the_focus_is_state_on_the_machine_not_part_of_the_brainstorm(self):
+        self.put_focus("o1")
+        self.assertEqual(self.md_files(), ["o1.md", "o2.md", "q1.md", "root.md"])
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), self.md_files())  # no file, no log line
+        self.assertEqual(self.log(), [])
+        self.assertEqual(len(list((self.state / "focus").iterdir())), 1)
+
+    def test_focus_is_null_when_unset_or_node_gone(self):
+        self.assertIsNone(self.reported())
+        self.put_focus("o1")
+        self.assertEqual(self.reported(), "o1")
+        self.path("o1").unlink()  # removed by hand, not through the API
+        self.assertEqual(self.stored(), "o1")
+        self.assertIsNone(self.reported())
+        self.assertEqual(req(self.base, "GET", "/api/nodes")[0], 200)
+
+    def test_put_focus_rejects_bad_unknown_and_oversized_ids_and_non_json(self):
+        bad_ids = (5, 1.5, True, None, ["o1"], {"id": "o1"}, "", "../x", "..%2Fx", "a/b", "UPPER", "a.b", "o1\n",
+                   " o1", "o 1", "o1\x00", "caf\u00e9", "\uff4f1", "\u0663", "a" * 65, "a" * 5000)
+        for node_id in bad_ids:
+            status, body = req(self.base, "PUT", "/api/focus", {"id": node_id})
+            self.assertEqual(status, 400, repr(node_id)[:40])
+            self.assertIn("error", body)
+        status, body = req(self.base, "PUT", "/api/focus", {})
+        self.assertEqual(status, 400)
+        self.assertIn("error", body)
+        for node_id in ("nope", "a" * 64):  # a slug of exactly the longest length is valid, so it is just unknown
+            status, body = self.put_focus(node_id)
+            self.assertEqual((status, body), (404, {"error": "no such idea: " + node_id}))
+        for data in (b"{not json", b"", b"\xff\xfe", b"[1, 2]", b'"o1"', b"null", b"7", b"[" * 100000):
+            status, body = send_bytes(self.base, "PUT", "/api/focus", data)
+            self.assertEqual(status, 400, data[:10])
+            self.assertIn("error", body)
+        self.assertFalse(self.state.exists())  # nothing reached the state folder
+        self.assertIsNone(self.reported())
+
+    def test_put_focus_requires_json_content_type(self):
+        for content_type in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data", "",
+                             "application/jsonx"):
+            status, body = send_bytes(self.base, "PUT", "/api/focus", b'{"id": "o1"}', content_type)
+            self.assertEqual(status, 415, content_type)
+            self.assertIn("error", body)
+        status, _ = send_bytes(self.base, "PUT", "/api/focus", b"id=o1", "application/x-www-form-urlencoded")
+        self.assertEqual(status, 415)
+        self.assertEqual(req(self.base, "PUT", "/api/focus")[0], 415)  # no body, no Content-Type
+        self.assertFalse(self.state.exists())
+        for content_type in ("application/json; charset=utf-8", "Application/JSON"):
+            status, _ = req(self.base, "PUT", "/api/focus", {"id": "o1"}, {"Content-Type": content_type})
+            self.assertEqual(status, 200, content_type)
+
+    def test_put_focus_body_over_the_limit_is_413(self):
+        conn = http.client.HTTPConnection(urlsplit(self.base).netloc, timeout=10)
+        try:
+            conn.request("PUT", "/api/focus", body=b'{"id": "o1"}',
+                         headers={"Content-Type": "application/json", "Content-Length": str(MAX_BODY + 1)})
+            self.assertEqual(conn.getresponse().status, 413)
+        finally:
+            conn.close()
+        self.assertFalse(self.state.exists())
+        padding = "x" * (MAX_BODY - len('{"id": "o1", "pad": ""}'))  # exactly the limit is still accepted
+        data = ('{"id": "o1", "pad": "%s"}' % padding).encode("utf-8")
+        self.assertEqual(len(data), MAX_BODY)
+        self.assertEqual(send_bytes(self.base, "PUT", "/api/focus", data), (200, {"focus": "o1"}))
+
+    def test_a_missing_content_length_is_400(self):
+        conn = http.client.HTTPConnection(urlsplit(self.base).netloc, timeout=10)
+        try:
+            conn.putrequest("PUT", "/api/focus")
+            conn.putheader("Content-Type", "application/json")
+            conn.endheaders()
+            self.assertEqual(conn.getresponse().status, 400)
+        finally:
+            conn.close()
+        self.assertFalse(self.state.exists())
+
+
+class FocusDeleteTests(FocusApiTestCase):
+    def test_delete_focus_is_idempotent(self):
+        self.assertEqual(req(self.base, "DELETE", "/api/focus"), (200, {"focus": None}))  # none set, no state folder
+        self.assertFalse(self.state.exists())  # clearing nothing makes nothing
+        self.put_focus("o1")
+        self.assertEqual(req(self.base, "DELETE", "/api/focus"), (200, {"focus": None}))
+        self.assertEqual((self.reported(), self.stored()), (None, None))
+        self.assertEqual(req(self.base, "DELETE", "/api/focus"), (200, {"focus": None}))
+        self.assertEqual(req(self.base, "DELETE", "/api/focus?x=1"), (200, {"focus": None}))
+        self.assertEqual(self.put_focus("o2"), (200, {"focus": "o2"}))  # and a focus can be set again
+        self.assertEqual(self.md_files(), ["o1.md", "o2.md", "q1.md", "root.md"])
+
+    def test_delete_focus_leaves_other_state_alone(self):
+        other = Path(tempfile.mkdtemp(dir=str(self.state.parent)))
+        write_node(other, "root", parent="", kind="topic")
+        self.put_focus("o1")
+        self.assertTrue(state.write_focus(other, "root"))  # another brainstorm's focus
+        req(self.base, "DELETE", "/api/focus")
+        self.assertEqual(state.read_focus(other)["id"], "root")
+        self.assertIsNone(state.read_focus(self.folder))
+
+
+class FocusRouteGuardTests(FocusApiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.put_focus("q1"), (200, {"focus": "q1"}))  # something to lose
+
+    def test_foreign_host_and_origin_are_403_for_put_and_delete(self):
+        for name, value in FOREIGN:
+            headers = {name: value}
+            for method, body in (("PUT", {"id": "o1"}), ("DELETE", None)):
+                status, resp = req(self.base, method, "/api/focus", body, headers)
+                self.assertEqual(status, 403, (method, name, value))
+                self.assertIn("error", resp)
+            self.assertEqual(self.stored(), "q1", (name, value))  # neither set nor cleared
+
+    def test_guards_run_before_the_body_is_looked_at(self):
+        headers = {"Origin": "http://evil.example"}
+        self.assertEqual(req(self.base, "PUT", "/api/focus", {"id": 5}, headers)[0], 403)
+        self.assertEqual(req(self.base, "PUT", "/api/focus", {"id": "nope"}, headers)[0], 403)
+        self.assertEqual(req(self.base, "PUT", "/api/focus", {"id": "o1"},
+                             {"Origin": "http://evil.example", "Content-Type": "text/plain"})[0], 403)
+        headers = {"Host": "evil.example", "Origin": "http://127.0.0.1:" + self.base.rsplit(":", 1)[1]}
+        self.assertEqual(req(self.base, "DELETE", "/api/focus", headers=headers)[0], 403)
+        self.assertEqual(self.stored(), "q1")
+
+    def test_a_cross_site_form_post_or_put_changes_nothing(self):
+        form = {"Content-Type": "text/plain", "Origin": "http://evil.example"}
+        self.assertEqual(req(self.base, "POST", "/api/focus", {"id": "o1"}, form)[0], 403)
+        self.assertEqual(req(self.base, "PUT", "/api/focus", {"id": "o1"}, form)[0], 403)
+        # the same forms without an Origin (a client that sends none) fail on the content type or the method
+        plain = {"Content-Type": "text/plain"}
+        self.assertEqual(req(self.base, "PUT", "/api/focus", {"id": "o1"}, plain)[0], 415)
+        self.assertEqual(req(self.base, "POST", "/api/focus", {"id": "o1"}, plain)[0], 405)
+        status, _ = send_bytes(self.base, "POST", "/api/focus", b"id=o1", "application/x-www-form-urlencoded")
+        self.assertEqual(status, 405)
+        self.assertEqual(self.stored(), "q1")
+
+    def test_other_methods_on_the_focus_route_are_405_with_allow(self):
+        for method in ("GET", "POST", "PATCH", "HEAD", "OPTIONS"):
+            status, headers, raw = req_raw(self.base, method, "/api/focus", {"id": "o1"} if method == "POST" else None)
+            self.assertEqual(status, 405, method)
+            self.assertEqual(headers["Allow"], "PUT, DELETE", method)
+            self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+            if method != "HEAD":
+                self.assertIn("error", json.loads(raw.decode("utf-8")))
+            else:
+                self.assertEqual(raw, b"")
+        for method in ("GET", "POST", "PATCH", "HEAD", "OPTIONS"):  # still guarded first
+            self.assertEqual(req_raw(self.base, method, "/api/focus", headers={"Host": "evil.example"})[0], 403, method)
+        self.assertEqual(self.stored(), "q1")
+
+    def test_the_other_routes_keep_their_answers(self):
+        self.assertEqual(req(self.base, "GET", "/api/nope")[0], 404)
+        status, headers, _ = req_raw(self.base, "OPTIONS", "/api/nodes")
+        self.assertEqual((status, headers["Allow"]), (405, "GET, PUT, POST, DELETE"))
+        for path in ("/api/focus/", "/api/focusx", "/api/focus/o1"):
+            self.assertEqual(req(self.base, "PUT", path, {"id": "o1"})[0], 405, path)
+            self.assertEqual(req(self.base, "DELETE", path)[0], 405, path)
+        self.assertEqual(self.stored(), "q1")
+
+
+class FocusAndNodeDeleteTests(FocusApiTestCase):
+    def test_deleting_the_focused_node_or_its_ancestor_clears_the_focus(self):
+        for focused, victim in (("o1", "o1"), ("o1", "q1"), ("q1", "q1")):
+            with self.subTest(focused=focused, victim=victim):
+                self.put_focus(focused)
+                status, _ = req(self.base, "DELETE", "/api/nodes/" + victim)
+                self.assertEqual(status, 200)
+                self.assertEqual((self.reported(), self.stored()), (None, None))  # cleared, not just hidden
+                for node_id in ("q1", "o1", "o2"):  # the node comes back (Claude writes it again)
+                    if not self.path(node_id).exists():
+                        write_node(self.folder, node_id, kind="question" if node_id == "q1" else "option",
+                                   parent="root" if node_id == "q1" else "q1")
+                self.assertIsNone(self.reported())
+
+    def test_deleting_another_node_keeps_the_focus(self):
+        self.put_focus("o2")
+        self.assertEqual(req(self.base, "DELETE", "/api/nodes/o1")[0], 200)  # a sibling
+        self.assertEqual((self.reported(), self.stored()), ("o2", "o2"))
+        self.assertEqual(req(self.base, "DELETE", "/api/nodes/o2")[0], 200)
+        self.assertEqual((self.reported(), self.stored()), (None, None))
+        self.put_focus("q1")
+        write_node(self.folder, "o3", parent="q1")
+        self.assertEqual(req(self.base, "DELETE", "/api/nodes/o3")[0], 200)  # a descendant of the focus
+        self.assertEqual((self.reported(), self.stored()), ("q1", "q1"))
+
+    def test_deleting_a_node_that_does_not_exist_or_the_root_keeps_the_focus(self):
+        self.put_focus("o1")
+        self.assertEqual(req(self.base, "DELETE", "/api/nodes/nope")[0], 404)
+        self.assertEqual(req(self.base, "DELETE", "/api/nodes/root")[0], 400)  # a refused delete changes nothing
+        self.assertEqual((self.reported(), self.stored()), ("o1", "o1"))
+
+    def test_the_delete_answer_does_not_change(self):
+        self.put_focus("o1")
+        self.assertEqual(req(self.base, "DELETE", "/api/nodes/q1"), (200, {"deleted": ["q1", "o1", "o2"]}))
+
+    def test_a_delete_succeeds_when_the_focus_cannot_be_cleared(self):
+        self.put_focus("o1")
+        with mock.patch.object(state, "clear_focus", return_value=False):
+            status, body = req(self.base, "DELETE", "/api/nodes/o1")
+        self.assertEqual((status, body), (200, {"deleted": ["o1"]}))
+        self.assertFalse(self.path("o1").exists())
+        self.assertIsNone(self.reported())  # a focus whose node is gone is not reported
+
+    def test_the_focus_of_another_brainstorm_is_not_touched(self):
+        other = Path(tempfile.mkdtemp(dir=str(self.state.parent)))
+        make_basic(other)
+        self.assertTrue(state.write_focus(other, "o1"))
+        self.put_focus("o1")
+        req(self.base, "DELETE", "/api/nodes/o1")
+        self.assertEqual(state.read_focus(other)["id"], "o1")
+
+
+class FocusConcurrencyTests(FocusApiTestCase):
+    def test_concurrent_puts_leave_one_valid_focus(self):
+        statuses = []  # list.append is atomic
+
+        def put(node_id: str) -> None:
+            for _ in range(15):
+                statuses.append(self.put_focus(node_id)[0])
+
+        threads = [threading.Thread(target=put, args=(node_id,)) for node_id in ("o1", "o2")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(statuses, [200] * 30)
+        final = self.reported()
+        self.assertIn(final, ("o1", "o2"))
+        files = list((self.state / "focus").iterdir())  # one file, no leftovers, valid JSON
+        self.assertEqual([p.name for p in files], [state.folder_key(self.folder) + ".json"])
+        stored = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual(sorted(stored), ["folder", "id", "set_at"])
+        self.assertEqual(stored["id"], final)
+
+    def test_focus_changes_run_under_the_write_lock(self):
+        server = create_server(self.folder)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+
+        def stop() -> None:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+        self.addCleanup(stop)
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        held = []
+        real_write, real_clear = state.write_focus, state.clear_focus
+
+        def write(folder, node_id):
+            held.append(("write", server.write_lock.locked()))
+            return real_write(folder, node_id)
+
+        def clear(folder):
+            held.append(("clear", server.write_lock.locked()))
+            return real_clear(folder)
+
+        with mock.patch.object(state, "write_focus", write), mock.patch.object(state, "clear_focus", clear):
+            self.assertEqual(req(base, "PUT", "/api/focus", {"id": "o1"})[0], 200)
+            self.assertEqual(req(base, "DELETE", "/api/focus")[0], 200)
+            self.assertEqual(req(base, "PUT", "/api/focus", {"id": "o2"})[0], 200)
+            self.assertEqual(req(base, "DELETE", "/api/nodes/o2")[0], 200)
+        self.assertEqual(held, [("write", True), ("clear", True), ("write", True), ("clear", True)])
+        self.assertFalse(server.write_lock.locked())
+
+
+class FocusStateUnavailableTests(WriteApiTestCase):
+    """A state folder that cannot be used: the focus routes say 503, everything else carries on."""
+
+    def unusable(self, root: Path):
+        """(label, value for IDEAMAP_STATE_DIR) of state folders that must be refused."""
+        plain = root / "plain-file"
+        plain.write_bytes(b"not a folder")
+        yield "a regular file", plain
+        real = root / "real"
+        real.mkdir(mode=0o700)
+        link = root / "link"
+        symlink_or_skip(real, link)
+        yield "a symlink to a folder", link
+        dangling = root / "dangling"
+        symlink_or_skip(root / "missing", dangling)
+        yield "a dangling symlink", dangling
+        if hasattr(os, "getuid"):
+            open_dir = root / "open"
+            open_dir.mkdir()
+            os.chmod(str(open_dir), 0o777)
+            yield "a folder everybody can write to", open_dir
+
+    def test_state_unavailable_gives_503_and_the_rest_of_the_api_still_works(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        root = Path(outside.name)
+        for label, value in self.unusable(root):
+            with self.subTest(label), mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(value)}), \
+                    serving(self.folder) as base:
+                for method, body in (("PUT", {"id": "o1"}), ("DELETE", None)):
+                    self.assertEqual(req(base, method, "/api/focus", body), (503, {"error": STATE_ERROR}), method)
+                status, listing = req(base, "GET", "/api/nodes")
+                self.assertEqual(status, 200)
+                self.assertIsNone(listing["focus"])
+                self.assertEqual(len(listing["nodes"]), 4)
+                node = next(n for n in listing["nodes"] if n["id"] == "o1")
+                status, saved = req(base, "PUT", "/api/nodes/o1", {"mtime": node["mtime"], "fields": {"summary": label}})
+                self.assertEqual((status, saved["fields"]["summary"]), (200, label))
+                status, created = req(base, "POST", "/api/nodes", {"parent": "q1", "kind": "option", "title": "Extra"})
+                self.assertEqual(status, 201)
+                status, deleted = req(base, "DELETE", "/api/nodes/" + created["id"])
+                self.assertEqual((status, deleted), (200, {"deleted": [created["id"]]}))
+                self.assertEqual(req(base, "PUT", "/api/focus", {"id": "nope"})[0], 404)  # still checked first
+                self.assertEqual(req(base, "PUT", "/api/focus", {"id": 5})[0], 400)
+        self.assertEqual((root / "plain-file").read_bytes(), b"not a folder")
+        self.assertEqual(list((root / "real").iterdir()), [])  # nothing was written through the link
+        self.assertFalse((root / "missing").exists())
+
+    def test_a_failing_focus_write_does_not_hold_the_lock(self):
+        with mock.patch.object(state, "write_focus", return_value=False):
+            self.assertEqual(req(self.base, "PUT", "/api/focus", {"id": "o1"}), (503, {"error": STATE_ERROR}))
+        with mock.patch.object(state, "clear_focus", return_value=False):
+            self.assertEqual(req(self.base, "DELETE", "/api/focus"), (503, {"error": STATE_ERROR}))
+        status, _ = req(self.base, "POST", "/api/nodes", {"parent": "q1", "kind": "option", "title": "Again"})
+        self.assertEqual(status, 201)  # would hang if the lock were still held
+
+    def test_an_unexpected_error_is_500_and_releases_the_lock(self):
+        with mock.patch.object(state, "write_focus", side_effect=RuntimeError("boom")):
+            self.assertEqual(req(self.base, "PUT", "/api/focus", {"id": "o1"}), (500, {"error": "internal error"}))
+        status, _ = req(self.base, "POST", "/api/nodes", {"parent": "q1", "kind": "option", "title": "Again"})
+        self.assertEqual(status, 201)
 
 
 class ActivityLogTests(unittest.TestCase):
