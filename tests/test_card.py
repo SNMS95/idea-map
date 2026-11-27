@@ -756,7 +756,9 @@ class CommandTests(unittest.TestCase):
                 env = dict(os.environ, PYTHONIOENCODING=encoding)
                 env.pop("PYTHONUTF8", None)
                 done = subprocess.run(
-                    [sys.executable, "-W", "error", str(APP_SCRIPT), "context", str(folder), "root"],
+                    # a relative folder: the card prints it, and a long temporary path would use up the budget
+                    [sys.executable, "-W", "error", str(APP_SCRIPT), "context", folder.name, "root"],
+                    cwd=str(folder.parent),
                     env=env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,

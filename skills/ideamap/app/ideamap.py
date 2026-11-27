@@ -200,6 +200,7 @@ def seed_session() -> None:
     Serving a brainstorm means the user is using ideamap in this session, and has to come before any "Set focus",
     so the session's record is made here: the state folder too, which is wanted now. What the session was told
     stays as it is. Nothing happens without a usable session id (the shared record is the hook's business).
+    Writing the record is this session's first one, so old session files are pruned then, as the hook does.
     """
     try:
         from ideamap_lib import state
@@ -210,7 +211,10 @@ def seed_session() -> None:
         record = state.read_session(sid)
         if record["first_seen"] is None:  # 0 (a reset session) is a time, not "none"
             record["first_seen"] = time.time()
-            state.write_session(sid, record)  # False for an unusable state: then there is nothing to do
+            if state.write_session(sid, record):  # False for an unusable state: then there is nothing to do
+                # the session's first record: without this, those who work outside ./brainstorms (so that the hook
+                # never looks at a folder) would never prune
+                state.prune_sessions()
     except Exception:  # serving a brainstorm must never fail, or change what it prints, because of this
         pass
 

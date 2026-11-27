@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from ideamap_lib import state
-from ideamap_lib.activity import LOG_NAME, SEEN_NAME, log_event
+from ideamap_lib.activity import LOG_NAME, SEEN_NAME, format_changes, log_event
 from ideamap_lib.nodes import KINDS, ROOT_ID, STATUSES, parse_node
 from tests.helpers import run_main, symlink_or_skip, write_node
 
@@ -703,11 +703,50 @@ class HookServeSeedTests(FocusHookCase):
         self.assertEqual(self.session_file(self.SID).read_bytes(), raw)
 
 
+class HookServeSeedPruneTests(FocusHookCase):
+    """A user whose brainstorms are not under ./brainstorms never has the hook look at a folder, so the seed prunes."""
+
+    def cli(self, *argv, **env):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT)] + [str(a) for a in argv], cwd=str(self.cwd), capture_output=True, text=True,
+            timeout=60, env=merged_env(dict(self.env, **env)), stdin=subprocess.DEVNULL,
+        )
+
+    def plant_old(self, seed):
+        path = self.state / "sessions" / (hashlib.sha256(seed.encode("utf-8")).hexdigest() + ".json")
+        path.write_bytes(b'{"first_seen":null,"told":{}}')
+        os.utime(str(path), (1, 1))
+        return path
+
+    def test_sessions_that_work_elsewhere_still_prune_old_session_files(self):
+        shutil.rmtree(str(self.cwd / "brainstorms"))  # nothing for the hook to look at
+        elsewhere = self.cwd / "notes" / "x"
+        elsewhere.mkdir(parents=True)
+        write_node(elsewhere, "root", parent="", kind="topic")
+        write_node(elsewhere, "a1")
+        os.mkdir(str(self.state), 0o700)
+        os.mkdir(str(self.state / "sessions"), 0o700)
+        old = self.plant_old("a long gone session")
+        self.addCleanup(self.cli, "stop", "notes/x")
+        for sid in ("session-a", "session-b", "session-c"):
+            self.assertEqual(self.cli("serve", "notes/x", "--no-browser", "--port", "0", CLAUDE_CODE_SESSION_ID=sid).returncode, 0)
+            self.assert_silent(self.hook(CLAUDE_CODE_SESSION_ID=sid))  # the hook has no folder to look at
+            self.assertEqual(self.cli("changes", "notes/x", CLAUDE_CODE_SESSION_ID=sid).stdout, "")
+        self.assertFalse(old.exists())  # removed by the first session's serve, which made that session's record
+        self.assertEqual(
+            sorted(p.name for p in (self.state / "sessions").iterdir()),
+            sorted(hashlib.sha256(sid.encode("utf-8")).hexdigest() + ".json" for sid in ("session-a", "session-b", "session-c")),
+        )
+
+
 class HookBudgetEncodingTests(FocusHookCase):
     """The 9,000 characters are counted as they are shown, on a stream that cannot show every character too."""
 
     def test_the_budget_counts_what_an_ascii_stream_will_show(self):
-        folder = self.cwd / "notes" / ("é" * 60)  # printable, so the path is kept; an ASCII stream shows it as \xe9
+        # a RELATIVE folder path: what is printed (and so what has to fit) must not depend on how long the
+        # absolute path of the temporary folder is
+        rel = Path("notes") / ("é" * 60)  # printable, so the path is kept; an ASCII stream shows it as \xe9
+        folder = self.cwd / rel
         try:
             folder.mkdir(parents=True)
         except (OSError, UnicodeError):
@@ -715,20 +754,28 @@ class HookBudgetEncodingTests(FocusHookCase):
         write_node(folder, "root", parent="", kind="topic")
         write_node(folder, "o1")
 
+        ids = ["n%02d" % i for i in range(40)]
+        report = format_changes(rel, [{"action": "updated", "id": i} for i in ids])
+        focus = len(FOCUS_LINE % ("o1", "")) + len(str(rel)) - len("brainstorms/demo")
+        shown = len(report.encode("ascii", "backslashreplace"))
+        # the premise: as text everything fits with room to spare, as shown the report alone is over the budget
+        self.assertLess(len(report) + focus + 100, 9000)
+        self.assertGreater(shown, 9000)
+
         def changes(encoding):
             return subprocess.run(
-                [sys.executable, str(SCRIPT), "changes", str(folder)], cwd=str(self.cwd), capture_output=True,
+                [sys.executable, str(SCRIPT), "changes", str(rel)], cwd=str(self.cwd), capture_output=True,
                 timeout=60, env=merged_env(dict(self.env, PYTHONIOENCODING=encoding)), stdin=subprocess.DEVNULL,
             )
 
         self.assertEqual(changes("ascii").stdout, b"")  # the session's first run
         self.age_session()
         self.set_focus("o1", folder)
-        for i in range(40):
-            log_event(folder, "updated", "n%02d" % i)  # as text 3 KB; shown with escapes about 10 KB
-        shown = changes("ascii")
-        self.assertEqual((shown.returncode, shown.stderr), (0, b""))
-        out = shown.stdout.decode("ascii")  # nothing but ASCII was written
+        for i in ids:
+            log_event(folder, "updated", i)
+        result = changes("ascii")
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        out = result.stdout.decode("ascii")  # nothing but ASCII was written
         self.assertLessEqual(len(out), 9000)
         self.assertEqual(out.count("ideamap: focus for"), 1)
         self.assertNotIn("edits made", out)  # the report did not fit as it is shown: it is for a later prompt

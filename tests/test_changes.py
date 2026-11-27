@@ -1436,9 +1436,44 @@ class SeedSessionTests(FocusChangesCase):
         self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
         self.assertFalse((self.root / "nowhere").exists())
         self.state_dir.unlink()
-        for name in ("session_id", "read_session", "write_session"):
+        for name in ("session_id", "read_session", "write_session", "prune_sessions"):
             with self.subTest(failing=name), mock.patch.object(state, name, side_effect=RuntimeError("anything")):
                 self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
+            if self.state_dir.exists():  # the prune is reached only after the record was written
+                shutil.rmtree(str(self.state_dir))
+
+    def plant_old(self, seed):
+        """A session file of a long gone session (named like `write_session`'s, modified at the epoch)."""
+        directory = self.state_dir / "sessions"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = directory / (hashlib.sha256(seed.encode("utf-8")).hexdigest() + ".json")
+        path.write_bytes(b'{"first_seen":null,"told":{}}')
+        os.utime(str(path), (1, 1))
+        return path
+
+    def test_the_seed_prunes_old_session_files_once_and_only_when_it_made_the_record(self):
+        os.mkdir(str(self.state_dir), 0o700)
+        first_old = self.plant_old("first")
+        self.assertEqual(self.serve(), (0, self.URL + "\n", ""))  # makes this session's record
+        self.assertFalse(first_old.exists())
+        self.assertIsNotNone(state.read_session(self.SID)["first_seen"])
+        second_old = self.plant_old("second")
+        self.assertEqual(self.serve(), (0, self.URL + "\n", ""))  # the record exists: nothing is pruned again
+        self.assertTrue(second_old.exists())
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "session-two"}):
+            self.assertEqual(self.serve(), (0, self.URL + "\n", ""))  # a new session's record is made: pruned
+        self.assertFalse(second_old.exists())
+
+    def test_the_seed_does_not_prune_when_it_could_not_write_the_record_or_has_no_session(self):
+        os.mkdir(str(self.state_dir), 0o700)
+        old = self.plant_old("old")
+        with mock.patch.object(state, "write_session", return_value=False):
+            self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
+        self.assertTrue(old.exists())
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CLAUDE_CODE_SESSION_ID")
+            self.assertEqual(self.serve(), (0, self.URL + "\n", ""))
+        self.assertTrue(old.exists())
 
     def test_seed_session_is_quiet_and_never_raises(self):
         with mock.patch.object(state, "read_session", side_effect=OSError("anything")):
