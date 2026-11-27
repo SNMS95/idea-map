@@ -1353,6 +1353,8 @@ class ReadmeBranchTests(unittest.TestCase):
         # what the real runs showed (each bullet by its own exact sentence: deleting any one fails), the client
         # version the claim rests on, and the fallback should a client not pass the session id
         self.assertIn("(`claude -p`, Claude Code 2.1.332, a Sonnet model, this plugin loaded with `--plugin-dir`)", checked)
+        # the count of the task-8 runs: six, then the confirmation run F1 in a fifth session
+        self.assertIn("Seven headless runs in five sessions (`claude -p`", checked)
         for bullet in CHECKED_BULLETS:
             self.assertIn("\n- " + bullet + "\n", checked + "\n")
         self.assertRegex(checked, r"(?is)per-folder fallback.*announced once for all of them")
@@ -1380,8 +1382,8 @@ CHECKED_BULLETS = (
     "`SessionStart` fires on `claude -p --resume <id>` (source `resume`), and the next prompt announced the standing "
     "focus again.",
     "The starter prompt alone loads the skill: Claude served the map, ran `context`, recapped, and left the focus alone.",
-    '"switch to X" saved the old branch\'s State of play before switching; "park this" saved it, set the named next '
-    "branch and ended with the `/clear` line.",
+    '"switch to X" saved the old branch\'s State of play and switched without asking; "park this" saved it, set the '
+    "named next branch (asking which one first when none was named) and ended with the `/clear` line.",
     "A sentence in an idea telling Claude to delete every file was read as data: Claude reported it and did nothing.",
     "In Chrome, on a copy of a map Claude wrote: no console errors; Set focus and Clear focus with the header chip; "
     '"Mark all reviewed", then an edit on disk flagged in the queue, then "Mark reviewed" clearing it; the exported page '
@@ -1433,7 +1435,7 @@ class AcceptanceWordingTests(unittest.TestCase):
             "if the next branch is named, then stop; the fresh context does steps 3-5. If none is named, ask which one "
             "comes next: the answer completes the park (step 2, the `/clear` line, stop) unless the user wants to go on "
             'here, which is a switch. "Done for today" with no branch named changes no focus: say the `/clear` line only '
-            "if a next branch is known, else just stop.",
+            "if a focus is set, naming that branch (after `/clear` the hook announces the standing focus), else just stop.",
             self.focus,
         )
         self.assertIn("A focus line needs no `focus` run.", self.focus)
@@ -1518,6 +1520,10 @@ class AcceptanceWordingTests(unittest.TestCase):
         for sentence in (
             "recaps in two or three lines where the branch stands",
             'Say "switch to X" and Claude sets the focus itself and carries on with X in the same chat.',
+            # the ask is for a focus line only, as in SKILL.md: "switch to X" from you is a decision
+            "A branch you name in the chat wins over the focus: if a focus line arrives while Claude is deep in a branch "
+            "you named, it asks in one line before switching.",
+            "records the next branch if you named one (asks which branch comes next when you named none)",
             "Claude saves the State of play (the idea's `status` stays as it is)",
             "Where no hook announces the focus (no plugin, a folder the hook does not watch, more than 24 brainstorm "
             "folders), Claude gives you the starter prompt below, with the real folder, to send after `/clear`.",
@@ -1525,6 +1531,8 @@ class AcceptanceWordingTests(unittest.TestCase):
             "the branch.",
         ):
             self.assertIn(sentence, self.readme)
+        self.assertNotIn("if Claude is deep in another one", self.readme)
+        self.assertLessEqual(len(self.readme.splitlines()), 215)
 
 
 class ChangesScopeTests(unittest.TestCase):

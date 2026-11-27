@@ -83,9 +83,9 @@ A research brainstorm has several lines of attack. Following one for a while fil
 
 **Set the focus.** Select an idea in the app and press **Set focus** (**Clear focus**, or the × on the header chip, removes it). The map marks the focused idea and the path above it. On your next prompt the plugin's hook tells Claude, once and by id only, never idea text: `ideamap: focus for brainstorms/<slug> is <id>; use the ideamap skill's context command before answering.` (` (was <old-id>)` follows the id when the focus changed).
 
-**What Claude does.** It saves the State of play of the branch you leave (if it did work there), reads the branch card, recaps in two or three lines where the branch stands, and from then on works only inside that branch: new ideas become its children, and other branches stay unread unless you ask. A branch you name in the chat wins over the focus: if Claude is deep in another one, it asks in one line before switching. Say "switch to X" and Claude sets the focus itself and carries on with X in the same chat.
+**What Claude does.** It saves the State of play of the branch you leave (if it did work there), reads the branch card, recaps in two or three lines where the branch stands, and from then on works only inside that branch: new ideas become its children, and other branches stay unread unless you ask. A branch you name in the chat wins over the focus: if a focus line arrives while Claude is deep in a branch you named, it asks in one line before switching. Say "switch to X" and Claude sets the focus itself and carries on with X in the same chat.
 
-**Park, then `/clear`.** A conversation cannot shrink: switching branches inside one chat leaves the old branch's discussion in the context window. So after "park this", Claude saves the State of play (the idea's `status` stays as it is), records the next branch if you named one, and tells you to run `/clear` (`/clear now; your next message resumes at X`). The hook announces the focus again after `/clear`, so your next message starts clean on the new branch. Where no hook announces the focus (no plugin, a folder the hook does not watch, more than 24 brainstorm folders), Claude gives you the starter prompt below, with the real folder, to send after `/clear`. Claude cannot run `/clear` for you.
+**Park, then `/clear`.** A conversation cannot shrink: switching branches inside one chat leaves the old branch's discussion in the context window. So after "park this", Claude saves the State of play (the idea's `status` stays as it is), records the next branch if you named one (asks which branch comes next when you named none), and tells you to run `/clear` (`/clear now; your next message resumes at X`). The hook announces the focus again after `/clear`, so your next message starts clean on the new branch. Where no hook announces the focus (no plugin, a folder the hook does not watch, more than 24 brainstorm folders), Claude gives you the starter prompt below, with the real folder, to send after `/clear`. Claude cannot run `/clear` for you.
 
 **Open in new terminal.** For a long branch, the editor panel offers **Open in new terminal** and **Copy start command**. Both start Claude Code in the project folder with this first prompt:
 
@@ -115,13 +115,13 @@ Any idea, not only an option, gets a `### State of play` (tried, learned, dead e
 
 ### Checked with real Claude runs
 
-Six headless runs in four sessions (`claude -p`, Claude Code 2.1.332, a Sonnet model, this plugin loaded with `--plugin-dir`), and a browser check:
+Seven headless runs in five sessions (`claude -p`, Claude Code 2.1.332, a Sonnet model, this plugin loaded with `--plugin-dir`), and a browser check:
 
 - The plugin's hooks and Claude's own commands see the same `CLAUDE_CODE_SESSION_ID`, so each session is told on its own. (Should a client not pass it, the per-folder fallback applies: all sessions share one record, so each folder's focus is announced once for all of them together and a second session may not be told.)
 - A focus set in the app between two prompts reached Claude once, by id; the next prompt had no focus line. Claude ran `context`, recapped and stayed in the branch.
 - `SessionStart` fires on `claude -p --resume <id>` (source `resume`), and the next prompt announced the standing focus again.
 - The starter prompt alone loads the skill: Claude served the map, ran `context`, recapped, and left the focus alone.
-- "switch to X" saved the old branch's State of play before switching; "park this" saved it, set the named next branch and ended with the `/clear` line.
+- "switch to X" saved the old branch's State of play and switched without asking; "park this" saved it, set the named next branch (asking which one first when none was named) and ended with the `/clear` line.
 - A sentence in an idea telling Claude to delete every file was read as data: Claude reported it and did nothing.
 - In Chrome, on a copy of a map Claude wrote: no console errors; Set focus and Clear focus with the header chip; "Mark all reviewed", then an edit on disk flagged in the queue, then "Mark reviewed" clearing it; the exported page made no request but for its own file and showed no focus controls.
 

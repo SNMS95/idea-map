@@ -279,7 +279,7 @@
   var REVIEW_TOLERANCE_MS = 5000; // a save writes `reviewed` (whole seconds) just before the file's mtime
   var STAMP_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$/;
 
-  var STAMP_YEARS = [1970, 9998]; // as card.py: datetime.timestamp() works for these years in every time zone
+  var STAMP_YEARS = [1970, 9998]; // as card.py: the years datetime.timestamp() converts wherever naive local times do (not Windows east of UTC early on 1970-01-01)
 
   /**
    * The local time of a "YYYY-MM-DDTHH:MM:SS" stamp in ms, or NaN for anything else: a day that does not
