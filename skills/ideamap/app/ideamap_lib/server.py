@@ -80,7 +80,8 @@ def project_dir(folder: Path) -> Optional[str]:
     """The project that holds the brainstorm in `folder`, or None.
 
     That is the real path's grandparent, and only for ``<project>/brainstorms/<slug>``: the parent folder
-    is named ``brainstorms``, the folder's name is a slug, and both paths are one plain line of text
+    is named ``brainstorms``, the folder's name is a slug, the project is not the filesystem root, and both
+    paths are one plain line of text
     (the browser puts the project path into a command for the user to run, so nothing odd may get through).
     """
     try:
@@ -92,6 +93,8 @@ def project_dir(folder: Path) -> Optional[str]:
     if os.path.basename(parent) != BRAINSTORMS_DIR.name or not SLUG_RE.match(os.path.basename(real)):
         return None
     if any(printable_path(Path(path)) != path for path in (real, project)):
+        return None
+    if os.path.dirname(project) == project:  # the filesystem root: never a project to start Claude in
         return None
     return project
 

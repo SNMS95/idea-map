@@ -826,6 +826,43 @@ class FocusRouteGuardTests(FocusApiTestCase):
         self.assertEqual(self.stored(), "q1")
 
 
+class FocusResponseHeaderTests(FocusApiTestCase):
+    def test_every_focus_response_has_no_cors_headers_and_cannot_be_framed(self):
+        port = self.base.rsplit(":", 1)[1]
+        cases = [
+            ("200 put", "PUT", {"id": "o1"}, {}, 200),
+            ("200 delete", "DELETE", None, {}, 200),
+            ("400 bad id", "PUT", {"id": "A B"}, {}, 400),
+            ("403 host", "PUT", {"id": "o1"}, {"Host": "evil.example"}, 403),
+            ("403 origin", "DELETE", None, {"Origin": "http://evil.example"}, 403),
+            ("403 origin with a cors preflight", "OPTIONS", None,
+             {"Origin": "http://evil.example", "Access-Control-Request-Method": "PUT"}, 403),
+            ("404 unknown id", "PUT", {"id": "nope"}, {}, 404),
+            ("405 get", "GET", None, {}, 405),
+            ("405 same-origin preflight", "OPTIONS", None,
+             {"Origin": "http://127.0.0.1:" + port, "Access-Control-Request-Method": "PUT"}, 405),
+            ("415 text", "PUT", {"id": "o1"}, {"Content-Type": "text/plain"}, 415),
+        ]
+        for label, method, body, headers, expected in cases:
+            with self.subTest(label):
+                status, resp_headers, _ = req_raw(self.base, method, "/api/focus", body, headers)
+                self.assertEqual(status, expected)
+                self.assert_no_cors_and_no_framing(resp_headers)
+        with mock.patch.object(state, "write_focus", return_value=False), \
+                mock.patch.object(state, "clear_focus", return_value=False):
+            for method, body in (("PUT", {"id": "o1"}), ("DELETE", None)):
+                with self.subTest("503 " + method):
+                    status, resp_headers, _ = req_raw(self.base, method, "/api/focus", body)
+                    self.assertEqual(status, 503)
+                    self.assert_no_cors_and_no_framing(resp_headers)
+
+    def assert_no_cors_and_no_framing(self, headers):
+        names = [name.lower() for name in headers.keys()]
+        self.assertEqual([n for n in names if n.startswith("access-control-")], [])
+        self.assertEqual(headers["X-Frame-Options"], "DENY")
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+
+
 class FocusAndNodeDeleteTests(FocusApiTestCase):
     def test_deleting_the_focused_node_or_its_ancestor_clears_the_focus(self):
         for focused, victim in (("o1", "o1"), ("o1", "q1"), ("q1", "q1")):

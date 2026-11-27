@@ -3,7 +3,9 @@
  * A mirror of skills/ideamap/app/ideamap_lib/nodes.py (build_tree, descendants,
  * slugify_unique, clean_value, now_iso), needed because the standalone (shared-file)
  * mode has no server. Keep both sides in step: tests/js/model.test.js and
- * tests/test_nodes.py pin the same cases.
+ * tests/test_nodes.py pin the same cases. missingSections mirrors card.py's missing_sections
+ * (both are held to tests/fixtures/sections_cases.json). The start-command helpers quote the
+ * project path for the "Open in new terminal" / "Copy start command" actions.
  *
  * Works as a plain <script src="model.js"> (window.IdeamapModel) and under Node
  * (module.exports). A node is {id, fields: {...}, details, notes, mtime?}.
@@ -170,6 +172,141 @@
     return json.replace(/</g, "\\u003c");
   }
 
+  /**
+   * The ids from the root down to `id` (both included), or [] when `id` is not in the tree.
+   * Loop-safe; reads tree.children by own property only.
+   */
+  function pathTo(tree, id) {
+    if (!tree || typeof tree.root !== "string" || typeof id !== "string") return [];
+    var parentOf = new Map([[tree.root, null]]);
+    var stack = [tree.root];
+    while (stack.length && !parentOf.has(id)) {
+      var current = stack.pop();
+      kidsOf(tree, current).forEach(function (kid) {
+        if (typeof kid === "string" && !parentOf.has(kid)) {
+          parentOf.set(kid, current);
+          stack.push(kid);
+        }
+      });
+    }
+    if (!parentOf.has(id)) return [];
+    var path = [];
+    for (var at = id; at !== null; at = parentOf.get(at)) path.push(at);
+    return path.reverse();
+  }
+
+  /* -- idea sections: a mirror of ideamap_lib/card.py (body_sections, missing_sections) --
+   * Both sides must agree on tests/fixtures/sections_cases.json, so the matching never uses
+   * Unicode-aware trim()/\s/toLowerCase(): only ASCII blanks are stripped and only A-Z lowercased.
+   */
+
+  var SECTION_REQUIRED = new Map([ // a Map: a kind such as "constructor" is not a lookup of Object.prototype
+    ["option", ["Hypothesis", "For / Against", "Cheapest test"]],
+    ["question", ["Decision needed", "Criteria"]],
+    ["topic", ["Problem"]]
+  ]);
+  var FENCE = "```";
+
+  function asciiStrip(text) {
+    return text.replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, "");
+  }
+
+  function headingKey(heading) {
+    return asciiStrip(heading).replace(/[A-Z]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) + 32); });
+  }
+
+  /**
+   * The "### " sections of `details` in order (duplicates kept) -> [{heading, body}], both ASCII-stripped.
+   * A heading is a line starting with exactly "### "; a line starting with ``` (after ASCII blanks)
+   * opens or closes a fence, and nothing inside a fence is a heading. Text before the first heading is ignored.
+   */
+  function sectionsOf(details) {
+    var sections = [];
+    var current = null;
+    var fenced = false;
+    String(typeof details === "string" ? details : "").replace(/\r\n?/g, "\n").split("\n").forEach(function (line) {
+      if (line.replace(/^[ \t\n\r\f\v]+/, "").indexOf(FENCE) === 0) {
+        fenced = !fenced;
+      } else if (!fenced && line.indexOf("### ") === 0) {
+        current = { heading: asciiStrip(line.slice(4)), lines: [] };
+        sections.push(current);
+        return;
+      }
+      if (current) current.lines.push(line);
+    });
+    return sections.map(function (s) { return { heading: s.heading, body: asciiStrip(s.lines.join("\n")) }; });
+  }
+
+  function nodeDetails(node) {
+    return node && typeof node.details === "string" ? node.details : "";
+  }
+
+  /** Whether the idea uses the template at all (has at least one "### " section). */
+  function hasTemplateSections(node) {
+    return sectionsOf(nodeDetails(node)).length > 0;
+  }
+
+  /** The required sections of the idea's kind that are absent or empty, in order (as card.missing_sections). */
+  function missingSections(node) {
+    var fields = node && node.fields;
+    var kind = fields && typeof fields === "object" && hasOwn.call(fields, "kind") ? fields.kind : "";
+    var required = typeof kind === "string" && SECTION_REQUIRED.has(kind) ? SECTION_REQUIRED.get(kind) : [];
+    if (!required.length) return [];
+    var filled = new Set();
+    sectionsOf(nodeDetails(node)).forEach(function (s) {
+      if (s.body !== "") filled.add(headingKey(s.heading));
+    });
+    return required.filter(function (heading) { return !filled.has(headingKey(heading)); });
+  }
+
+  /* -- starting Claude on a branch (the "Open in new terminal" and "Copy start command" actions) -- */
+
+  var ID_RE = /^[a-z0-9-]+$/;
+  var NAME_MAX = 64;
+  var CONTROL_RE = /[\x00-\x1f\x7f]/;
+
+  /** The first prompt of a new session on idea `id` of brainstorm `slug`; null unless both are slugs. */
+  function starterPrompt(slug, id) {
+    var ok = [slug, id].every(function (s) { return typeof s === "string" && s.length <= NAME_MAX && ID_RE.test(s); });
+    if (!ok) return null;
+    return "Continue the idea map brainstorms/" + slug + " on branch " + id +
+      ": use the ideamap skill's context command and pick up from its State of play.";
+  }
+
+  /** `s` as one POSIX shell word in single quotes ("'" as '\''); null for non-text or control characters. */
+  function shellQuote(s) {
+    if (typeof s !== "string" || CONTROL_RE.test(s)) return null;
+    return "'" + s.replace(/'/g, "'\\''") + "'";
+  }
+
+  /** Text that may go into a command or a link: no control characters, no lone surrogates. */
+  function plainText(s) {
+    if (typeof s !== "string" || s === "" || CONTROL_RE.test(s)) return false;
+    try {
+      encodeURIComponent(s); // throws on a lone surrogate
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** A project folder Claude may be started in: plain text, not the filesystem root, not option-like. */
+  function startableProject(project) {
+    return plainText(project) && project !== "/" && project.charAt(0) !== "-";
+  }
+
+  /** `cd <project> && claude <prompt>`, both quoted for a POSIX shell; null if either cannot be. */
+  function startCommand(project, prompt) {
+    if (!startableProject(project) || !plainText(prompt)) return null;
+    return "cd " + shellQuote(project) + " && claude " + shellQuote(prompt);
+  }
+
+  /** The claude-cli:// deep link that opens a new terminal in `project` with `prompt` typed (not sent). */
+  function launchLink(project, prompt) {
+    if (!startableProject(project) || !plainText(prompt)) return null;
+    return "claude-cli://open?cwd=" + encodeURIComponent(project) + "&q=" + encodeURIComponent(prompt);
+  }
+
   return {
     buildTree: buildTree,
     descendants: descendants,
@@ -177,6 +314,14 @@
     slugifyUnique: slugifyUnique,
     cleanValue: cleanValue,
     nowIso: nowIso,
-    dataBlockText: dataBlockText
+    dataBlockText: dataBlockText,
+    pathTo: pathTo,
+    sectionsOf: sectionsOf,
+    hasTemplateSections: hasTemplateSections,
+    missingSections: missingSections,
+    starterPrompt: starterPrompt,
+    shellQuote: shellQuote,
+    startCommand: startCommand,
+    launchLink: launchLink
   };
 }));

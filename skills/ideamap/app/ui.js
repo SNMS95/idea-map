@@ -7,7 +7,8 @@
  *             button writes a new copy of the file, and a localStorage backup survives a crash.
  * Sections, in order:
  *   constants and state · page layout · text fitting · render · zoom · fold · selection ·
- *   banner · polling · local node updates · editor · standalone mode · debug handle · start.
+ *   banner · polling · local node updates · editor · focus and new terminal · standalone mode ·
+ *   debug handle · start.
  *
  * Text that comes from idea files (titles, summaries, details, notes, the slug) is only ever
  * written with textContent (d3 .text()), form .value or into an SVG <title>; never innerHTML,
@@ -43,11 +44,12 @@
   };
   // Highest priority first: only one banner shows at a time. "editor" (a failed save, add or
   // delete) shows as data-kind="error" but is a separate slot, so a poll clearing its own error
-  // never clears the editor's.
+  // never clears the editor's. "focus" (Set/Clear focus failed) is its own slot too, below the
+  // editor's, so it neither hides nor clears a refused save; it is dismissible.
   // "nobackup" (a backup could not be written) outranks the restore offer: it must be seen even
   // while an offer waits, and it is dismissible.
-  var BANNER_ORDER = ["conflict", "editor", "error", "nobackup", "backup", "skipped"];
-  var BANNER_DATA_KIND = { editor: "error" };
+  var BANNER_ORDER = ["conflict", "editor", "focus", "error", "nobackup", "backup", "skipped"];
+  var BANNER_DATA_KIND = { editor: "error", focus: "error" };
   var ROOT_ID = "root";
   var NO_ROOT_MESSAGE = "This brainstorm has no root idea (root.md), so there is nothing to draw.";
 
@@ -122,6 +124,7 @@
     header.append("span").attr("class", "brand").text("ideamap");
     dom.slug = header.append("span").attr("class", "slug");
     header.append("span").attr("class", "spacer");
+    buildFocusChip(header); // server mode only
     var zoomBox = header.append("div").attr("class", "zoom").attr("role", "group").attr("aria-label", "Zoom");
     headerButton(zoomBox, "zoom-out", "−", "Zoom out").on("click", function () { zoomBy(1 / ZOOM_STEP); });
     headerButton(zoomBox, "zoom-in", "+", "Zoom in").on("click", function () { zoomBy(ZOOM_STEP); });
@@ -231,6 +234,7 @@
     paths.enter().append("path").attr("class", "link").attr("d", linkPath)
       .merge(paths)
       .classed("orphan", function (l) { return state.orphans.has(l.target.data); });
+    applyLinkFocusClasses();
   }
 
   function renderNodes(layout) {
@@ -250,8 +254,10 @@
           select(d.data);
         }
       });
-    // The change glow sits outside the redrawn body so a redraw does not restart its fade.
+    // The change glow sits outside the redrawn body so a redraw does not restart its fade; the
+    // focus ring sits there too, so a parked (dimmed) idea still shows it at full strength.
     entered.append("rect").attr("class", "halo");
+    entered.append("rect").attr("class", "focus-ring");
     entered.append("g").attr("class", "body");
 
     var all = entered.merge(groups);
@@ -276,20 +282,26 @@
     var notes = state.detail === "notes" ? notesCount(node && node.notes) : 0;
     var tall = summary !== "" || notes > 0;
     var h = tall ? CARD_H_TALL : CARD_H_SHORT;
+    var gaps = templateGaps(node);
 
     g.attr("data-id", id)
       .attr("data-kind", kind)
       .attr("data-status", status)
       .attr("data-folded", folded ? "true" : "false")
       .attr("data-orphan", orphan ? "true" : "false")
+      .attr("data-incomplete", gaps.length ? "true" : "false")
+      .classed("incomplete", gaps.length > 0)
       .attr("aria-level", d.depth + 1)
       .attr("aria-label", title);
     g.select("rect.halo").attr("x", -5).attr("y", -h / 2 - 5)
       .attr("width", CARD_W + 10).attr("height", h + 10).attr("rx", 12);
+    g.select("rect.focus-ring").attr("x", -6).attr("y", -h / 2 - 6)
+      .attr("width", CARD_W + 12).attr("height", h + 12).attr("rx", 13);
 
     var body = g.select("g.body");
     body.selectAll("*").remove();
-    body.append("title").text(tooltipText(title, fields, orphan));
+    var showGaps = gaps.length > 0 && state.detail === "notes";
+    body.append("title").text(tooltipText(title, fields, orphan, showGaps ? gaps : []));
     body.append("rect").attr("class", "halo-select").attr("x", -3).attr("y", -h / 2 - 3)
       .attr("width", CARD_W + 6).attr("height", h + 6).attr("rx", 10);
     body.append("rect").attr("class", "card").attr("x", 0).attr("y", -h / 2)
@@ -297,16 +309,45 @@
     drawTitle(body, title, kind, status, orphan, tall ? -8 : 0);
     if (tall) drawSecondRow(body, summary, notes, 10);
     if (hasKids) drawFold(body, id, folded);
+    if (showGaps) drawIncompleteMark(body, gaps, h);
   }
 
-  function tooltipText(title, fields, orphan) {
+  function tooltipText(title, fields, orphan, gaps) {
     var lines = [title];
     if (orphan) {
       var parent = oneLine(fields.parent);
       lines.push(parent ? "⚠ Parent “" + parent + "” not found; shown under the root."
         : "⚠ No parent; shown under the root.");
     }
+    if (gaps.length) lines.push(missingText(gaps));
     return lines.join("\n");
+  }
+
+  function missingText(gaps) {
+    return "Missing: " + gaps.join(", ");
+  }
+
+  // The template sections an idea has started but not filled. An idea with no "### " section at all
+  // is unstructured (every v1 idea): never flagged. Cached per node object (a new one per change).
+  var gapsCache = new WeakMap();
+
+  function templateGaps(node) {
+    if (!node || typeof node !== "object") return [];
+    var gaps = gapsCache.get(node);
+    if (!gaps) {
+      gaps = Model.hasTemplateSections(node) ? Model.missingSections(node) : [];
+      gapsCache.set(node, gaps);
+    }
+    return gaps;
+  }
+
+  /** The notes-level mark of an incomplete idea: a small dotted ring on the card's top edge. */
+  function drawIncompleteMark(body, gaps, h) {
+    var mark = body.append("g").attr("class", "incomplete-mark")
+      .attr("transform", "translate(" + (CARD_W - 16) + "," + (-h / 2) + ")");
+    mark.append("title").text(missingText(gaps));
+    mark.append("circle").attr("class", "incomplete-hit").attr("r", 9);
+    mark.append("circle").attr("class", "incomplete-dot").attr("r", 5);
   }
 
   /** The title row: optional "⚠" (orphan) and "?" (question) marks, then the cut title. */
@@ -363,10 +404,15 @@
 
   function applyNodeClasses() {
     var now = Date.now();
+    var path = focusPath();
     dom.nodes.selectAll("g.node")
       .classed("selected", function (d) { return d.data === state.selected; })
       .classed("changed", function (d) { return (state.changedUntil.get(d.data) || 0) > now; })
-      .attr("aria-selected", function (d) { return d.data === state.selected ? "true" : "false"; });
+      .attr("aria-selected", function (d) { return d.data === state.selected ? "true" : "false"; })
+      .classed("focus", function (d) { return d.data === fx.focus; })
+      .attr("data-focus", function (d) { return d.data === fx.focus ? "true" : "false"; })
+      .classed("on-focus-path", function (d) { return path.has(d.data); })
+      .attr("data-onpath", function (d) { return path.has(d.data) ? "true" : "false"; });
   }
 
   // ---- zoom ----
@@ -558,6 +604,7 @@
     state.nodes = nodes;
     state.byId = next;
     state.loaded = true;
+    var focusChanged = takeFocusInfo(result); // tolerates a list without focus/project (standalone, older servers)
     dom.slug.text(state.store.slug || "");
     document.title = state.store.slug ? state.store.slug + " · ideamap" : "ideamap";
     editorSync(); // before the redraw, so the map shows the selection the editor settled on
@@ -566,7 +613,10 @@
       markChanged(changed);
       if (!redrawMap()) return; // its error banner stays; state.stale makes the next poll retry
       replayChangedGlow(changed);
+    } else if (focusChanged) {
+      applyFocusMarks(); // only classes change: no redraw, no refit, selection and folds untouched
     }
+    refreshFocusUi();
     if (!state.fitted && state.layout.length) state.fitted = zoomFit();
     setBanner("error", state.tree.root === null ? NO_ROOT_MESSAGE : null);
     showSkipped(result.warnings);
@@ -582,7 +632,9 @@
       state.tree = Model.buildTree(state.nodes);
       state.orphans = new Set(state.tree.orphans);
       state.folded.forEach(function (id) { if (!state.byId.has(id)) state.folded.delete(id); });
+      if (fx.focus !== null && !state.byId.has(fx.focus)) fx.focus = null; // e.g. deleted from the editor
       render();
+      refreshFocusUi(); // the focused idea's title may have changed
       state.stale = false;
       return true;
     } catch (e) {
@@ -749,6 +801,7 @@
     edDom.actions.appendChild(h("span", { class: "spacer" }));
     edDom.deleteBtn = h("button", { type: "button", id: "btn-delete", title: "Delete this idea and everything under it" }, "Delete…");
     edDom.confirm = null;
+    buildFocusActions(form); // server mode only
 
     form.addEventListener("submit", function (event) { // Enter in a one-line field
       event.preventDefault();
@@ -889,6 +942,8 @@
     setLocked(false);
     edDom.empty.hidden = node !== null;
     edDom.form.hidden = node === null;
+    hideStartCommand();
+    updateFocusActions();
     if (!node) return;
     var kind = str(node.fields && node.fields.kind);
     edDom.kind.textContent = hasOwn.call(KIND_LABELS, kind) ? KIND_LABELS[kind] : kind || "Idea";
@@ -949,6 +1004,7 @@
       ed.gone = false;
       setLocked(false);
       setBanner("editor", null);
+      updateFocusActions();
     }
     if (ed.conflict) {
       if (node.mtime !== ed.conflict.mtime) setConflict(node); // Reload / Keep mine use the newest
@@ -1098,6 +1154,7 @@
     setBanner("editor", "“" + shownTitle() + "” was deleted on disk. Your unsaved text is still in the editor: " +
       "copy what you need, then select another idea.");
     showSaveState();
+    updateFocusActions();
   }
 
   function setLocked(locked) {
@@ -1258,6 +1315,236 @@
       ed.busy = false;
       setActionsDisabled(ed.gone);
     }
+  }
+
+  /* ===== focus and new terminal (server mode only) ===== */
+  /*
+   * The focus is the idea Claude works on next; the server keeps it per user, outside the
+   * brainstorm (PUT/DELETE /api/focus), and list() reports it. The map marks the focused idea
+   * (.focus, data-focus) and the path from the root down to it (.on-focus-path, data-onpath, and the
+   * links between those ideas); the header chip names it. For the idea in the editor:
+   *  - "Set focus" / "Clear focus" (store.setFocus / store.clearFocus), applied at once on success;
+   *    a failure says the server's reason in its own banner slot (never the editor's).
+   *  - "Open in new terminal": a claude-cli:// link that opens Claude Code in the project with a
+   *    first prompt typed in (not sent); "Copy start command": the same as a shell command, shown in
+   *    a read-only box to copy by hand when the clipboard is not available.
+   * Nothing here exists unless the store has setFocus (a shared file's memory store has not), and
+   * the terminal actions only when the server named a project and the brainstorm and the idea are
+   * slugs (Model.starterPrompt): the prompt holds no idea text, and the path is quoted by the model.
+   * Polls move the marks without a redraw or refit and never touch the selection or the folds.
+   */
+
+  var COPIED_MS = 2000;
+  var fx = {
+    focus: null,        // the focused idea (always one the map has), or null
+    project: null,      // the project folder from the last list(), or null
+    busy: false,        // a Set/Clear focus request is running
+    path: new Set(),    // focusPath() cache: the ids from the root to the focus...
+    pathFor: null,      // ...for this focus...
+    pathTree: null,     // ...in this tree
+    copyTimer: null
+  };
+  var fxDom = {};
+
+  function canFocus() {
+    return !!state.store && typeof state.store.setFocus === "function";
+  }
+
+  /** The ids on the path from the root to the focus (the focus included); empty without one. */
+  function focusPath() {
+    if (fx.pathTree !== state.tree || fx.pathFor !== fx.focus) {
+      fx.pathTree = state.tree;
+      fx.pathFor = fx.focus;
+      fx.path = new Set(fx.focus === null ? [] : Model.pathTo(state.tree, fx.focus));
+    }
+    return fx.path;
+  }
+
+  /** Set the focus as far as the map knows (only an idea it has). -> whether it changed. */
+  function setFocusId(id) {
+    var next = typeof id === "string" && state.byId.has(id) ? id : null;
+    if (next === fx.focus) return false;
+    fx.focus = next;
+    return true;
+  }
+
+  /** The focus and project of a list() (either may be missing). -> whether anything shown changed. */
+  function takeFocusInfo(result) {
+    if (!canFocus()) return false;
+    var project = typeof result.project === "string" && result.project !== "" ? result.project : null;
+    var projectChanged = project !== fx.project;
+    fx.project = project;
+    return setFocusId(result.focus) || projectChanged;
+  }
+
+  function applyLinkFocusClasses() {
+    var path = focusPath();
+    dom.links.selectAll("path.link")
+      .classed("on-focus-path", function (l) { return path.has(l.target.data); }); // its source is then on it too
+  }
+
+  /** Move the marks to the current focus without redrawing anything. */
+  function applyFocusMarks() {
+    applyNodeClasses();
+    applyLinkFocusClasses();
+  }
+
+  function refreshFocusUi() {
+    updateFocusChip();
+    updateFocusActions();
+  }
+
+  // -- the header chip --
+
+  function buildFocusChip(header) {
+    if (!canFocus()) return;
+    var chip = fxDom.chip = header.append("span").attr("id", "focus-chip").attr("role", "status").attr("hidden", "").node();
+    fxDom.chipText = chip.appendChild(h("span", { id: "focus-text" }));
+    if (typeof state.store.clearFocus === "function") {
+      // no text: the × is drawn by CSS, so the chip's textContent is exactly "Focus: <title>"
+      var clear = chip.appendChild(h("button", {
+        type: "button", id: "focus-clear", "aria-label": "Clear focus", title: "Clear the focus"
+      }));
+      clear.addEventListener("click", function () { changeFocus(true); });
+    }
+  }
+
+  function updateFocusChip() {
+    if (!fxDom.chip) return;
+    var node = fx.focus === null ? null : state.byId.get(fx.focus);
+    var text = node ? "Focus: " + (oneLine(str(node.fields && node.fields.title)) || fx.focus) : "";
+    if (fxDom.chipText.textContent !== text) {
+      fxDom.chipText.textContent = text;
+      fxDom.chip.title = text ? text + " (Claude works on this idea next)" : "";
+    }
+    if (fxDom.chip.hidden !== !node) fxDom.chip.hidden = !node;
+  }
+
+  // -- the editor's actions --
+
+  function buildFocusActions(form) {
+    if (!canFocus()) return;
+    var row = fxDom.row = form.appendChild(h("div", { id: "focus-actions", class: "focus-actions", role: "group", "aria-label": "Focus" }));
+    fxDom.focusBtn = row.appendChild(h("button", { type: "button", id: "btn-focus" }, "Set focus"));
+    fxDom.newTerm = row.appendChild(h("a", {
+      id: "btn-newterm", class: "button", rel: "noopener", hidden: "",
+      "aria-label": "Open in new terminal: start Claude Code on this idea",
+      title: "Open Claude Code in a new terminal, in the project, with a first prompt for this idea typed in (not sent)"
+    }, "Open in new terminal"));
+    fxDom.copyBtn = row.appendChild(h("button", {
+      type: "button", id: "btn-copycmd", hidden: "",
+      "aria-label": "Copy start command: a shell command that starts Claude Code on this idea",
+      title: "Copy a shell command that starts Claude Code in the project on this idea"
+    }, "Copy start command"));
+    fxDom.copyState = row.appendChild(h("span", { id: "copy-state", class: "copy-state", role: "status" }));
+    fxDom.cmd = row.appendChild(h("input", {
+      type: "text", id: "start-cmd", readonly: "", hidden: "", spellcheck: "false", autocomplete: "off",
+      "aria-label": "Start command (copy it from here)"
+    }));
+    fxDom.focusBtn.addEventListener("click", function () { changeFocus(false); });
+    fxDom.copyBtn.addEventListener("click", copyStartCommand);
+  }
+
+  /** The link and the command that start Claude on `id`, or null when they cannot be offered. */
+  function startInfo(id) {
+    if (fx.project === null || id === null) return null;
+    var prompt = Model.starterPrompt(state.store.slug, id);
+    if (prompt === null) return null;
+    var link = Model.launchLink(fx.project, prompt);
+    var cmd = Model.startCommand(fx.project, prompt);
+    return link !== null && cmd !== null ? { link: link, cmd: cmd } : null;
+  }
+
+  function setAttr(el, name, value) {
+    if (value === null) {
+      if (el.hasAttribute(name)) el.removeAttribute(name);
+    } else if (el.getAttribute(name) !== value) {
+      el.setAttribute(name, value);
+    }
+  }
+
+  function updateFocusActions() {
+    if (!fxDom.row) return;
+    var id = ed.id;
+    var isFocus = id !== null && id === fx.focus;
+    var label = isFocus ? "Clear focus" : "Set focus";
+    if (fxDom.focusBtn.textContent !== label) fxDom.focusBtn.textContent = label;
+    setAttr(fxDom.focusBtn, "aria-label", isFocus ? "Clear focus: Claude stops working on this idea"
+      : "Set focus: Claude works on this idea next");
+    setAttr(fxDom.focusBtn, "title", isFocus ? "Clear the focus" : "Make this idea the focus: Claude works on it next");
+    fxDom.focusBtn.disabled = id === null || ed.gone || fx.busy;
+    var info = ed.gone ? null : startInfo(id);
+    fxDom.newTerm.hidden = !info;
+    fxDom.copyBtn.hidden = !info;
+    setAttr(fxDom.newTerm, "href", info ? info.link : null);
+    if (!info || (!fxDom.cmd.hidden && fxDom.cmd.value !== info.cmd)) hideStartCommand();
+  }
+
+  /** Set the focus to the editor's idea, or clear it (`clear`, or that idea already is the focus). */
+  async function changeFocus(clear) {
+    if (fx.busy || !canFocus()) return;
+    var id = ed.id;
+    var clearing = clear || (id !== null && id === fx.focus);
+    if (!clearing && (id === null || ed.gone)) return;
+    fx.busy = true;
+    updateFocusActions();
+    try {
+      // counted as a write: a poll that overlapped it could report the old focus, so it is dropped
+      var focus = await runWrite(function () {
+        return clearing ? state.store.clearFocus() : state.store.setFocus(id);
+      });
+      setBanner("focus", null);
+      if (setFocusId(clearing ? null : focus)) applyFocusMarks();
+    } catch (err) {
+      setBanner("focus", "Couldn’t " + (clearing ? "clear" : "set") + " the focus: " + ((err && err.message) || err) + ".", "", [
+        { id: "focus-dismiss", label: "OK", title: "Hide this message", onClick: function () { setBanner("focus", null); } }
+      ]);
+    } finally {
+      fx.busy = false;
+      refreshFocusUi();
+    }
+  }
+
+  /** Copy the start command; where the clipboard refuses, show it selected in a read-only box. */
+  async function copyStartCommand() {
+    var id = ed.id;
+    var info = ed.gone ? null : startInfo(id);
+    if (!info) return;
+    var copied = false;
+    try {
+      var clipboard = navigator.clipboard;
+      if (clipboard && typeof clipboard.writeText === "function") {
+        await clipboard.writeText(info.cmd);
+        copied = true;
+      }
+    } catch (e) {
+      copied = false; // not allowed here (no permission, not focused): the box below instead
+    }
+    if (ed.id !== id) return; // the user moved on meanwhile
+    if (copied) {
+      hideStartCommand();
+      showCopyState("Copied", COPIED_MS);
+    } else {
+      fxDom.cmd.value = info.cmd;
+      fxDom.cmd.hidden = false;
+      fxDom.cmd.focus();
+      fxDom.cmd.select();
+      showCopyState("Copy it from the box below", 0);
+    }
+  }
+
+  function showCopyState(text, ms) {
+    clearTimeout(fx.copyTimer);
+    fx.copyTimer = null;
+    fxDom.copyState.textContent = text;
+    if (ms) fx.copyTimer = setTimeout(function () { fxDom.copyState.textContent = ""; }, ms);
+  }
+
+  function hideStartCommand() {
+    if (!fxDom.cmd) return;
+    fxDom.cmd.hidden = true;
+    fxDom.cmd.value = "";
+    showCopyState("", 0);
   }
 
   /* ===== standalone mode (a shared file opened from disk) ===== */
@@ -1640,6 +1927,7 @@
       editor: function () {
         return { id: ed.id, dirty: isDirty(), saving: !!ed.inflight, conflict: !!ed.conflict, gone: ed.gone };
       },
+      get focus() { return fx.focus; },
       backupKey: function () { return sa.book ? sa.book.ownKey() : null; },
       backupOffers: function () {
         return sa.book ? sa.book.offers().map(function (o) { return { key: o.key, saved: o.saved }; }) : [];

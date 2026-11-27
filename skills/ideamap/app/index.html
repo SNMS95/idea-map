@@ -38,6 +38,10 @@
   --danger: #c53030;
   --danger-fg: #ffffff;
   --field-bg: #ffffff;
+  --focus: #7c3aed;
+  --focus-soft: rgba(124, 58, 237, 0.10);
+  --focus-fg: #5b21b6;
+  --incomplete: #b45309;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -70,6 +74,10 @@
     --danger: #f87171;
     --danger-fg: #1d2024;
     --field-bg: #15171a;
+    --focus: #a78bfa;
+    --focus-soft: rgba(167, 139, 250, 0.16);
+    --focus-fg: #ddd6fe;
+    --incomplete: #fbbf24;
   }
 }
 * { box-sizing: border-box; }
@@ -83,7 +91,7 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
   background: var(--surface); border-bottom: 1px solid var(--border);
 }
 #app > header .brand { font-weight: 700; letter-spacing: 0.01em; }
-#app > header .slug { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#app > header .slug { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 #app > header .spacer { flex: 1; }
 #app > header .zoom { display: flex; gap: 4px; }
 #app > header button {
@@ -92,6 +100,20 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 }
 #app > header button:hover { border-color: var(--muted); }
 #app > header button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* server mode: the focus chip, beside the zoom controls */
+#focus-chip {
+  display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 34ch; height: 30px;
+  padding: 0 3px 0 10px; border-radius: 15px; font-size: 13px;
+  color: var(--focus-fg); background: var(--focus-soft); border: 1px solid var(--focus);
+}
+#focus-chip[hidden] { display: none; }
+#focus-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+#app > header #focus-clear {
+  flex: none; min-width: 0; width: 22px; height: 22px; padding: 0; border-radius: 50%;
+  color: inherit; background: transparent; border-color: transparent; line-height: 1;
+}
+#app > header #focus-clear::before { content: "\00d7"; font-size: 16px; }
+#app > header #focus-clear:hover { background: var(--focus-soft); border-color: var(--focus); }
 /* standalone mode (a shared file): the unsaved-changes indicator and Save */
 #dirty { font-size: 12px; color: var(--muted); white-space: nowrap; }
 #dirty[data-dirty="true"] { color: var(--warn); font-weight: 600; }
@@ -179,6 +201,20 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #btn-preview[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
 .editor-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border); }
 .editor-actions .spacer { flex: 1; }
+/* the focus row: Set focus, Open in new terminal, Copy start command (server mode only) */
+.focus-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+#editor .focus-actions [hidden] { display: none; }
+#editor a.button {
+  display: inline-flex; align-items: center; height: 30px; padding: 0 12px; white-space: nowrap;
+  font: inherit; color: var(--fg); background: var(--bg); text-decoration: none;
+  border: 1px solid var(--border); border-radius: 6px;
+}
+#editor a.button:hover { border-color: var(--muted); }
+#editor a.button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#editor #btn-focus { color: var(--focus-fg); border-color: var(--focus); }
+#editor #btn-focus:hover { background: var(--focus-soft); }
+.copy-state { font-size: 12px; color: var(--muted); }
+#editor #start-cmd { flex-basis: 100%; font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 #editor #btn-delete { color: var(--danger); }
 #editor #btn-delete:hover { border-color: var(--danger); }
 #confirm {
@@ -194,6 +230,7 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #map:active { cursor: grabbing; }
 #map .link { fill: none; stroke: var(--link); stroke-width: 1.5; }
 #map .link.orphan { stroke-dasharray: 5 4; stroke: var(--warn); opacity: 0.7; }
+#map .link.on-focus-path { stroke: var(--focus); stroke-width: 2.5; stroke-dasharray: none; opacity: 0.8; }
 #map .node { cursor: pointer; }
 #map .node:focus { outline: none; }
 #map .node:focus-visible .card { stroke: var(--accent); stroke-width: 2; }
@@ -221,6 +258,16 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #map .node.selected .card { stroke: var(--accent); stroke-width: 2.5; stroke-dasharray: none; }
 #map .node.selected .halo-select { opacity: 1; }
 #map .halo-select { fill: none; stroke: var(--accent-soft); stroke-width: 6; opacity: 0; }
+
+/* the focus (server mode): a ring around the focused idea, a fainter one on the ideas above it */
+#map .focus-ring { fill: none; stroke: var(--focus); stroke-width: 1.5; opacity: 0; pointer-events: none; }
+#map .node.on-focus-path .focus-ring { opacity: 0.45; stroke-dasharray: 4 3; }
+#map .node.focus .focus-ring { opacity: 1; stroke-width: 2.5; stroke-dasharray: none; }
+
+/* an idea that started the template but left a required section empty (notes level only) */
+#map .incomplete-mark { cursor: help; }
+#map .incomplete-hit { fill: transparent; }
+#map .incomplete-dot { fill: var(--surface); stroke: var(--incomplete); stroke-width: 1.6; stroke-dasharray: 1.6 1.8; }
 
 /* external change: a glow that fades out over the 2 s the "changed" class is set */
 #map .halo { fill: none; stroke: var(--changed); stroke-width: 4; opacity: 0; }

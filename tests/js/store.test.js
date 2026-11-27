@@ -31,7 +31,7 @@ test("list() GETs /api/nodes, sets slug and returns nodes + warnings", async (t)
   const calls = stubFetch(t, () => ({ json: { slug: "demo", nodes: [NODE], warnings: ["x.md: bad"] } }));
   const store = S.createServerStore("http://h:1");
   const result = await store.list();
-  assert.deepEqual(result, { nodes: [NODE], warnings: ["x.md: bad"] });
+  assert.deepEqual(result, { nodes: [NODE], warnings: ["x.md: bad"], focus: null, project: null }); // an older server
   assert.equal(store.slug, "demo");
   assert.equal(calls[0].url, "http://h:1/api/nodes");
   assert.equal(calls[0].init.method, "GET");
@@ -94,6 +94,67 @@ test("errors carry the HTTP status and the server's message", async (t) => {
     assert.equal(err.conflict, undefined);
     return true;
   });
+});
+
+test("server list passes focus and project through; setFocus/clearFocus hit /api/focus with JSON bodies and map errors", async (t) => {
+  let reply = { json: { slug: "demo", nodes: [NODE], warnings: [], focus: "a", project: "/p/My Project's" } };
+  const calls = stubFetch(t, () => reply);
+  const store = S.createServerStore();
+  assert.equal(typeof store.setFocus, "function");
+  assert.equal(typeof store.clearFocus, "function");
+  assert.deepEqual(await store.list(), { nodes: [NODE], warnings: [], focus: "a", project: "/p/My Project's" });
+  // anything that is not a slug id or a non-empty path is no focus / no project
+  for (const [focus, project] of [[5, 5], ["A B", ""], ["", {}], [null, null], [["a"], ["/p"]], ["a".repeat(65), true]]) {
+    reply = { json: { slug: "demo", nodes: [NODE], warnings: [], focus, project } };
+    const result = await store.list();
+    assert.equal(result.focus, null, JSON.stringify(focus));
+    assert.equal(result.project, null, JSON.stringify(project));
+  }
+
+  reply = { json: { focus: "a" } };
+  assert.equal(await store.setFocus("a"), "a");
+  let last = calls[calls.length - 1];
+  assert.equal(last.url, "/api/focus");
+  assert.equal(last.init.method, "PUT");
+  assert.equal(last.init.headers["Content-Type"], "application/json");
+  assert.deepEqual(last.body, { id: "a" });
+
+  reply = { json: { focus: null } };
+  assert.equal(await store.clearFocus(), null);
+  last = calls[calls.length - 1];
+  assert.equal(last.url, "/api/focus");
+  assert.equal(last.init.method, "DELETE");
+  assert.equal(last.body, undefined);
+
+  for (const [status, error] of [[503, "cannot store the focus (state folder unavailable)"], [404, "no such idea: a"],
+    [400, "invalid id"], [403, "forbidden: unexpected Origin header"]]) {
+    reply = { status, json: { error } };
+    for (const call of [() => store.setFocus("a"), () => store.clearFocus()]) {
+      await assert.rejects(call(), (err) => {
+        assert.equal(err.status, status);
+        assert.equal(err.message, error);
+        return true;
+      });
+    }
+  }
+  for (const odd of [null, {}, { focus: 5 }, ["a"]]) { // a 200 that is not the documented answer
+    reply = { json: odd };
+    await assert.rejects(store.setFocus("a"), (err) => err.status === 0 && err.message === "unexpected answer from the server");
+  }
+  reply = { json: { focus: "b" } }; // the server put a different idea in focus: not what was asked
+  await assert.rejects(store.setFocus("a"), (err) => err.status === 0);
+  reply = { json: { focus: "a" } };
+  await assert.rejects(store.clearFocus(), (err) => err.status === 0);
+});
+
+test("memory store has no setFocus/clearFocus and list() has no focus", async () => {
+  const store = S.createMemoryStore([{ id: "root", fields: { kind: "topic" }, details: "", notes: "" }], "demo");
+  assert.equal(store.setFocus, undefined);
+  assert.equal(store.clearFocus, undefined);
+  assert.equal("setFocus" in store, false);
+  const result = await store.list();
+  assert.equal("focus" in result, false);
+  assert.equal("project" in result, false);
 });
 
 test("a network failure rejects with status 0", async (t) => {

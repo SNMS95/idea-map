@@ -294,3 +294,171 @@ test("dataBlockText keeps the order of fields", () => {
   const nodes = [{ id: "a", fields: { z: "1", a: "2", m: "3" }, details: "", notes: "" }];
   assert.deepEqual(Object.keys(JSON.parse(M.dataBlockText("s", nodes)).nodes[0].fields), ["z", "a", "m"]);
 });
+
+// ---- v2: sections, focus path, start command and deep link ----
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+
+const SECTION_CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "fixtures", "sections_cases.json"), "utf8"));
+
+function idea(kind, details) {
+  return { id: "x", fields: { title: "X", parent: "root", kind }, details, notes: "" };
+}
+
+test("exports the v2 helpers", () => {
+  for (const name of ["pathTo", "missingSections", "sectionsOf", "hasTemplateSections", "starterPrompt",
+    "shellQuote", "startCommand", "launchLink"]) {
+    assert.equal(typeof M[name], "function", name);
+  }
+});
+
+test("missingSections agrees with the shared cases file", () => {
+  assert.equal(SECTION_CASES.length, 36);
+  for (const c of SECTION_CASES) {
+    assert.deepEqual(M.missingSections(idea(c.kind, c.details)), c.missing, c.name);
+  }
+});
+
+test("missingSections looks the kind up exactly and tolerates odd nodes", () => {
+  for (const kind of ["constructor", "toString", "__proto__", "hasOwnProperty", " option", "Option", "option "]) {
+    assert.deepEqual(M.missingSections(idea(kind, "")), [], kind);
+  }
+  assert.deepEqual(M.missingSections(idea("topic", "")), ["Problem"]);
+  for (const odd of [null, undefined, {}, { fields: null }, { fields: { kind: 5 } }, { fields: { kind: "option" }, details: 7 }]) {
+    assert.ok(Array.isArray(M.missingSections(odd)), JSON.stringify(odd));
+  }
+  assert.deepEqual(M.missingSections({ fields: { kind: "option" } }), ["Hypothesis", "For / Against", "Cheapest test"]);
+  const required = M.missingSections(idea("option", ""));
+  required.push("mutated");
+  assert.deepEqual(M.missingSections(idea("option", "")), ["Hypothesis", "For / Against", "Cheapest test"]);
+});
+
+test("sectionsOf and hasTemplateSections use the same scan (fences, exact ### )", () => {
+  assert.deepEqual(M.sectionsOf("intro\n### A\n body \n\n### B\n```\n### C\n```\n####  D\n"), [
+    { heading: "A", body: "body" },
+    { heading: "B", body: "```\n### C\n```\n####  D" },
+  ]);
+  assert.deepEqual(M.sectionsOf(""), []);
+  assert.deepEqual(M.sectionsOf(null), []);
+  assert.equal(M.hasTemplateSections(idea("option", "plain text\n#### not one\n ### nor this")), false);
+  assert.equal(M.hasTemplateSections(idea("option", "### Hypothesis\n")), true);
+  assert.equal(M.hasTemplateSections(idea("option", "```\n### Hypothesis\n```")), false);
+  assert.equal(M.hasTemplateSections({ id: "x" }), false);
+});
+
+test("the research-demo example: only calibration is incomplete; visual-id has no structured ideas", () => {
+  const nodes = require("node:fs").readdirSync(path.join(__dirname, "..", "..", "examples", "research-demo"))
+    .filter((name) => name.endsWith(".md"))
+    .map((name) => {
+      const text = fs.readFileSync(path.join(__dirname, "..", "..", "examples", "research-demo", name), "utf8");
+      const kind = /^kind: *(\S*)/m.exec(text)[1];
+      const body = text.split("\n---\n").slice(1).join("\n---\n").split("\n## Notes")[0];
+      return { name, node: idea(kind, body) };
+    });
+  const flagged = nodes.filter((n) => M.hasTemplateSections(n.node) && M.missingSections(n.node).length > 0)
+    .map((n) => n.name);
+  assert.deepEqual(flagged, ["calibration.md"]);
+  const cal = nodes.find((n) => n.name === "calibration.md").node;
+  assert.deepEqual(M.missingSections(cal), ["Cheapest test"]);
+  const visual = path.join(__dirname, "..", "..", "examples", "visual-id");
+  for (const name of fs.readdirSync(visual).filter((n) => n.endsWith(".md"))) {
+    const text = fs.readFileSync(path.join(visual, name), "utf8");
+    assert.equal(M.hasTemplateSections(idea("option", text)), false, name);
+  }
+});
+
+test("pathTo returns root..id, [] for unknown, and survives ids like constructor", () => {
+  const tree = M.buildTree([
+    rootNode(), mk("q", "root"), mk("a", "q"), mk("constructor", "a"), mk("__proto__", "root"), mk("lost", "ghost"),
+  ]);
+  assert.deepEqual(M.pathTo(tree, "root"), ["root"]);
+  assert.deepEqual(M.pathTo(tree, "a"), ["root", "q", "a"]);
+  assert.deepEqual(M.pathTo(tree, "constructor"), ["root", "q", "a", "constructor"]);
+  assert.deepEqual(M.pathTo(tree, "__proto__"), ["root", "__proto__"]);
+  assert.deepEqual(M.pathTo(tree, "lost"), ["root", "lost"]); // an orphan hangs under the root
+  for (const id of ["nope", "toString", "hasOwnProperty", "", null, undefined, 5]) {
+    assert.deepEqual(M.pathTo(tree, id), [], String(id));
+  }
+  assert.deepEqual(M.pathTo({ root: null, children: {}, orphans: [] }, "root"), []);
+  assert.deepEqual(M.pathTo(null, "root"), []);
+  // a hand-made tree with a loop below the root still terminates
+  const loopy = { root: "root", children: { root: ["a"], a: ["b"], b: ["a"] } };
+  assert.deepEqual(M.pathTo(loopy, "b"), ["root", "a", "b"]);
+  assert.deepEqual(M.pathTo(loopy, "c"), []);
+});
+
+const PROMPT_FOR = (slug, id) => "Continue the idea map brainstorms/" + slug + " on branch " + id +
+  ": use the ideamap skill's context command and pick up from its State of play.";
+
+test("starterPrompt only for slug-shaped input and never includes a title", () => {
+  assert.equal(M.starterPrompt("research-demo", "calibration"), PROMPT_FOR("research-demo", "calibration"));
+  assert.equal(M.starterPrompt("a", "root"), PROMPT_FOR("a", "root"));
+  assert.equal(M.starterPrompt("x".repeat(64), "y".repeat(64)), PROMPT_FOR("x".repeat(64), "y".repeat(64)));
+  for (const [slug, id] of [
+    ["", "a"], ["a", ""], ["My Ideas", "a"], ["a", "A"], ["a", "a b"], ["a", "a\n"], ["a\n", "a"], ["a/b", "a"],
+    ["a", "../x"], ["café", "a"], ["a", "x".repeat(65)], ["x".repeat(65), "a"], [null, "a"], ["a", null],
+    [5, "a"], ["a", ["a"]], ["a", "a;rm"], ["a", "a'b"], ["a", "ａ"],
+  ]) {
+    assert.equal(M.starterPrompt(slug, id), null, JSON.stringify([slug, id]));
+  }
+});
+
+function shellRoundTrip(quoted) {
+  return execFileSync("sh", ["-c", "printf %s " + quoted], { encoding: "utf8" });
+}
+
+test("shellQuote handles ' \" $() backticks spaces and refuses control characters", () => {
+  const samples = [
+    "plain", "with space", "it's", "a'b'c", "'", "''", "\"double\"", "$(touch /tmp/ideamap-pwned)", "`id`",
+    "$HOME", "${HOME}", "back\\slash", "\\", "*", "~", "~/x", "a;b|c&d>e<f", "-n", "-e x", "--", "日本語 café",
+    "\u{1F600}", "!event", "#hash", "a  b", " lead", "trail ", "",
+  ];
+  for (const s of samples) {
+    const quoted = M.shellQuote(s);
+    assert.equal(typeof quoted, "string", s);
+    assert.ok(quoted.startsWith("'") && quoted.endsWith("'"), quoted);
+    assert.equal(shellRoundTrip(quoted), s, s);
+  }
+  assert.equal(M.shellQuote("it's"), "'it'\\''s'");
+  assert.equal(M.shellQuote(""), "''");
+  for (const bad of ["a\nb", "a\rb", "a\tb", "\x00", "a\x1bb", "\x7f", "\x1f", "x\n"]) {
+    assert.equal(M.shellQuote(bad), null, JSON.stringify(bad));
+  }
+  for (const notText of [null, undefined, 5, {}, ["a"], true]) {
+    assert.equal(M.shellQuote(notText), null, String(notText));
+  }
+});
+
+test("startCommand and launchLink encode a project path with spaces and quotes and are null for newline paths", () => {
+  const project = "/Users/me/My Project's \"best\" $(x) `y`";
+  const prompt = PROMPT_FOR("research-demo", "calibration");
+  const cmd = M.startCommand(project, prompt);
+  assert.equal(cmd, "cd " + M.shellQuote(project) + " && claude " + M.shellQuote(prompt));
+  assert.equal(cmd, "cd '/Users/me/My Project'\\''s \"best\" $(x) `y`' && claude 'Continue the idea map " +
+    "brainstorms/research-demo on branch calibration: use the ideamap skill'\\''s context command and pick up " +
+    "from its State of play.'");
+  // what a shell makes of the command's two arguments
+  const parts = execFileSync("sh", ["-c", "printf '%s\\n' " + M.shellQuote(project) + " " + M.shellQuote(prompt)],
+    { encoding: "utf8" });
+  assert.equal(parts, project + "\n" + prompt + "\n");
+
+  const link = M.launchLink(project, prompt);
+  assert.equal(link, "claude-cli://open?cwd=" + encodeURIComponent(project) + "&q=" + encodeURIComponent(prompt));
+  const url = new URL(link);
+  assert.equal(url.protocol, "claude-cli:");
+  assert.equal(url.searchParams.get("cwd"), project);
+  assert.equal(url.searchParams.get("q"), prompt);
+  assert.equal(M.launchLink("/a&q=evil#x", prompt), "claude-cli://open?cwd=%2Fa%26q%3Devil%23x&q=" + encodeURIComponent(prompt));
+
+  for (const bad of ["/a\nb", "/a\rb", "/a\tb", "/a\x00", "/a\x1b[31m", "", "/", null, undefined, 5, "\ud800"]) {
+    assert.equal(M.startCommand(bad, prompt), null, JSON.stringify(bad));
+    assert.equal(M.launchLink(bad, prompt), null, JSON.stringify(bad));
+  }
+  for (const badPrompt of [null, "", "a\nb", 5]) {
+    assert.equal(M.startCommand("/p", badPrompt), null, JSON.stringify(badPrompt));
+    assert.equal(M.launchLink("/p", badPrompt), null, JSON.stringify(badPrompt));
+  }
+  assert.equal(M.startCommand("/p", prompt), "cd '/p' && claude " + M.shellQuote(prompt));
+});

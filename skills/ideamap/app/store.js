@@ -12,6 +12,10 @@
  *   remove(id)           -> string[] (the deleted ids: the node and its descendants)
  *   isDirty()            -> whether there are changes not saved anywhere yet (sync; always false
  *                        for the server store, which writes every change to disk)
+ * The server store also has (the memory store has neither: their absence hides the focus controls):
+ *   list()               -> also {focus: id|null, project: path|null} (null from an older server)
+ *   setFocus(id)         -> id     PUT /api/focus: the idea Claude should work on next
+ *   clearFocus()         -> null   DELETE /api/focus
  *
  * Other failures reject with an Error whose `status` is the HTTP status (0 for network errors
  * and timeouts) and whose message is the server's `error` text when it sent one. The memory
@@ -30,6 +34,8 @@
   "use strict";
 
   var NODES_PATH = "/api/nodes";
+  var FOCUS_PATH = "/api/focus";
+  var FOCUS_ID_RE = /^[a-z0-9-]{1,64}$/;
   var TIMEOUT_MS = 10000; // a hung request must not stall polling forever
 
   function requestError(status, message, extra) {
@@ -82,7 +88,12 @@
           throw requestError(0, "unexpected answer from the server");
         }
         store.slug = data.slug;
-        return { nodes: data.nodes, warnings: Array.isArray(data.warnings) ? data.warnings : [] };
+        return {
+          nodes: data.nodes,
+          warnings: Array.isArray(data.warnings) ? data.warnings : [],
+          focus: typeof data.focus === "string" && FOCUS_ID_RE.test(data.focus) ? data.focus : null,
+          project: typeof data.project === "string" && data.project !== "" ? data.project : null
+        };
       },
 
       update: function (id, change, mtime) {
@@ -106,7 +117,19 @@
         return data.deleted;
       },
 
-      isDirty: function () { return false; }
+      isDirty: function () { return false; },
+
+      setFocus: async function (id) {
+        var data = await request("PUT", prefix + FOCUS_PATH, { id: id });
+        if (!data || data.focus !== id) throw requestError(0, "unexpected answer from the server");
+        return data.focus;
+      },
+
+      clearFocus: async function () {
+        var data = await request("DELETE", prefix + FOCUS_PATH);
+        if (!data || data.focus !== null) throw requestError(0, "unexpected answer from the server");
+        return null;
+      }
     };
     return store;
   }

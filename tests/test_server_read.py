@@ -410,6 +410,15 @@ class ProjectDirTests(unittest.TestCase):
         with mock.patch("os.path.realpath", return_value=fine):
             self.assertEqual(project_dir(Path("ignored")), os.sep.join(["", "tmp", "pro ject"]))
 
+    def test_a_project_that_would_be_the_filesystem_root_gives_none(self):
+        # <root>/brainstorms/<slug>: the "project" would be the whole disk, never a sensible place to start in
+        for fake in (os.sep.join(["", "brainstorms", "demo"]), os.sep + os.sep.join(["", "brainstorms", "demo"])):
+            with self.subTest(fake=fake), mock.patch("os.path.realpath", return_value=fake):
+                self.assertIsNone(project_dir(Path("ignored")))
+        one_down = os.sep.join(["", "p", "brainstorms", "demo"])
+        with mock.patch("os.path.realpath", return_value=one_down):
+            self.assertEqual(project_dir(Path("ignored")), os.sep + "p")
+
     def test_a_folder_that_cannot_be_resolved_gives_none(self):
         for error in (OSError("boom"), ValueError("embedded null byte")):
             with mock.patch("os.path.realpath", side_effect=error):
