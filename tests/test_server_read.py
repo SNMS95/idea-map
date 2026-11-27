@@ -327,6 +327,19 @@ class NodesFocusAndProjectTests(unittest.TestCase):
         symlink_or_skip(elsewhere, self.root / "proj" / "brainstorms" / "linked")
         self.assertIsNone(self.listing(self.root / "proj" / "brainstorms" / "linked")["project"])
 
+    def test_the_slug_and_the_project_both_come_from_the_real_folder(self):
+        # the app's starter prompt names brainstorms/<slug> and its command cds to <project>: they must agree
+        real = self.brainstorm("x", "brainstorms", "bar")
+        (self.root / "proj" / "brainstorms").mkdir(parents=True)
+        link = self.root / "proj" / "brainstorms" / "foo"
+        symlink_or_skip(real, link)
+        body = self.listing(link)
+        self.assertEqual((body["project"], body["slug"]), (str(self.root / "x"), "bar"))
+        plain = self.listing(self.brainstorm("p2", "brainstorms", "plain"))
+        self.assertEqual((plain["project"], plain["slug"]), (str(self.root / "p2"), "plain"))
+        loose = self.listing(self.brainstorm("loose-one"))  # no project: the slug is still the folder's name
+        self.assertEqual((loose["project"], loose["slug"]), (None, "loose-one"))
+
     def test_a_project_path_that_is_not_one_plain_line_gives_null(self):
         try:
             folder = self.brainstorm("pro\nject", "brainstorms", "demo")

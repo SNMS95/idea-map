@@ -22,8 +22,9 @@ The prompt hook reads these on every prompt, so everything here is built to be q
   about. A file that fails any check counts as missing.
 * `prune_sessions` removes only files named like the ones `write_session` makes (64 lowercase hex characters
   and ``.json``), through a descriptor of the folder where the system has them.
-* Only the standard modules ``os``, ``json``, ``hashlib``, ``stat``, ``time`` (and ``re``, which `nodes`
-  has loaded anyway) are imported, and nothing at import time touches the disk.
+* Only the standard modules ``os``, ``json``, ``hashlib``, ``stat``, ``time``, ``pathlib`` and ``typing`` (and
+  ``re``, which `nodes` has loaded anyway) are imported, besides ideamap's own `safeio` and `nodes` (and `activity`,
+  for `unavailable_message` only, when it is called), and nothing at import time touches the disk.
 
 What this does not do, as `safeio` says of its own files: only the last component of the state folder's path
 is looked at, and there is a gap between that look and the use of a folder. Somebody who can write to the
@@ -84,6 +85,18 @@ def _base() -> Optional[Path]:
         return Path(local) / "ideamap" if local and os.path.isabs(local) else None
     home = os.path.expanduser("~")  # stays "~" when there is no home folder
     return Path(home) / ".local" / "state" / "ideamap" if os.path.isabs(home) else None
+
+
+def unavailable_message(failed: str) -> str:
+    """The error for `failed` (``"cannot store the focus"``) when the state folder cannot be used: where the folder
+    is (escaped to one printable line) and what it must be. Used by the `focus` command and the focus API."""
+    from ideamap_lib.activity import printable_path  # only on this error path: the hook never needs it from here
+
+    base = _base()
+    if base is None:
+        return "%s: there is no state folder (set IDEAMAP_STATE_DIR to an absolute path)" % failed
+    return "%s: the state folder %s is unavailable; it must be a folder you own that only you can write to (chmod 700)" % (
+        failed, printable_path(base))
 
 
 def _mine(uid: int) -> bool:

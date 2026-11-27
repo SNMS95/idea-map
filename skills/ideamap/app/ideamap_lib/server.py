@@ -52,7 +52,6 @@ NODE_PREFIX = "/api/nodes/"
 FOCUS_PATH = "/api/focus"
 ALLOW = "GET, PUT, POST, DELETE"
 FOCUS_ALLOW = "PUT, DELETE"
-FOCUS_UNAVAILABLE = "cannot store the focus (state folder unavailable)"
 MAX_BODY = 1024 * 1024
 CREATABLE_KINDS = ("question", "option")
 ENUMS = {"status": STATUSES, "kind": KINDS}
@@ -208,7 +207,9 @@ class Handler(BaseHTTPRequestHandler):
     def _get_nodes(self) -> None:
         folder = self.server.folder
         nodes, warnings = load_folder(folder)
-        slug = Path(os.path.abspath(str(folder))).name  # `serve .` has the folder name "": use the directory's own
+        # the real folder's name, as `project_dir` takes the real path: the app's starter prompt (brainstorms/<slug>)
+        # and its command (cd <project>) then agree for a symlinked folder; `serve .` gets the directory's own name too
+        slug = Path(os.path.realpath(str(folder))).name
         focus = state.read_focus(folder)  # the one read of the state this poll makes
         focused = focus["id"] if focus is not None and focus["id"] in {n.id for n in nodes} else None
         self._send_json(
@@ -315,14 +316,14 @@ class Handler(BaseHTTPRequestHandler):
             if node_id not in {n.id for n in nodes}:
                 raise ApiError(404, "no such idea: " + node_id)
             if not state.write_focus(folder, node_id):
-                raise ApiError(503, FOCUS_UNAVAILABLE)
+                raise ApiError(503, state.unavailable_message("cannot store the focus"))
         self._send_json(200, {"focus": node_id})
 
     def _delete_focus(self) -> None:
         """Clear the focus; fine when there is none."""
         with self.server.write_lock:
             if not state.clear_focus(self.server.folder):
-                raise ApiError(503, FOCUS_UNAVAILABLE)
+                raise ApiError(503, state.unavailable_message("cannot clear the focus"))
         self._send_json(200, {"focus": None})
 
     # -- helpers for the write handlers --

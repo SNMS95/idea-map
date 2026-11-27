@@ -190,7 +190,12 @@ class WarningOutputTests(unittest.TestCase):
         self.assertTrue(lines[-1].startswith("error: "))
 
 
-UNAVAILABLE = "cannot store the focus (state folder unavailable)"
+STATE_HINT = "it must be a folder you own that only you can write to (chmod 700)"
+
+
+def unavailable(what: str, where: Path) -> str:
+    """What `focus` says when the state folder cannot be used: what failed, where the folder is, what it must be."""
+    return "cannot %s the focus: the state folder %s is unavailable; %s" % (what, printable_path(where), STATE_HINT)
 
 
 class FocusCase(unittest.TestCase):
@@ -300,12 +305,32 @@ class FocusCommandTests(FocusCase):
                 if self.state.exists() or self.state.is_symlink():
                     self.state.unlink()
                 self.break_state(how)
-                self.assertEqual(run_main(["focus", self.folder, "ensemble"]), (2, "", "error: %s\n" % UNAVAILABLE))
+                self.assertEqual(run_main(["focus", self.folder, "ensemble"]),
+                                 (2, "", "error: %s\n" % unavailable("store", self.state)))
                 self.assertEqual(run_main(["focus", self.folder]), (0, "", ""))  # showing is quiet
-                code, out, err = run_main(["focus", self.folder, "--clear"])
-                self.assertEqual((code, out), (2, ""))
-                self.assertTrue(err.startswith("error: "), err)
+                self.assertEqual(run_main(["focus", self.folder, "--clear"]),
+                                 (2, "", "error: %s\n" % unavailable("clear", self.state)))
         self.assertEqual(os.listdir(str(self.root / "elsewhere")), [])
+
+    def test_the_state_folder_in_the_message_is_one_printable_line(self):
+        try:
+            odd = self.root / "st\nate\x1b[2K"
+            odd.write_text("not a folder", encoding="utf-8")
+        except (OSError, ValueError):
+            self.skipTest("this file system refuses file names with control characters")
+        with mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(odd)}):
+            code, out, err = run_main(["focus", self.folder, "ensemble"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "error: %s\n" % unavailable("store", odd))
+        self.assertIn("st\\nate\\x1b[2K", err)
+        self.assertNotIn("\x1b", err)
+
+    def test_without_any_place_for_the_state_the_message_says_how_to_give_one(self):
+        with mock.patch.object(state, "_base", return_value=None):
+            code, out, err = run_main(["focus", self.folder, "ensemble"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "error: cannot store the focus: there is no state folder (set IDEAMAP_STATE_DIR to an "
+                              "absolute path)\n")
 
     def test_focus_marks_the_session_only_when_the_session_id_is_set(self):
         key = state.folder_key(self.folder)

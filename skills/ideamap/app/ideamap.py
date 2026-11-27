@@ -151,7 +151,7 @@ def cmd_focus(args: argparse.Namespace) -> int:
         raise CliError("no root.md in %s" % printable_path(folder))
     if args.clear:
         if not state.clear_focus(folder):
-            raise CliError("cannot clear the focus (state folder unavailable)")
+            raise CliError(state.unavailable_message("cannot clear the focus"))
         print("focus cleared")
         return 0
     if args.id is None:
@@ -162,7 +162,7 @@ def cmd_focus(args: argparse.Namespace) -> int:
     if not any(node.id == args.id for node in nodes):
         raise CliError("no such idea: %s" % args.id)
     if not state.write_focus(folder, args.id):
-        raise CliError("cannot store the focus (state folder unavailable)")
+        raise CliError(state.unavailable_message("cannot store the focus"))
     sid = state.session_id()
     if sid is not None:  # best effort: the focus itself is stored
         record = state.read_session(sid)

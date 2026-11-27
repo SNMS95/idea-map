@@ -689,7 +689,13 @@ class PlantedTempFileTests(WriteApiTestCase):
                     self.assertEqual(mode & 0o002, 0)  # never world-writable, never forced to 0600
 
 
-STATE_ERROR = "cannot store the focus (state folder unavailable)"
+STATE_HINT = "it must be a folder you own that only you can write to (chmod 700)"
+
+
+def state_error(what: str, where) -> str:
+    """The 503 text of the focus routes: what failed, the state folder (escaped) and what it must be."""
+    return "cannot %s the focus: the state folder %s is unavailable; %s" % (what, printable_path(Path(where)), STATE_HINT)
+
 FOREIGN = (
     ("Host", "evil.example"),
     ("Origin", "http://evil.example"),
@@ -1067,8 +1073,9 @@ class FocusStateUnavailableTests(WriteApiTestCase):
         for label, value in self.unusable(root):
             with self.subTest(label), mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(value)}), \
                     serving(self.folder) as base:
-                for method, body in (("PUT", {"id": "o1"}), ("DELETE", None)):
-                    self.assertEqual(req(base, method, "/api/focus", body), (503, {"error": STATE_ERROR}), method)
+                for method, body, what in (("PUT", {"id": "o1"}, "store"), ("DELETE", None, "clear")):
+                    self.assertEqual(req(base, method, "/api/focus", body),
+                                     (503, {"error": state_error(what, value)}), method)
                 status, listing = req(base, "GET", "/api/nodes")
                 self.assertEqual(status, 200)
                 self.assertIsNone(listing["focus"])
@@ -1087,10 +1094,11 @@ class FocusStateUnavailableTests(WriteApiTestCase):
         self.assertFalse((root / "missing").exists())
 
     def test_a_failing_focus_write_does_not_hold_the_lock(self):
+        where = os.environ["IDEAMAP_STATE_DIR"]
         with mock.patch.object(state, "write_focus", return_value=False):
-            self.assertEqual(req(self.base, "PUT", "/api/focus", {"id": "o1"}), (503, {"error": STATE_ERROR}))
+            self.assertEqual(req(self.base, "PUT", "/api/focus", {"id": "o1"}), (503, {"error": state_error("store", where)}))
         with mock.patch.object(state, "clear_focus", return_value=False):
-            self.assertEqual(req(self.base, "DELETE", "/api/focus"), (503, {"error": STATE_ERROR}))
+            self.assertEqual(req(self.base, "DELETE", "/api/focus"), (503, {"error": state_error("clear", where)}))
         status, _ = req(self.base, "POST", "/api/nodes", {"parent": "q1", "kind": "option", "title": "Again"})
         self.assertEqual(status, 201)  # would hang if the lock were still held
 
