@@ -205,14 +205,19 @@ def _parse_entry(raw: bytes) -> Optional[dict]:
     return entry
 
 
-def printable_path(path: Path) -> str:
-    """`path` as one line of plain text: anything but a printable character becomes an escape.
+def printable_text(text: str) -> str:
+    """`text` as one line of plain text: anything but a printable character becomes an escape.
 
-    The text ends up in front of Claude (the hook's output), and a folder name can hold line
-    breaks and instructions. Line breaks, other control characters and the Unicode line and
+    Text that comes from the disk (a folder or file name) ends up in front of Claude, and a name can
+    hold line breaks and instructions. Line breaks, other control characters and the Unicode line and
     paragraph separators are not printable, so ``\\n`` and the like replace them.
     """
-    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in str(path))
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
+def printable_path(path: Path) -> str:
+    """`path` as one line of plain text (see `printable_text`)."""
+    return printable_text(str(path))
 
 
 def format_changes(folder: Path, entries: List[dict]) -> str:

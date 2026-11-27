@@ -161,5 +161,104 @@
     "kind": "option",
     "details": "### Hypothesis\nA guess.\n\n### For / Against\nFor: x. Against: y.\n\n### Cheapest test\nRun it once.\n### State of play\n\n",
     "missing": []
+  },
+  {
+    "name": "a body of only a file separator (U+001C) is content",
+    "kind": "option",
+    "details": "### Hypothesis\n\u001c\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": []
+  },
+  {
+    "name": "a body of only a next-line character (U+0085) is content",
+    "kind": "option",
+    "details": "### Hypothesis\n\u0085\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": []
+  },
+  {
+    "name": "a body of only a byte order mark (U+FEFF) is content",
+    "kind": "option",
+    "details": "### Hypothesis\n\ufeff\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": []
+  },
+  {
+    "name": "a body of only a no-break space (U+00A0) is content",
+    "kind": "option",
+    "details": "### Hypothesis\n\u00a0\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": []
+  },
+  {
+    "name": "a body of only vertical tab and form feed is blank",
+    "kind": "option",
+    "details": "### Hypothesis\n\u000b\f\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": [
+      "Hypothesis"
+    ]
+  },
+  {
+    "name": "a fence opener preceded by a file separator (U+001C) is not a fence",
+    "kind": "option",
+    "details": "### Hypothesis\nA.\n\u001c```\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": []
+  },
+  {
+    "name": "a fence opener preceded by a no-break space (U+00A0) is not a fence",
+    "kind": "option",
+    "details": "### Hypothesis\nA.\n\u00a0```\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": []
+  },
+  {
+    "name": "a fence opener preceded by a tab and spaces is a fence",
+    "kind": "option",
+    "details": "### Hypothesis\nA.\n \t ```\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": [
+      "For / Against",
+      "Cheapest test"
+    ]
+  },
+  {
+    "name": "a heading with no-break spaces around its text does not match",
+    "kind": "option",
+    "details": "### \u00a0Hypothesis\u00a0\nA.\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": [
+      "Hypothesis"
+    ]
+  },
+  {
+    "name": "a heading with next-line characters around its text does not match",
+    "kind": "option",
+    "details": "### \u0085Hypothesis\u0085\nA.\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": [
+      "Hypothesis"
+    ]
+  },
+  {
+    "name": "a heading with form feed and vertical tab around its text matches",
+    "kind": "option",
+    "details": "### \fHypothesis\u000b\nA.\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": []
+  },
+  {
+    "name": "a dotted capital I (U+0130) does not lowercase to a match",
+    "kind": "question",
+    "details": "### CR\u0130TER\u0130A\nx.\n### Decision needed\ny.\n",
+    "missing": [
+      "Criteria"
+    ]
+  },
+  {
+    "name": "a sharp s (U+00DF) does not match",
+    "kind": "topic",
+    "details": "### Proble\u00df\nx.\n### Constraints\ny.\n",
+    "missing": [
+      "Problem"
+    ]
+  },
+  {
+    "name": "a long s (U+017F) does not casefold to a match",
+    "kind": "option",
+    "details": "### Hypothe\u017fis\nA.\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": [
+      "Hypothesis"
+    ]
   }
 ]

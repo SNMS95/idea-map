@@ -4,14 +4,15 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, TextIO, Tuple
 
-from ideamap_lib.activity import format_changes, has_unread, printable_path, read_pending
+from ideamap_lib.activity import format_changes, has_unread, printable_path, printable_text, read_pending
 from ideamap_lib.nodes import BRAINSTORMS_DIR, SLUG_RE, NoRootError, Node, load_folder, render_outline
 
 
 MAX_FOLDER_NAME_LEN = 64  # the hook skips folders with a longer name (the skill makes short ones, like the id limit)
 MAX_ID_LEN = 64  # the longest idea id `context` accepts
+MAX_WARNINGS = 10  # warnings one command prints about skipped files; the others are only counted
 MAX_FOLDERS_REPORTED = 10  # folders named in one run of the hook; the others wait for the next prompts
 MAX_FOLDERS_READ = 40  # folders whose log is read in one run (reading costs time even when nothing is printed)
 MAX_RUN_CANDIDATES = 50000  # lines that look like entries that one run examines in all, over all folders
@@ -22,7 +23,17 @@ class CliError(Exception):
 
 
 def print_warning(message: str) -> None:
-    print("warning: " + message, file=sys.stderr)
+    """One warning on stderr. It can hold a file name from the disk (stderr reaches Claude too), so it is
+    escaped to one printable line, the way `printable_path` does it."""
+    print("warning: " + printable_text(message), file=sys.stderr)
+
+
+def print_warnings(messages: List[str]) -> None:
+    """At most `MAX_WARNINGS` warnings, then one line that counts the rest."""
+    for message in messages[:MAX_WARNINGS]:
+        print_warning(message)
+    if len(messages) > MAX_WARNINGS:
+        print("warning: \u2026and %d more" % (len(messages) - MAX_WARNINGS), file=sys.stderr)
 
 
 def cmd_outline(args: argparse.Namespace) -> int:
@@ -30,8 +41,7 @@ def cmd_outline(args: argparse.Namespace) -> int:
     if not folder.is_dir():
         raise CliError("not a folder: %s" % folder)
     nodes, warnings = load_folder(folder)
-    for warning in warnings:
-        print_warning(warning)
+    print_warnings(warnings)
     try:
         sys.stdout.write(render_outline(nodes))
     except NoRootError:
@@ -45,9 +55,22 @@ def load_brainstorm(folder_arg: str) -> Tuple[Path, List[Node]]:
     if not folder.is_dir():
         raise CliError("not a folder: %s" % printable_path(folder))
     nodes, warnings = load_folder(folder)
-    for warning in warnings:
-        print_warning(warning)
+    print_warnings(warnings)
     return folder, nodes
+
+
+def shown_on(stream: TextIO, text: str) -> str:
+    """`text` as `stream` can show it: what its encoding cannot represent becomes an escape (``\\u6f22``).
+
+    The result is what gets printed, so its length is what a size limit has to count. Without this, a
+    terminal that cannot show every character (a pipe on Windows) would raise an error, or, with an
+    error handler, would turn each character into six to ten.
+    """
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    try:
+        return text.encode(encoding, "backslashreplace").decode(encoding)
+    except (LookupError, UnicodeError):
+        return text.encode("ascii", "backslashreplace").decode("ascii")
 
 
 def cmd_context(args: argparse.Namespace) -> int:
@@ -61,14 +84,17 @@ def cmd_context(args: argparse.Namespace) -> int:
     if len(args.id) > MAX_ID_LEN or not SLUG_RE.match(args.id):
         raise CliError("not an idea id (use a-z, 0-9 and '-', at most %d characters)" % MAX_ID_LEN)
     folder, nodes = load_brainstorm(args.folder)
+    stream = sys.stdout
+
+    def printed_size(text: str) -> int:
+        return len(shown_on(stream, text))
+
     try:
-        text = card.render_card(nodes, args.id, folder)
+        # one less than the budget: print adds a newline, and the printed text stays within it
+        text = card.render_card(nodes, args.id, folder, card.DEFAULT_BUDGET - 1, printed_size)
     except card.CardError as e:
         raise CliError(e) from None
-    try:
-        print(text)
-    except UnicodeEncodeError:  # a terminal that cannot show everything: escape what it cannot
-        print(text.encode("ascii", "backslashreplace").decode("ascii"))
+    print(shown_on(stream, text))
     return 0
 
 
@@ -115,10 +141,13 @@ def cmd_export(args: argparse.Namespace) -> int:
     from ideamap_lib import share
 
     out = Path(args.output) if args.output else None
+    warnings = []  # type: List[str]
     try:
-        written = share.export_folder(Path(args.folder), out, args.overwrite, warn=print_warning)
+        written = share.export_folder(Path(args.folder), out, args.overwrite, warn=warnings.append)
     except share.ShareError as e:
         raise CliError(e) from None
+    finally:
+        print_warnings(warnings)
     print(written)
     return 0
 
