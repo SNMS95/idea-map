@@ -14,6 +14,7 @@ from ideamap_lib.nodes import Node, serialize_node
 from ideamap_lib.server import create_server
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "visual-id"
+RESEARCH_DEMO = Path(__file__).resolve().parent.parent / "examples" / "research-demo"
 
 
 def write_node(

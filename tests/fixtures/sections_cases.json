@@ -1,0 +1,165 @@
+[
+  {
+    "name": "all sections present on an option",
+    "kind": "option",
+    "details": "### Hypothesis\nA guess.\n\n### For / Against\nFor: x. Against: y.\n\n### Cheapest test\nRun it once.\n\n### State of play\nTried: a.\n",
+    "missing": []
+  },
+  {
+    "name": "a heading inside a fenced block does not count",
+    "kind": "option",
+    "details": "### Hypothesis\nA guess.\n\n```\n### Cheapest test\nnot a heading\n```\n\n### For / Against\nFor: x.\n",
+    "missing": [
+      "Cheapest test"
+    ]
+  },
+  {
+    "name": "a fence with indentation and a language tag also hides headings",
+    "kind": "option",
+    "details": "### Hypothesis\nA guess.\n### For / Against\nFor: x.\n  ```python\n### Cheapest test\nnot a heading\n  ```\n",
+    "missing": [
+      "Cheapest test"
+    ]
+  },
+  {
+    "name": "an unclosed fence hides everything after it",
+    "kind": "option",
+    "details": "### Hypothesis\nA guess.\n```\n### For / Against\nFor: x.\n### Cheapest test\nRun it.\n",
+    "missing": [
+      "For / Against",
+      "Cheapest test"
+    ]
+  },
+  {
+    "name": "headings match case-insensitively",
+    "kind": "option",
+    "details": "### hypothesis\nA.\n### FOR / against\nB.\n### Cheapest Test\nC.\n",
+    "missing": []
+  },
+  {
+    "name": "a heading with an empty body counts as missing",
+    "kind": "option",
+    "details": "### Hypothesis\nA.\n### For / Against\n\n### Cheapest test\nC.\n",
+    "missing": [
+      "For / Against"
+    ]
+  },
+  {
+    "name": "a heading whose body is only blank lines counts as missing",
+    "kind": "option",
+    "details": "### Hypothesis\n  \n\t\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": [
+      "Hypothesis"
+    ]
+  },
+  {
+    "name": "an unrelated extra heading is ignored",
+    "kind": "option",
+    "details": "### Hypothesis\nA.\n### Notes to self\nB.\n### For / Against\nC.\n### Cheapest test\nD.\n### Random\nE.\n",
+    "missing": []
+  },
+  {
+    "name": "an unknown kind never has missing sections",
+    "kind": "idea",
+    "details": "",
+    "missing": []
+  },
+  {
+    "name": "an empty kind never has missing sections",
+    "kind": "",
+    "details": "### Problem\n",
+    "missing": []
+  },
+  {
+    "name": "every section of a question is missing",
+    "kind": "question",
+    "details": "",
+    "missing": [
+      "Decision needed",
+      "Criteria"
+    ]
+  },
+  {
+    "name": "a question needs no Recommendation",
+    "kind": "question",
+    "details": "### Decision needed\nWhich one?\n### Criteria\nCost.\n",
+    "missing": []
+  },
+  {
+    "name": "a topic needs only a Problem",
+    "kind": "topic",
+    "details": "### Constraints\nNone.\n",
+    "missing": [
+      "Problem"
+    ]
+  },
+  {
+    "name": "plain text without headings misses every option section",
+    "kind": "option",
+    "details": "Just a paragraph of free text.",
+    "missing": [
+      "Hypothesis",
+      "For / Against",
+      "Cheapest test"
+    ]
+  },
+  {
+    "name": "four hashes is not a heading",
+    "kind": "option",
+    "details": "#### Hypothesis\nA.\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": [
+      "Hypothesis"
+    ]
+  },
+  {
+    "name": "two hashes is not a heading",
+    "kind": "option",
+    "details": "## Hypothesis\nA.\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": [
+      "Hypothesis"
+    ]
+  },
+  {
+    "name": "three hashes without a space is not a heading",
+    "kind": "option",
+    "details": "###Hypothesis\nA.\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": [
+      "Hypothesis"
+    ]
+  },
+  {
+    "name": "an indented heading is not a heading",
+    "kind": "option",
+    "details": "\t### Hypothesis\nA.\n ### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": [
+      "Hypothesis",
+      "For / Against"
+    ]
+  },
+  {
+    "name": "extra spaces around the heading text are ignored",
+    "kind": "option",
+    "details": "###   Hypothesis   \nA.\n###  For / Against \nB.\n###     Cheapest test\t\nC.\n",
+    "missing": []
+  },
+  {
+    "name": "windows line endings",
+    "kind": "option",
+    "details": "### Hypothesis\r\nA.\r\n### For / Against\r\nB.\r\n### Cheapest test\r\n\r\n",
+    "missing": [
+      "Cheapest test"
+    ]
+  },
+  {
+    "name": "a duplicate heading counts when any copy has a body",
+    "kind": "option",
+    "details": "### Hypothesis\n### Hypothesis\nA.\n### For / Against\nB.\n### Cheapest test\nC.\n",
+    "missing": []
+  },
+  {
+    "name": "State of play is never required",
+    "kind": "option",
+    "details": "### Hypothesis\nA guess.\n\n### For / Against\nFor: x. Against: y.\n\n### Cheapest test\nRun it once.\n### State of play\n\n",
+    "missing": []
+  }
+]

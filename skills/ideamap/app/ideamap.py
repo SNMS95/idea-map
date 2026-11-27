@@ -4,13 +4,14 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
-from ideamap_lib.activity import format_changes, has_unread, read_pending
-from ideamap_lib.nodes import BRAINSTORMS_DIR, SLUG_RE, NoRootError, load_folder, render_outline
+from ideamap_lib.activity import format_changes, has_unread, printable_path, read_pending
+from ideamap_lib.nodes import BRAINSTORMS_DIR, SLUG_RE, NoRootError, Node, load_folder, render_outline
 
 
 MAX_FOLDER_NAME_LEN = 64  # the hook skips folders with a longer name (the skill makes short ones, like the id limit)
+MAX_ID_LEN = 64  # the longest idea id `context` accepts
 MAX_FOLDERS_REPORTED = 10  # folders named in one run of the hook; the others wait for the next prompts
 MAX_FOLDERS_READ = 40  # folders whose log is read in one run (reading costs time even when nothing is printed)
 MAX_RUN_CANDIDATES = 50000  # lines that look like entries that one run examines in all, over all folders
@@ -35,6 +36,53 @@ def cmd_outline(args: argparse.Namespace) -> int:
         sys.stdout.write(render_outline(nodes))
     except NoRootError:
         raise CliError("no root.md in %s" % folder) from None
+    return 0
+
+
+def load_brainstorm(folder_arg: str) -> Tuple[Path, List[Node]]:
+    """The folder and its ideas, with the files that were skipped reported as warnings on stderr."""
+    folder = Path(folder_arg)
+    if not folder.is_dir():
+        raise CliError("not a folder: %s" % printable_path(folder))
+    nodes, warnings = load_folder(folder)
+    for warning in warnings:
+        print_warning(warning)
+    return folder, nodes
+
+
+def cmd_context(args: argparse.Namespace) -> int:
+    """Print the branch card of one idea: its context, rebuilt from the files, as untrusted data.
+
+    The id is checked before anything else and is the only argument ever echoed back in an error: the
+    card itself is the only way idea text reaches the output, and it is sanitized and size-capped.
+    """
+    from ideamap_lib import card  # imported here so `changes`, which runs on every prompt, starts fast
+
+    if len(args.id) > MAX_ID_LEN or not SLUG_RE.match(args.id):
+        raise CliError("not an idea id (use a-z, 0-9 and '-', at most %d characters)" % MAX_ID_LEN)
+    folder, nodes = load_brainstorm(args.folder)
+    try:
+        text = card.render_card(nodes, args.id, folder)
+    except card.CardError as e:
+        raise CliError(e) from None
+    try:
+        print(text)
+    except UnicodeEncodeError:  # a terminal that cannot show everything: escape what it cannot
+        print(text.encode("ascii", "backslashreplace").decode("ascii"))
+    return 0
+
+
+def cmd_lint(args: argparse.Namespace) -> int:
+    """Print what is incomplete in a brainstorm, one line each; nothing when all is well. Always exits 0."""
+    from ideamap_lib import card
+
+    folder, nodes = load_brainstorm(args.folder)
+    try:
+        lines = card.lint_lines(nodes)
+    except NoRootError:
+        raise CliError("no root.md in %s" % printable_path(folder)) from None
+    for line in lines:
+        print(line)
     return 0
 
 
@@ -185,6 +233,15 @@ def build_parser() -> argparse.ArgumentParser:
     outline = sub.add_parser("outline", help="print the idea tree as an indented outline")
     outline.add_argument("folder", help="brainstorm folder")
     outline.set_defaults(func=cmd_outline)
+
+    context = sub.add_parser("context", help="print the branch card of an idea (its context, rebuilt from the files)")
+    context.add_argument("folder", help="brainstorm folder")
+    context.add_argument("id", help="idea id (the file name without .md)")
+    context.set_defaults(func=cmd_context)
+
+    lint = sub.add_parser("lint", help="list ideas with missing template sections and undecided questions")
+    lint.add_argument("folder", help="brainstorm folder")
+    lint.set_defaults(func=cmd_lint)
 
     serve = sub.add_parser("serve", help="serve the idea map in the browser (reuses a running server)")
     serve.add_argument("folder", help="brainstorm folder")
