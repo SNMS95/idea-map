@@ -2,7 +2,9 @@
 """ideamap: keep a live map of a brainstorm as one Markdown file per idea."""
 import argparse
 import os
+import stat
 import sys
+import time
 from pathlib import Path
 from typing import List, Optional, TextIO, Tuple
 
@@ -16,6 +18,8 @@ MAX_WARNINGS = 10  # warnings one command prints about skipped files; the others
 MAX_FOLDERS_REPORTED = 10  # folders named in one run of the hook; the others wait for the next prompts
 MAX_FOLDERS_READ = 40  # folders whose log is read in one run (reading costs time even when nothing is printed)
 MAX_RUN_CANDIDATES = 50000  # lines that look like entries that one run examines in all, over all folders
+MAX_OUTPUT_CHARS = 9000  # what one run prints in all: the focus lines, the change reports and the count line
+MORE_FOLDERS_RESERVE = 40  # room kept for the ``\u2026and N more folders`` line when deciding whether a report fits
 
 
 class CliError(Exception):
@@ -263,8 +267,113 @@ def brainstorm_folders() -> List[Path]:
         return []
 
 
+def regular_file(path: Path) -> bool:
+    """Is `path` a regular file itself? A symlink, a pipe, a folder or nothing is not (``lstat``: nothing is opened)."""
+    try:
+        return stat.S_ISREG(os.lstat(str(path)).st_mode)
+    except OSError:
+        return False
+
+
+def focus_line(folder: Path, focus_id: str, told: Optional[str]) -> str:
+    """The announcement of a focus: fixed wording, the folder through `printable_path`, and ids that are valid slugs.
+
+    `focus_id` comes from `state.read_focus` and `told` from `state.read_session`, which accept slugs only.
+    """
+    was = " (was %s)" % told if told is not None else ""
+    return "ideamap: focus for %s is %s%s; use the ideamap skill's context command before answering." % (
+        printable_path(folder), focus_id, was
+    )
+
+
+def is_news(focus: dict, told: Optional[str], first_seen: Optional[float]) -> bool:
+    """Should a session that was last told `told` be told this focus? Not when it was told this idea already.
+
+    Otherwise when it was told another one (a change), or when the focus was set after the session's first prompt.
+    A session without a ``first_seen`` has had no prompt yet: whatever focus exists is not news to it, and
+    ``0`` (what `focus-reset` stores) predates every focus, so then every focus is.
+    """
+    if told == focus["id"]:
+        return False
+    return told is not None or (first_seen is not None and focus["set_at"] > first_seen)
+
+
+class FocusNotice:
+    """The focus lines for this prompt, and what the session is to remember once they were shown.
+
+    The two steps are apart for the same reason as `activity.Pending`: the record is written only after the
+    text was printed, so that a failed print loses nothing (the next prompt announces again).
+    """
+
+    def __init__(self, state=None, sid: Optional[str] = None, session: Optional[dict] = None, announced=()) -> None:
+        self.lines = [line for _, _, line in announced]  # in folder order
+        self._state, self._sid, self._session = state, sid, session
+        self._announced = list(announced)  # (folder key, idea id, line)
+
+    def commit(self) -> None:
+        """Record what was told, and the session's first prompt; prune old session files on that first record.
+
+        Nothing is written when there is nothing new to record. A state that cannot be written is a state
+        without this feature: the same lines come again with the next prompt. Never raises.
+        """
+        if self._state is None or self._session is None:
+            return
+        try:
+            told = self._session["told"]
+            for key, focus_id, _ in self._announced:
+                told.pop(key, None)  # added again last: the newest entries are the ones kept when the list is cut
+                told[key] = focus_id
+            first_run = self._session["first_seen"] is None
+            if first_run:
+                self._session["first_seen"] = time.time()
+            if (first_run or self._announced) and self._state.write_session(self._sid, self._session) and first_run:
+                self._state.prune_sessions()  # once per session, not on every prompt
+        except Exception:  # the hook never fails
+            pass
+
+
+def announce_focus(folders: List[Path]) -> FocusNotice:
+    """The focus announcements for `folders` (at most `MAX_FOLDERS_READ` of them are looked at). Never raises.
+
+    The focus is the user's, kept outside every project (`ideamap_lib.state`), so what it says about a folder
+    is only trusted as far as its validation goes: an idea id that is a slug. The idea must exist as a regular
+    file in the folder (a symlink, a pipe or a folder of that name is never announced). The line is built from
+    fixed words, the folder path and slugs; nothing in the idea files is read.
+
+    `state` is imported here, and only when there is a folder to look at, so that a prompt in a project
+    without any brainstorm folder costs nothing for this and makes no state. When there is one, the first
+    `FocusNotice.commit` of a session makes the state folder and the session's record (its ``first_seen``),
+    so that the very first focus a user ever sets finds a session that already knows when it began.
+    """
+    if not folders:
+        return FocusNotice()
+    try:
+        from ideamap_lib import state  # imported here so `changes`, which runs on every prompt, starts fast
+
+        sid = state.session_id()
+        session = state.read_session(sid)  # once per run: it is the same record for every folder
+        announced = []
+        for folder in folders[:MAX_FOLDERS_READ]:
+            try:
+                focus = state.read_focus(folder)
+                if focus is None or not regular_file(folder / (focus["id"] + ".md")):
+                    continue
+                key = state.folder_key(folder)
+                told = session["told"].get(key)
+                if is_news(focus, told, session["first_seen"]):
+                    announced.append((key, focus["id"], focus_line(folder, focus["id"], told)))
+            except Exception:  # one folder's trouble is not another's
+                continue
+        return FocusNotice(state, sid, session, announced)
+    except Exception:  # whatever it is, the prompt goes on with the change reports
+        return FocusNotice()
+
+
 def cmd_changes(args: argparse.Namespace) -> int:
-    """Print the app edits not reported yet; nothing at all when there are none (this runs on every prompt).
+    """Print what the model should know before this prompt: a changed focus, then the app edits not reported yet.
+
+    Nothing at all is printed when there is neither (this runs on every prompt). The text goes to Claude, so
+    it holds fixed words, folder paths (escaped), action names and ids that are slugs, never idea text.
 
     Without a folder only ``./brainstorms/<slug>/`` is scanned (see `brainstorm_folders`), where ``<slug>``
     is a name ideamap itself creates (a-z, 0-9, '-'): the output goes to Claude, and a folder name from a
@@ -272,19 +381,39 @@ def cmd_changes(args: argparse.Namespace) -> int:
     a symlink); its path is printed escaped. The log and seen files inside a folder are never followed through
     a symlink either way (see `ideamap_lib.activity.read_pending`).
 
+    The focus lines come first (see `announce_focus`), then one report per folder, then a last line
+    ``\u2026and N more folders``. In all at most `MAX_OUTPUT_CHARS` characters are printed: a report that would
+    not fit is dropped whole and counted in that last line, its entries stay unread for the next prompt (the
+    focus lines are never dropped, and a report that is first in the output is printed whatever its size, or
+    it could never be). The count line has its room kept (`MORE_FOLDERS_RESERVE`).
+
     The hook never fails and one folder never sinks another: whatever goes wrong for a folder, it is skipped.
     A run names at most `MAX_FOLDERS_REPORTED` folders and reads at most `MAX_FOLDERS_READ` logs and
     `MAX_RUN_CANDIDATES` entry-like lines, in sorted order; the folders after that are only counted
-    (a last line ``\u2026and N more folders``) and their entries are left unread for the next prompts, so a
-    repository with hundreds of folders costs a bounded time and a bounded amount of text per prompt.
-    The offsets are stored only after the text has been printed: a failure before that loses nothing.
+    and their entries are left unread for the next prompts, so a repository with hundreds of folders costs
+    a bounded time and a bounded amount of text per prompt.
+    Offsets and the session's record are stored only after the text has been printed: a failure before that
+    loses nothing.
     """
     folders = [Path(args.folder)] if args.folder is not None else brainstorm_folders()
+    notice = announce_focus(folders)
+    stream = sys.stdout
+
+    def cost(text: str) -> int:  # what it takes of the budget, as it will be shown, with its line end
+        return len(shown_on(stream, text)) + 1
+
+    used = sum(cost(line) for line in notice.lines)
     reports, pendings = [], []
     more_folders, folders_read, candidates_left = 0, 0, MAX_RUN_CANDIDATES
+    out_of_room = False
     for folder in folders:
         try:
-            if len(reports) >= MAX_FOLDERS_REPORTED or folders_read >= MAX_FOLDERS_READ or candidates_left <= 0:
+            if (
+                out_of_room
+                or len(reports) >= MAX_FOLDERS_REPORTED
+                or folders_read >= MAX_FOLDERS_READ
+                or candidates_left <= 0
+            ):
                 if has_unread(folder):
                     more_folders += 1
                 continue
@@ -292,17 +421,24 @@ def cmd_changes(args: argparse.Namespace) -> int:
             if pending is None:
                 continue
             report = format_changes(folder, pending.entries) if pending.entries else None
+            report_cost = cost(report) if report is not None else 0
         except Exception:  # whatever it is, the prompt must go on, and with the other folders' reports
             continue
         folders_read += 1 if pending.read_bytes else 0
         candidates_left -= pending.candidates
-        pendings.append(pending)
         if report is not None:
+            if (notice.lines or reports) and used + report_cost + MORE_FOLDERS_RESERVE > MAX_OUTPUT_CHARS:
+                out_of_room = True  # dropped whole, and not marked as seen: it is reported by a later prompt
+                more_folders += 1
+                continue
             reports.append(report)
-    if reports and more_folders:
-        reports.append("\u2026and %d more folders" % more_folders)
-    if reports:
-        text = "\n".join(reports)
+            used += report_cost
+        pendings.append(pending)
+    lines = notice.lines + reports
+    if lines and more_folders:
+        lines.append("\u2026and %d more folders" % more_folders)
+    if lines:
+        text = "\n".join(lines)
         try:
             try:
                 print(text)
@@ -311,6 +447,7 @@ def cmd_changes(args: argparse.Namespace) -> int:
             sys.stdout.flush()
         except Exception:  # nothing (or not everything) was shown: leave every offset where it was
             return 0
+    notice.commit()
     for pending in pendings:
         try:
             pending.commit()
