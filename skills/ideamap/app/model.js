@@ -648,6 +648,109 @@
     return base + gap + "### " + WORK_LOG + "\n" + body;
   }
 
+  /**
+   * Whether `details` ends inside a fenced block that is never closed (the fence rule of splitDetails and
+   * sectionsOf: a line starting with ``` after ASCII blanks; ~~~ does not count). A heading added after
+   * such text would be inside the fence, so the editor does not offer to append a Work log there.
+   */
+  function endsInOpenFence(details) {
+    var text = typeof details === "string" ? details : "";
+    var fenced = false;
+    var at = 0;
+    while (at < text.length) {
+      LINE_RE.lastIndex = at;
+      var line = LINE_RE.exec(text)[0];
+      at += line.length;
+      if (line.replace(ENDS_LINE_RE, "").replace(/^[ \t\n\r\f\v]+/, "").indexOf(FENCE) === 0) fenced = !fenced;
+    }
+    return fenced;
+  }
+
+  /** The parts of `details` keyed for a merge: the preamble ("pre"), then each section by heading and rank among equals. */
+  function keyedParts(details) {
+    var parts = splitDetails(details);
+    var seen = new Map();
+    var list = [{ key: "pre", label: "Other text", text: parts.preamble, section: null }];
+    parts.sections.forEach(function (s) {
+      var k = headingKey(s.heading);
+      var n = (seen.get(k) || 0) + 1;
+      seen.set(k, n);
+      list.push({
+        key: "s:" + n + ":" + k,
+        label: WORK_LOG_KEYS.has(k) && n === 1 ? WORK_LOG : s.heading || "(untitled section)",
+        text: s.raw + s.body,
+        section: s
+      });
+    });
+    var byKey = new Map();
+    list.forEach(function (p) { byKey.set(p.key, p); });
+    return { list: list, byKey: byKey };
+  }
+
+  /**
+   * "Keep mine" for the details, section by section: a three-way merge of `base` (what the user started
+   * from), `mine` (the editor's text) and `theirs` (the file now) -> {text, overwritten}. A part (the preamble,
+   * or a section keyed by its heading and its rank among sections with that heading) the user changed, added
+   * or deleted takes the user's version; every other part takes the file's (its edits, additions and
+   * deletions). When both changed a part differently the user's wins, and its box label is in `overwritten`.
+   * The order is the file's, with the user's parts that the file lacks after their predecessor in the user's
+   * text. Exact: an unchanged side gives back the other side's text unchanged.
+   */
+  function mergeDetailsReport(base, mine, theirs) {
+    var b = typeof base === "string" ? base : "";
+    var m = typeof mine === "string" ? mine : "";
+    var t = typeof theirs === "string" ? theirs : "";
+    if (m === b || m === t) return { text: t, overwritten: [] };
+    if (t === b) return { text: m, overwritten: [] };
+    var B = keyedParts(b);
+    var Mi = keyedParts(m);
+    var T = keyedParts(t);
+    var overwritten = [];
+    function changed(p, q) { return (p ? p.text : null) !== (q ? q.text : null); }
+    var out = [];          // the merged parts in order (keyedParts entries)
+    T.list.forEach(function (tp) {
+      var bp = B.byKey.get(tp.key) || null;
+      var mp = Mi.byKey.get(tp.key) || null;
+      if (!changed(mp, bp)) { // the user left it alone (or neither had it): the file's version
+        out.push(tp);
+        return;
+      }
+      if (changed(tp, bp) && changed(tp, mp)) overwritten.push((mp || tp).label);
+      if (mp) out.push(mp); // else the user deleted it: it stays deleted
+    });
+    // the user's parts the file does not have: kept when the user added or changed them
+    Mi.list.forEach(function (mp, i) {
+      if (T.byKey.has(mp.key)) return;
+      var bp = B.byKey.get(mp.key) || null;
+      if (!changed(mp, bp)) return; // unchanged by the user and deleted on disk: deleted
+      if (bp) overwritten.push(mp.label);
+      var at = out.length;
+      for (var j = i - 1; j >= 0; j--) {
+        var prev = Mi.list[j].key;
+        var found = -1;
+        for (var k = 0; k < out.length; k++) if (out[k].key === prev) found = k;
+        if (found >= 0) { at = found + 1; break; }
+      }
+      out.splice(at, 0, mp);
+    });
+    // compose: the preamble's text, then each section's heading line and body, joined like joinDetails
+    var preamble = "";
+    var sections = [];
+    out.forEach(function (p) {
+      if (p.key === "pre") {
+        preamble = p.text;
+        return;
+      }
+      sections.push(p.section);
+    });
+    return { text: joinDetails({ preamble: preamble, sections: sections }), overwritten: overwritten };
+  }
+
+  /** The text of mergeDetailsReport. */
+  function mergeDetails(base, mine, theirs) {
+    return mergeDetailsReport(base, mine, theirs).text;
+  }
+
   /** Whether `text` ends with a blank line: a line ending, blanks, then a line ending. */
   function endsWithBlankLine(text) {
     var end = text.length;
@@ -994,6 +1097,9 @@
     trimParts: trimParts,
     workLogIndex: workLogIndex,
     appendWorkLog: appendWorkLog,
+    endsInOpenFence: endsInOpenFence,
+    mergeDetails: mergeDetails,
+    mergeDetailsReport: mergeDetailsReport,
     SECTION_HINTS: SECTION_HINTS,
     sectionHint: sectionHint,
     stageOf: stageOf,

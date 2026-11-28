@@ -1447,3 +1447,151 @@ test("SECTION_HINTS: one short plain sentence for every template heading, and th
   assert.equal(M.sectionHint("constructor"), "");
   assert.equal(M.sectionHint("__proto__"), "");
 });
+
+/* -- fix round 1: mergeDetails (Keep mine, section by section), endsInOpenFence, the saved Work log -- */
+
+const sec = (heading, body) => "### " + heading + "\n" + body + "\n\n";
+const bodies = (text) => M.splitDetails(text).sections.map((s) => [s.heading, s.body.replace(/\s+$/, "")]);
+
+test("mergeDetails/mergeDetailsReport/endsInOpenFence: exported", () => {
+  for (const name of ["mergeDetails", "mergeDetailsReport", "endsInOpenFence"]) assert.equal(typeof M[name], "function", name);
+});
+
+test("mergeDetails: the exact properties (nothing changed, only one side changed)", () => {
+  const samples = SPLIT_CORPUS.concat([sec("Hypothesis", "H.") + sec("Work log", "Tried: a.")]);
+  for (const x of samples) assert.equal(M.mergeDetails(x, x, x), x, JSON.stringify(x));
+  for (const b of samples) for (const t of samples) {
+    assert.equal(M.mergeDetails(b, b, t), t, "user changed nothing -> theirs");
+    assert.equal(M.mergeDetails(b, t, b), t, "disk unchanged -> mine");
+  }
+});
+
+test("mergeDetails: Keep mine keeps the file's change to a section the user did not edit (the reviewer's case)", () => {
+  const base = sec("Hypothesis", "H.") + sec("State of play", "Tried: a.");
+  const mine = sec("Hypothesis", "H, edited by me.") + sec("State of play", "Tried: a.");
+  const theirs = sec("Hypothesis", "H.") + sec("State of play", "Tried: a.\nLearned: from disk.");
+  const r = M.mergeDetailsReport(base, mine, theirs);
+  assert.equal(r.text, sec("Hypothesis", "H, edited by me.") + sec("State of play", "Tried: a.\nLearned: from disk."));
+  assert.deepEqual(r.overwritten, []);
+  assert.equal(M.mergeDetails(base, mine, theirs), r.text);
+});
+
+test("mergeDetails: both changed the same section -> mine wins and is reported by its box label", () => {
+  const base = "intro\n" + sec("Hypothesis", "H.") + sec("Work log", "Tried: a.") + sec("Cheapest test", "C.");
+  const mine = "intro mine\n" + sec("Hypothesis", "mine") + sec("Work log", "Tried: a.") + sec("Cheapest test", "C.");
+  const theirs = "intro disk\n" + sec("Hypothesis", "disk") + sec("Work log", "Tried: b.") + sec("Cheapest test", "C.");
+  const r = M.mergeDetailsReport(base, mine, theirs);
+  assert.equal(r.text, "intro mine\n" + sec("Hypothesis", "mine") + sec("Work log", "Tried: b.") + sec("Cheapest test", "C."));
+  assert.deepEqual(r.overwritten, ["Other text", "Hypothesis"]);
+  // the same change on both sides is no conflict
+  assert.deepEqual(M.mergeDetailsReport(base, mine, mine).overwritten, []);
+  // a Work log under its old name is reported as the Work log box
+  const lb = sec("State of play", "a"), lm = sec("State of play", "mine"), lt = sec("State of play", "disk");
+  assert.deepEqual(M.mergeDetailsReport(lb, lm, lt).overwritten, ["Work log"]);
+});
+
+test("mergeDetails: the file's added and deleted sections, the user's added and deleted sections", () => {
+  const base = sec("Hypothesis", "H.") + sec("For / Against", "F.") + sec("Cheapest test", "C.");
+  // disk deletes a section the user did not touch; disk adds a Work log at the end
+  const theirs = sec("Hypothesis", "H.") + sec("Cheapest test", "C.") + sec("Work log", "Tried: disk.");
+  const mine = sec("Hypothesis", "mine") + sec("For / Against", "F.") + sec("Cheapest test", "C.");
+  assert.equal(M.mergeDetails(base, mine, theirs), sec("Hypothesis", "mine") + sec("Cheapest test", "C.") + sec("Work log", "Tried: disk."));
+  // the user deleted a section the disk left alone: deleted; the disk changed one the user deleted: mine (deleted), reported
+  const mineDel = sec("Hypothesis", "H.") + sec("Cheapest test", "C.");
+  assert.equal(M.mergeDetails(base, mineDel, base.replace("H.", "H2.")), sec("Hypothesis", "H2.") + sec("Cheapest test", "C."));
+  const r = M.mergeDetailsReport(base, mineDel, base.replace("F.", "F2."));
+  assert.equal(r.text, sec("Hypothesis", "H.") + sec("Cheapest test", "C."));
+  assert.deepEqual(r.overwritten, ["For / Against"]);
+  // the disk deleted a section the user edited: the user's edit is kept, after its predecessor, reported
+  const r2 = M.mergeDetailsReport(base, base.replace("F.", "mine F."), sec("Hypothesis", "H.") + sec("Cheapest test", "C2."));
+  assert.equal(r2.text, sec("Hypothesis", "H.") + sec("For / Against", "mine F.") + sec("Cheapest test", "C2."));
+  assert.deepEqual(r2.overwritten, ["For / Against"]);
+  // a section the user added goes after its predecessor in the user's text; the disk's addition stays where the disk put it
+  const mineAdd = sec("Hypothesis", "H.") + sec("Recommendation", "new mine") + sec("For / Against", "F.") + sec("Cheapest test", "C.");
+  const theirsAdd = sec("Problem", "disk first") + base;
+  assert.equal(M.mergeDetails(base, mineAdd, theirsAdd),
+    sec("Problem", "disk first") + sec("Hypothesis", "H.") + sec("Recommendation", "new mine") + sec("For / Against", "F.") + sec("Cheapest test", "C."));
+  // a Work log the user typed into the new box (appended) survives a disk edit elsewhere
+  const appended = M.appendWorkLog(base, "Tried: mine.");
+  assert.equal(M.mergeDetails(base, appended, base.replace("C.", "C2.")), M.appendWorkLog(base.replace("C.", "C2."), "Tried: mine."));
+  // duplicate headings are matched by their order among equals
+  const dup = sec("Same", "one") + sec("Same", "two");
+  assert.equal(M.mergeDetails(dup, sec("Same", "one") + sec("Same", "mine two"), sec("Same", "disk one") + sec("Same", "two")),
+    sec("Same", "disk one") + sec("Same", "mine two"));
+});
+
+test("mergeDetails: 3,000 seeded random section sets: disjoint edits keep both, the same part keeps mine", () => {
+  const rand = prng(2026);
+  const pick = (list) => list[Math.floor(rand() * list.length)];
+  const HEADS = ["Hypothesis", "For / Against", "Cheapest test", "Work log", "State of play", "Criteria", "Odd", "Same"];
+  const WORDS = ["a", "b c", "```", "#### x", "## y", "line\nbreak", "\r\nx", "  ", "é"];
+  const text = () => Array.from({ length: 1 + Math.floor(rand() * 3) }, () => pick(WORDS)).join(" ").replace(/```/g, "`");
+  const keyOf = (parts) => { // [key, body] in order, as mergeDetails keys them
+    const seen = new Map();
+    return parts.sections.map((s) => {
+      const k = s.heading.toLowerCase(); const n = (seen.get(k) || 0) + 1; seen.set(k, n);
+      return [k + "#" + n, s.body];
+    });
+  };
+  for (let i = 0; i < 3000; i++) {
+    const n = 1 + Math.floor(rand() * 6);
+    const heads = Array.from({ length: n }, () => pick(HEADS));
+    const pre = rand() < 0.3 ? "pre " + text() + "\n" : "";
+    const baseBodies = heads.map(() => text() + "\n\n");
+    const join = (bs, preamble) => preamble + heads.map((h, j) => "### " + h + "\n" + bs[j]).join("");
+    const base = join(baseBodies, pre);
+    const mineBodies = baseBodies.slice();
+    const theirBodies = baseBodies.slice();
+    const owner = heads.map(() => pick(["none", "mine", "theirs", "both"]));
+    owner.forEach((o, j) => {
+      if (o === "mine" || o === "both") mineBodies[j] = "mine " + i + "-" + j + "\n\n";
+      if (o === "theirs" || o === "both") theirBodies[j] = "theirs " + i + "-" + j + "\n\n";
+    });
+    const prOwner = pick(["none", "mine", "theirs"]);
+    const mine = join(mineBodies, prOwner === "mine" ? "pre mine\n" : pre);
+    const theirs = join(theirBodies, prOwner === "theirs" ? "pre theirs\n" : pre);
+    const merged = M.mergeDetails(base, mine, theirs);
+    const label = "#" + i + " " + JSON.stringify([base, mine, theirs]);
+    const got = keyOf(M.splitDetails(merged)).map((kb) => kb[1]);
+    const want = owner.map((o, j) => (o === "theirs" ? theirBodies[j] : mineBodies[j]));
+    assert.deepEqual(got, want, label);
+    assert.equal(M.splitDetails(merged).preamble, prOwner === "mine" ? "pre mine\n" : prOwner === "theirs" ? "pre theirs\n" : pre, label);
+    assert.equal(M.joinDetails(M.splitDetails(merged)), merged, label);
+    assert.ok(merged.replace(/\r\n?/g, "\n").split("\n").indexOf("## Notes") < 0, label);
+  }
+});
+
+test("endsInOpenFence: the fence rule of splitDetails (``` after ASCII blanks; ~~~ does not count)", () => {
+  const cases = [
+    ["", false],
+    ["### A\nbody\n", false],
+    ["```\ncode\n", true],
+    ["```\ncode\n```\n", false],
+    ["```\ncode\n```", false],
+    ["  ```\nindented fence, never closed", true],
+    ["~~~\nnot a fence here\n", false],
+    ["### Hypothesis\nH.\n### Cheapest test\n```js\nlet x;\n", true],
+    ["```\n### fenced\n```\n### Real\n```\n", true],
+    ["\t```\n", true],
+  ];
+  for (const [x, open] of cases) assert.equal(M.endsInOpenFence(x), open, JSON.stringify(x));
+  // the same answer as splitDetails: a heading added after the text is a heading exactly when no fence is open
+  const rand = prng(99);
+  const alphabet = ["```", "~~~", "### ", "\n", "\r\n", "\r", " ", "\t", "a", "#"];
+  for (let i = 0; i < 3000; i++) {
+    let x = "";
+    const n = Math.floor(rand() * 25);
+    for (let j = 0; j < n; j++) x += alphabet[Math.floor(rand() * alphabet.length)];
+    const last = M.splitDetails(x + "\n### Probe\n").sections.slice(-1)[0];
+    assert.equal(M.endsInOpenFence(x), !(last && last.raw === "### Probe\n"), JSON.stringify(x));
+  }
+});
+
+test("a saved new Work log is a section: emptying its box keeps the heading", () => {
+  const saved = M.appendWorkLog("### Hypothesis\nH.", "Tried: x.");
+  const parts = M.splitDetails(saved);
+  const at = M.workLogIndex(parts.sections);
+  assert.equal(at, parts.sections.length - 1);
+  parts.sections[at].body = "";
+  assert.equal(M.joinDetails(parts), "### Hypothesis\nH.\n\n### Work log\n");
+});

@@ -56,7 +56,8 @@
   // "nobackup" (a backup could not be written) outranks the restore offer: it must be seen even
   // while an offer waits, and it is dismissible.
   // "review" (Mark all reviewed failed) is a dismissible slot of its own, like "focus".
-  var BANNER_ORDER = ["conflict", "editor", "focus", "review", "error", "nobackup", "backup", "skipped"];
+  // "merged" (Keep mine replaced the file's version of a section) is an info slot below the editor's, dismissible.
+  var BANNER_ORDER = ["conflict", "editor", "merged", "focus", "review", "error", "nobackup", "backup", "skipped"];
   var BANNER_DATA_KIND = { editor: "error", focus: "error", review: "error" };
   var ROOT_ID = "root";
   var NO_ROOT_MESSAGE = "This brainstorm has no root idea (root.md), so there is nothing to draw.";
@@ -1276,6 +1277,7 @@
     ed.gone = false;
     setBanner("conflict", null);
     setBanner("editor", null);
+    setBanner("merged", null);
     setSelected(ed.id);
     setLocked(false);
     edDom.empty.hidden = node !== null;
@@ -1289,6 +1291,7 @@
     edDom.file.title = id + ".md";
     fillFields(node);
     ed.valuesFor = id; // the fields now hold this idea's text
+    growAll();
     loadHistory(id);
     if (id === ROOT_ID) edDom.deleteBtn.remove(); // the root cannot be deleted: no button at all
     else edDom.actions.appendChild(edDom.deleteBtn);
@@ -1418,6 +1421,9 @@
     ed.base = node; // text typed while the save ran stays in the fields, still unsaved
     ed.failed = null;
     setBanner("editor", null);
+    // the boxes now show the saved text's sections (a Work log typed into the new box is a section now, so
+    // emptying it keeps its heading); only when nothing was typed while the save ran
+    if (!bx.raw && editorValues().details === nodeValues(node).details) fillDetails(str(node.details));
   }
 
   function saveFailed(id, values, err) {
@@ -1462,8 +1468,10 @@
 
   function setConflict(current) {
     ed.conflict = current;
-    setBanner("conflict", "“" + shownTitle() + "” changed on disk while you were editing it.",
-      "Reload shows the file and drops your edits. Keep mine saves your changes and keeps the file’s other changes.", [
+    var both = Model.mergeDetailsReport(nodeValues(ed.base).details, editorValues().details, nodeValues(current).details).overwritten;
+    setBanner("conflict", "“" + shownTitle() + "” changed on disk while you were editing it." +
+      (both.length ? " You and the file both changed: " + both.join(", ") + "." : ""),
+      "Reload shows the file and drops your edits. Keep mine saves your changes; sections you did not edit take the file’s version.", [
         { id: "conflict-reload", label: "Reload", title: "Drop your edits and show the file as it is now", onClick: conflictReload },
         { id: "conflict-keep", label: "Keep mine", title: "Save your changes; keep the file’s other changes", onClick: conflictKeep }
       ]);
@@ -1493,11 +1501,19 @@
     var mine = editorValues();
     var theirs = nodeValues(current);
     var untouched = VALUE_KEYS.filter(function (key) { return mine[key] === old[key] && theirs[key] !== old[key]; });
+    // the details, section by section: the sections the user did not edit take the file's version
+    var merged = Model.mergeDetailsReport(old.details, mine.details, theirs.details);
     ed.conflict = null;
     ed.failed = null;
     ed.base = current;
     setBanner("conflict", null);
     fillFields(current, untouched);
+    if (untouched.indexOf("details") < 0 && merged.text !== mine.details) fillDetails(merged.text);
+    if (merged.overwritten.length) {
+      setBanner("merged", "Kept your version of " + merged.overwritten.join(", ") + ": the file’s changes there were replaced.", "", [
+        { id: "merged-dismiss", label: "OK", title: "Hide this message", onClick: function () { setBanner("merged", null); } }
+      ]);
+    }
     save(true);
   }
 
@@ -1604,7 +1620,7 @@
     var head = field.appendChild(h("div", { class: "details-head" }));
     head.appendChild(h("span", { id: "details-label", class: "field-label" }, "Details"));
     edDom.rawBtn = head.appendChild(h("button", {
-      type: "button", id: "btn-raw", "aria-pressed": "false", title: "Show the details as one Markdown text, headings included"
+      type: "button", id: "btn-raw", title: "Show the details as one Markdown text, headings included"
     }, "Edit as one Markdown text"));
     edDom.boxes = field.appendChild(h("div", { id: "detail-boxes", class: "detail-boxes", role: "group", "aria-labelledby": "details-label" }));
     edDom.details = field.appendChild(h("textarea", {
@@ -1612,6 +1628,7 @@
     }));
     buildHistory(field);
     edDom.rawBtn.addEventListener("click", toggleRaw);
+    if (!FIELD_SIZING) window.addEventListener("resize", growAll);
   }
 
   /** The details the editor holds now: the raw text, or the boxes put back together. */
@@ -1647,8 +1664,8 @@
     }
   }
 
-  function boxesShape(parts, showPre, log) {
-    return JSON.stringify([showPre, log, parts.sections.map(function (s) { return s.raw; })]);
+  function boxesShape(parts, showPre, log, openFence) {
+    return JSON.stringify([showPre, log, log < 0 && openFence, parts.sections.map(function (s) { return s.raw; })]);
   }
 
   function fillBoxes(text) {
@@ -1656,7 +1673,7 @@
     var pre = Model.trimParts(parts.preamble);
     var showPre = pre.text !== "";
     var log = Model.workLogIndex(parts.sections);
-    var shape = boxesShape(parts, showPre, log);
+    var shape = boxesShape(parts, showPre, log, Model.endsInOpenFence(text));
     if (shape === bx.shape && bx.parts) { // the same sections: new values only (an unchanged box keeps its caret)
       bx.parts = parts;
       if (bx.pre) setBox(bx.pre, pre);
@@ -1664,7 +1681,7 @@
       if (bx.newLog) setValue(bx.newLog, "");
       return;
     }
-    rebuildBoxes(parts, pre, showPre, log, shape);
+    rebuildBoxes(parts, pre, showPre, log, shape, Model.endsInOpenFence(text));
   }
 
   function setBox(entry, trimmed) {
@@ -1674,10 +1691,16 @@
     autoGrow(entry.box);
   }
 
-  function rebuildBoxes(parts, pre, showPre, log, shape) {
+  var LEGACY_NOTE = "This idea still uses the older heading “%s”; it is kept when you save, and Claude renames it when it " +
+    "next edits the idea.";
+  var NO_LOG_IN_FENCE = "The details end inside an unclosed code block; close it first (Edit as one Markdown text) to add a Work log.";
+
+  function rebuildBoxes(parts, pre, showPre, log, shape, openFence) {
     var active = document.activeElement;
-    var focusKey = active && edDom.boxes.contains(active) ? active.getAttribute("data-key") : null;
-    var selection = focusKey ? [active.selectionStart, active.selectionEnd, active.scrollTop] : null;
+    var had = active && edDom.boxes.contains(active) ? {
+      key: active.getAttribute("data-key"), log: active.classList.contains("detail-log"), value: active.value,
+      from: active.selectionStart, to: active.selectionEnd, scroll: active.scrollTop
+    } : null;
     var valuesFor = ed.valuesFor;
     ed.valuesFor = null; // removing a focused box can fire its blur (and a save): the boxes belong to no idea meanwhile
     try {
@@ -1688,36 +1711,56 @@
       bx.boxes = [];
       bx.newLog = null;
       if (showPre) {
-        bx.pre = { box: buildBox(OTHER_TEXT, "Text that is not under a ### heading.", "pre", ""), lead: pre.lead, trail: pre.trail };
+        bx.pre = { box: buildBox(OTHER_TEXT, ["Text that is not under a ### heading."], "pre", ""), lead: pre.lead, trail: pre.trail };
         bx.pre.box.value = pre.text;
       }
       var seen = new Map();
       parts.sections.forEach(function (s, i) {
         var n = (seen.get(s.raw) || 0) + 1;
         seen.set(s.raw, n);
-        var isLog = i === log;
-        var box = buildBox(isLog ? Model.WORK_LOG : s.heading || "(untitled section)", Model.sectionHint(s.heading),
-          "s:" + n + ":" + s.raw, isLog ? " box-worklog" : "");
-        if (isLog && s.heading.toLowerCase() !== Model.WORK_LOG.toLowerCase()) { // the old name, "State of play"
-          box.parentNode.title = "This idea still uses the old heading “" + s.heading + "”: it is kept when you save, " +
-            "and Claude renames it when it next edits the idea.";
+        var label = s.heading || "(untitled section)";
+        var hints = [Model.sectionHint(s.heading)];
+        var extra = "";
+        if (i === log) { // the Work log box
+          label = Model.WORK_LOG;
+          extra = " box-worklog";
+          if (s.heading.toLowerCase() !== Model.WORK_LOG.toLowerCase()) hints.push(LEGACY_NOTE.replace("%s", s.heading));
+        } else if (Model.sectionHint(s.heading) === Model.sectionHint(Model.WORK_LOG)) { // another Work log section
+          label = s.heading + " (another)";
+          hints = ["Another section with a Work log heading: the map and Claude read the Work log box."];
         }
+        var box = buildBox(label, hints, "s:" + n + ":" + s.raw, extra);
         var trimmed = Model.trimParts(s.body);
         box.value = trimmed.text;
         bx.boxes.push({ box: box, lead: trimmed.lead, trail: trimmed.trail });
       });
-      if (log < 0) bx.newLog = buildBox(Model.WORK_LOG, Model.sectionHint(Model.WORK_LOG), "log-new", " box-worklog");
+      if (log < 0) {
+        bx.newLog = buildBox(Model.WORK_LOG, [openFence ? NO_LOG_IN_FENCE : Model.sectionHint(Model.WORK_LOG)], "log-new", " box-worklog");
+        bx.newLog.disabled = openFence; // never appended inside the fence; the user's text is never changed to make room
+      }
       boxControls().forEach(autoGrow);
     } finally {
       ed.valuesFor = valuesFor;
     }
-    if (focusKey) { // a poll that changed the sections: the caret stays in the same box if it is still there
-      var again = edDom.boxes.querySelector("textarea[data-key=\"" + cssString(focusKey) + "\"]");
-      if (again) {
-        again.focus({ preventScroll: true });
-        again.setSelectionRange(selection[0], selection[1]);
-        again.scrollTop = selection[2];
-      }
+    if (had) refocusBox(had);
+  }
+
+  /**
+   * After a rebuild removed the focused box: focus the box with the same key (same caret), else the Work log
+   * box, else the first box, so that keys typed next never reach the map's shortcuts through <body>.
+   */
+  function refocusBox(had) {
+    var boxes = boxControls().filter(function (b) { return !b.disabled; });
+    var same = boxes.filter(function (b) { return b.getAttribute("data-key") === had.key; })[0];
+    var log = boxes.filter(function (b) { return b.classList.contains("detail-log"); })[0];
+    var target = same || log || boxes[0];
+    if (!target) return;
+    target.focus({ preventScroll: true });
+    if (same || (had.log && target === log && target.value === had.value)) { // the same text: the caret where it was
+      target.setSelectionRange(had.from, had.to);
+      target.scrollTop = had.scroll;
+    } else {
+      target.setSelectionRange(target.value.length, target.value.length);
     }
   }
 
@@ -1726,16 +1769,19 @@
     return window.CSS && typeof window.CSS.escape === "function" ? window.CSS.escape(text) : text.replace(/["\\\n\r\f]/g, "");
   }
 
-  /** A labelled box (label and hint as text) appended to the boxes -> its textarea. */
-  function buildBox(label, hint, key, extraClass) {
+  /** A labelled box (label and hint lines as text) appended to the boxes -> its textarea. */
+  function buildBox(label, hints, key, extraClass) {
     var id = "box-" + (++bx.seq);
     var wrap = edDom.boxes.appendChild(h("div", { class: "field box" + extraClass }));
     wrap.appendChild(h("label", { for: id }, label));
-    var box = h("textarea", { id: id, rows: "2", class: "detail-box", "data-key": key });
-    if (hint) {
-      wrap.appendChild(h("p", { id: id + "-hint", class: "box-hint" }, hint));
-      box.setAttribute("aria-describedby", id + "-hint");
-    }
+    var box = h("textarea", { id: id, rows: "2", class: "detail-box" + (extraClass ? " detail-log" : ""), "data-key": key });
+    var described = [];
+    hints.filter(Boolean).forEach(function (hint, i) {
+      var hintId = id + "-hint" + i;
+      wrap.appendChild(h("p", { id: hintId, class: "box-hint" }, hint));
+      described.push(hintId);
+    });
+    if (described.length) box.setAttribute("aria-describedby", described.join(" "));
     box.readOnly = edDom.title.readOnly; // the editor's locked state (setLocked)
     return wrap.appendChild(box);
   }
@@ -1744,27 +1790,35 @@
   function toggleRaw() {
     var text = composeDetails(); // unsaved edits included
     bx.raw = !bx.raw;
+    // shown first, so that the boxes (or the text) are measured visible when they grow to their text
+    edDom.boxes.hidden = bx.raw;
+    edDom.details.hidden = !bx.raw;
     if (bx.raw) {
       edDom.details.value = text;
       edDom.details.readOnly = edDom.title.readOnly;
+      autoGrow(edDom.details);
     } else {
       bx.shape = null; // always rebuilt: the text may have new sections now
       fillBoxes(text);
+      boxControls().forEach(autoGrow);
     }
-    edDom.boxes.hidden = bx.raw;
-    edDom.details.hidden = !bx.raw;
-    edDom.rawBtn.setAttribute("aria-pressed", bx.raw ? "true" : "false");
+    // the label says what a click does next (no aria-pressed as well: a toggle says one or the other)
     edDom.rawBtn.textContent = bx.raw ? "Edit in boxes" : "Edit as one Markdown text";
     edDom.rawBtn.title = bx.raw ? "Back to one box per section" : "Show the details as one Markdown text, headings included";
-    if (bx.raw) autoGrow(edDom.details);
     showSaveState();
   }
 
   /** Grow a textarea to its text where CSS field-sizing is not supported (capped by its max-height). */
   function autoGrow(el) {
-    if (FIELD_SIZING || !el || el.tagName !== "TEXTAREA" || el.hidden) return;
+    if (FIELD_SIZING || !el || el.tagName !== "TEXTAREA" || !el.getClientRects().length) return; // not shown: not measurable
     el.style.height = "auto";
     if (el.scrollHeight > 0) el.style.height = (el.scrollHeight + el.offsetHeight - el.clientHeight) + "px";
+  }
+
+  /** Every editor textarea grown again (fallback browsers: after a resize, or the editor showing again). */
+  function growAll() {
+    if (FIELD_SIZING) return;
+    [edDom.summary, edDom.details, edDom.notes].concat(boxControls()).forEach(autoGrow);
   }
 
   // -- history: the idea's dated History, read-only (server mode; `ideamap.py log` writes it) --
@@ -1814,8 +1868,8 @@
 
   function showHistory(result) {
     var entries = result.entries;
-    var title = "History (" + entries.length + ")";
-    if (result.total > entries.length) title += " (latest " + entries.length + " of " + result.total + ")";
+    var title = result.total > entries.length ? "History (" + entries.length + " of " + result.total + ")"
+      : "History (" + entries.length + ")";
     edDom.historyTitle.textContent = title;
     edDom.historyEmpty.hidden = entries.length > 0;
     edDom.historyList.textContent = "";
