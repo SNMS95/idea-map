@@ -31,7 +31,7 @@ test("list() GETs /api/nodes, sets slug and returns nodes + warnings", async (t)
   const calls = stubFetch(t, () => ({ json: { slug: "demo", nodes: [NODE], warnings: ["x.md: bad"] } }));
   const store = S.createServerStore("http://h:1");
   const result = await store.list();
-  assert.deepEqual(result, { nodes: [NODE], warnings: ["x.md: bad"], focus: null, project: null }); // an older server
+  assert.deepEqual(result, { nodes: [NODE], warnings: ["x.md: bad"], focus: null, project: null, pluginDir: null }); // an older server
   assert.equal(store.slug, "demo");
   assert.equal(calls[0].url, "http://h:1/api/nodes");
   assert.equal(calls[0].init.method, "GET");
@@ -102,13 +102,16 @@ test("server list passes focus and project through; setFocus/clearFocus hit /api
   const store = S.createServerStore();
   assert.equal(typeof store.setFocus, "function");
   assert.equal(typeof store.clearFocus, "function");
-  assert.deepEqual(await store.list(), { nodes: [NODE], warnings: [], focus: "a", project: "/p/My Project's" });
-  // anything that is not a slug id or a non-empty path is no focus / no project
+  assert.deepEqual(await store.list(), { nodes: [NODE], warnings: [], focus: "a", project: "/p/My Project's", pluginDir: null });
+  reply.json.pluginDir = "/opt/idea map's";
+  assert.equal((await store.list()).pluginDir, "/opt/idea map's");
+  // anything that is not a slug id or a non-empty path is no focus / no project / no plugin folder
   for (const [focus, project] of [[5, 5], ["A B", ""], ["", {}], [null, null], [["a"], ["/p"]], ["a".repeat(65), true]]) {
-    reply = { json: { slug: "demo", nodes: [NODE], warnings: [], focus, project } };
+    reply = { json: { slug: "demo", nodes: [NODE], warnings: [], focus, project, pluginDir: project } };
     const result = await store.list();
     assert.equal(result.focus, null, JSON.stringify(focus));
     assert.equal(result.project, null, JSON.stringify(project));
+    assert.equal(result.pluginDir, null, JSON.stringify(project));
   }
 
   reply = { json: { focus: "a" } };
@@ -155,6 +158,7 @@ test("memory store has no setFocus/clearFocus and list() has no focus", async ()
   const result = await store.list();
   assert.equal("focus" in result, false);
   assert.equal("project" in result, false);
+  assert.equal("pluginDir" in result, false);
 });
 
 test("server history(id) GETs /api/history/<id> through the guarded request and returns {entries, total}", async (t) => {

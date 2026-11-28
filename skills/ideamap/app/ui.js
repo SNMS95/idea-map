@@ -2035,12 +2035,15 @@
    * links between those ideas); the header chip names it. For the idea in the editor:
    *  - "Set focus" / "Clear focus" (store.setFocus / store.clearFocus), applied at once on success;
    *    a failure says the server's reason in its own banner slot (never the editor's).
-   *  - "Open in new terminal": a claude-cli:// link that opens Claude Code in the project with a
-   *    first prompt typed in (not sent); "Copy start command": the same as a shell command, shown in
-   *    a read-only box to copy by hand when the clipboard is not available.
+   *  - 'Open "<title>" in a new terminal': a claude-cli:// link that opens Claude Code in the project
+   *    with a first prompt typed in (not sent); "Copy start command": the same as a shell command, with
+   *    `--plugin-dir` (when the server named the plugin this app belongs to) and `-n <title>`, shown in
+   *    a read-only box to copy by hand when the clipboard is not available. The link cannot load a
+   *    plugin, so with a known plugin a note says it must be installed and offers "Copy install command".
    * Nothing here exists unless the store has setFocus (a shared file's memory store has not), and
    * the terminal actions only when the server named a project and the brainstorm and the idea are
-   * slugs (Model.starterPrompt): the prompt holds no idea text, and the path is quoted by the model.
+   * slugs (Model.starterPrompt). The idea's title goes in only through Model.sanitizeTitle (no hidden
+   * or control characters, at most 60 characters), and every path and word is quoted by the model.
    * Polls move the marks without a redraw or refit and never touch the selection or the folds.
    */
 
@@ -2048,6 +2051,8 @@
   var fx = {
     focus: null,        // the focused idea (always one the map has), or null
     project: null,      // the project folder from the last list(), or null
+    pluginDir: null,    // the plugin this app belongs to, from the last list(), or null (older servers: no field)
+    boxFor: null,       // what the read-only box shows: "start", "install" or null (hidden)
     busy: false,        // a Set/Clear focus request is running
     path: new Set(),    // focusPath() cache: the ids from the root to the focus...
     pathFor: null,      // ...for this focus...
@@ -2082,8 +2087,10 @@
   function takeFocusInfo(result) {
     if (!canFocus()) return false;
     var project = typeof result.project === "string" && result.project !== "" ? result.project : null;
-    var projectChanged = project !== fx.project;
+    var pluginDir = typeof result.pluginDir === "string" && Model.installCommand(result.pluginDir) !== null ? result.pluginDir : null;
+    var projectChanged = project !== fx.project || pluginDir !== fx.pluginDir;
     fx.project = project;
+    fx.pluginDir = pluginDir;
     return setFocusId(result.focus) || projectChanged;
   }
 
@@ -2136,9 +2143,9 @@
     if (!canFocus()) return;
     var row = fxDom.row = form.appendChild(h("div", { id: "focus-actions", class: "focus-actions", role: "group", "aria-label": "Focus" }));
     fxDom.focusBtn = row.appendChild(h("button", { type: "button", id: "btn-focus" }, "Set focus"));
+    // its text, aria-label and href are set per idea (updateFocusActions): they name the idea
     fxDom.newTerm = row.appendChild(h("a", {
       id: "btn-newterm", class: "button", rel: "noopener", hidden: "",
-      "aria-label": "Open in new terminal: start Claude Code on this idea",
       title: "Open Claude Code in a new terminal, in the project, with a first prompt for this idea typed in (not sent)"
     }, "Open in new terminal"));
     fxDom.copyBtn = row.appendChild(h("button", {
@@ -2147,22 +2154,41 @@
       title: "Copy a shell command that starts Claude Code in the project on this idea"
     }, "Copy start command"));
     fxDom.copyState = row.appendChild(h("span", { id: "copy-state", class: "copy-state", role: "status" }));
+    fxDom.note = row.appendChild(h("p", { id: "install-note", class: "install-note", hidden: "" }));
+    fxDom.note.appendChild(h("span", {}, "Needs the ideamap plugin installed in Claude Code (once)."));
+    fxDom.installBtn = fxDom.note.appendChild(h("button", {
+      type: "button", id: "btn-copyinstall",
+      "aria-label": "Copy install command: the shell command that installs the ideamap plugin in Claude Code",
+      title: "Copy the command that installs this ideamap plugin in Claude Code (run it once, in a terminal)"
+    }, "Copy install command"));
     fxDom.cmd = row.appendChild(h("input", {
       type: "text", id: "start-cmd", readonly: "", hidden: "", spellcheck: "false", autocomplete: "off",
       "aria-label": "Start command (copy it from here)"
     }));
     fxDom.focusBtn.addEventListener("click", function () { changeFocus(false); });
-    fxDom.copyBtn.addEventListener("click", copyStartCommand);
+    fxDom.copyBtn.addEventListener("click", function () { copyCommand("start"); });
+    fxDom.installBtn.addEventListener("click", function () { copyCommand("install"); });
   }
 
-  /** The link and the command that start Claude on `id`, or null when they cannot be offered. */
+  /**
+   * What starts Claude on `id`: {link, cmd, title (sanitised, maybe ""), install (the install command, or
+   * null without a known plugin)}, or null when the actions cannot be offered.
+   */
   function startInfo(id) {
     if (fx.project === null || id === null) return null;
-    var prompt = Model.starterPrompt(state.store.slug, id);
+    var node = state.byId.get(id);
+    var title = Model.sanitizeTitle(node && node.fields ? node.fields.title : "");
+    var prompt = Model.starterPrompt(state.store.slug, id, title);
     if (prompt === null) return null;
     var link = Model.launchLink(fx.project, prompt);
-    var cmd = Model.startCommand(fx.project, prompt);
-    return link !== null && cmd !== null ? { link: link, cmd: cmd } : null;
+    var cmd = Model.startCommand(fx.project, prompt, { pluginDir: fx.pluginDir, name: title });
+    if (link === null || cmd === null) return null;
+    return { link: link, cmd: cmd, title: title, install: fx.pluginDir === null ? null : Model.installCommand(fx.pluginDir) };
+  }
+
+  /** ` "<title>"` (with the space before it), or "" for an idea whose title sanitised to nothing. */
+  function quotedTitle(info) {
+    return info.title ? " \"" + info.title + "\"" : "";
   }
 
   function setAttr(el, name, value) {
@@ -2186,8 +2212,13 @@
     var info = ed.gone ? null : startInfo(id);
     fxDom.newTerm.hidden = !info;
     fxDom.copyBtn.hidden = !info;
+    fxDom.note.hidden = !(info && info.install);
     setAttr(fxDom.newTerm, "href", info ? info.link : null);
-    if (!info || (!fxDom.cmd.hidden && fxDom.cmd.value !== info.cmd)) hideStartCommand();
+    var label = info && info.title ? "Open" + quotedTitle(info) + " in a new terminal" : "Open in new terminal";
+    if (fxDom.newTerm.textContent !== label) fxDom.newTerm.textContent = label;
+    setAttr(fxDom.newTerm, "aria-label", label + ": start Claude Code on this idea");
+    var shown = !info ? null : fx.boxFor === "start" ? info.cmd : fx.boxFor === "install" ? info.install : null;
+    if (fx.boxFor !== null && fxDom.cmd.value !== shown) hideStartCommand();
   }
 
   /** Set the focus to the editor's idea, or clear it (`clear`, or that idea already is the focus). */
@@ -2215,31 +2246,40 @@
     }
   }
 
-  /** Copy the start command; where the clipboard refuses, show it selected in a read-only box. */
-  async function copyStartCommand() {
+  /**
+   * Copy the start command (`kind` "start") or the install command ("install"); where the clipboard
+   * refuses, show it selected in the read-only box. The confirmation names the idea.
+   */
+  async function copyCommand(kind) {
     var id = ed.id;
     var info = ed.gone ? null : startInfo(id);
-    if (!info) return;
+    var text = !info ? null : kind === "install" ? info.install : info.cmd;
+    if (!text) return;
     var copied = false;
     try {
       var clipboard = navigator.clipboard;
       if (clipboard && typeof clipboard.writeText === "function") {
-        await clipboard.writeText(info.cmd);
+        await clipboard.writeText(text);
         copied = true;
       }
     } catch (e) {
       copied = false; // not allowed here (no permission, not focused): the box below instead
     }
     if (ed.id !== id) return; // the user moved on meanwhile
+    var install = kind === "install";
     if (copied) {
       hideStartCommand();
-      showCopyState("Copied", COPIED_MS);
+      showCopyState(install ? "Install command copied" : info.title ? "Copied for" + quotedTitle(info) : "Copied", COPIED_MS);
     } else {
-      fxDom.cmd.value = info.cmd;
+      fx.boxFor = install ? "install" : "start";
+      fxDom.cmd.value = text;
+      fxDom.cmd.setAttribute("aria-label", install ? "Install command (copy it from here)"
+        : "Start command" + quotedTitle(info) + " (copy it from here)");
       fxDom.cmd.hidden = false;
       fxDom.cmd.focus();
       fxDom.cmd.select();
-      showCopyState("Copy it from the box below", 0);
+      showCopyState(install ? "Copy the install command from the box below"
+        : "Copy the command" + (info.title ? " for" + quotedTitle(info) : "") + " from the box below", 0);
     }
   }
 
@@ -2252,6 +2292,7 @@
 
   function hideStartCommand() {
     if (!fxDom.cmd) return;
+    fx.boxFor = null;
     fxDom.cmd.hidden = true;
     fxDom.cmd.value = "";
     showCopyState("", 0);

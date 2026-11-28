@@ -19,14 +19,16 @@ The map is a tree that grows from left to right, with an editor panel on the rig
 
 ## Install
 
-**As a Claude Code plugin** (includes the hook that tells Claude about your edits in the app):
+**As a Claude Code plugin** (includes the hook that tells Claude about your edits in the app). From a local checkout, once, in a terminal:
 
 ```
-/plugin marketplace add <owner>/<repo>
-/plugin install ideamap@ideamap
+claude plugin marketplace add <path to this repo>
+claude plugin install ideamap@ideamap
 ```
 
-To try it from a local checkout without installing, start Claude Code with `claude --plugin-dir <path to this repo>`.
+The repository is its own marketplace (named `ideamap`), so the plugin loads in place from the checkout in every new session; edits to it take effect at the next session start. Running the two commands again does no harm. "Copy install command" in the app copies both, as one line, with the path filled in. Once the repository is on GitHub, `/plugin marketplace add <owner>/<repo>` and `/plugin install ideamap@ideamap` do the same from inside Claude Code.
+
+To try it from a local checkout without installing, start Claude Code with `claude --plugin-dir <path to this repo>` (for that session only).
 
 **As a plain skill**: copy the `skills/ideamap/` folder into `~/.claude/skills/`. There is no hook this way, so the skill tells Claude to run `changes` at the start of every turn instead (see below).
 
@@ -92,11 +94,11 @@ A research brainstorm has several lines of attack. Following one for a while fil
 
 **Park, then `/clear`.** A conversation cannot shrink: switching branches inside one chat leaves the old branch's discussion in the context window. So after "park this", Claude saves the Work log (the idea's `status` stays as it is), records the next branch if you named one (asks which branch comes next when you named none), and tells you to run `/clear` (`/clear now; your next message resumes at X`). The hook announces the focus again after `/clear`, so your next message starts clean on the new branch. Where no hook announces the focus (no plugin, a folder the hook does not watch, more than 24 brainstorm folders), Claude gives you the starter prompt below, with the real folder, to send after `/clear`. Claude cannot run `/clear` for you.
 
-**Open in new terminal.** For a long branch, the editor panel offers **Open in new terminal** and **Copy start command**. Both start Claude Code in the project folder with this first prompt:
+**Open in new terminal.** For a long branch, the editor panel offers **Open "<title>" in a new terminal** and **Copy start command** (it confirms `Copied for "<title>"`). Both start Claude Code in the project folder with this first prompt:
 
-> Continue the idea map brainstorms/<slug> on branch <id>: use the ideamap skill's context command and pick up from its Work log.
+> Continue the idea map brainstorms/<slug> on branch <id> ("<title>"): use the ideamap skill's context command and pick up from its Work log.
 
-"Open in new terminal" is a `claude-cli://open?cwd=<project>&q=<prompt>` link. Your terminal opens with the prompt typed in but not sent: press Enter to send it. The project path in the link must be absolute, so both actions appear only for a brainstorm in `<project>/brainstorms/<slug>`. "Copy start command" copies `cd <project> && claude '<prompt>'`, quoted for a POSIX shell, to paste yourself. Starting a session this way does not set the focus: the new session works on that branch because the prompt names it.
+The title is cleaned first (no line breaks or hidden characters, `"` becomes `'`, an `@` becomes `＠` so that sending the prompt cannot attach a file, at most 60 characters) and left out when nothing is left of it. Claude goes by the id; the title tells you which idea it is. "Open in new terminal" is a `claude-cli://open?cwd=<project>&q=<prompt>` link. Your terminal opens with the prompt typed in but not sent: press Enter to send it. The project path in the link must be absolute, so both actions appear only for a brainstorm in `<project>/brainstorms/<slug>`. The deep link takes only `cwd`, `q` and `repo`, so it cannot load a plugin: the new session has ideamap only if the plugin is installed. The panel says so under the link and offers **Copy install command** (see [Install](#install)). "Copy start command" copies `cd <project> && claude --plugin-dir <plugin> -n <title> <prompt>`, each part quoted for a POSIX shell: `--plugin-dir` loads this copy of ideamap for that session, so it works without installing, and `-n` names the session after the idea. (An app served from a copied plain skill, or by a server started before this version, offers neither `--plugin-dir` nor the note.) Starting a session this way does not set the focus: the new session works on that branch because the prompt names it.
 
 **History.** After a substantive result on an idea (an experiment run, an analysis finished, a decision reached), Claude records one line with `log <folder> <id> -- "<what was done and found>"`. The line goes to `history/<id>.md` next to the ideas: `- YYYY-MM-DD HH:MM · <commit or "no commit"> · <text>`, with the commit the project is at when it is a git repository (`<short hash> "<subject>"`, usually plus `(uncommitted changes)` when tracked files differ; a partial clone records only the commit hash). Only the `log` command writes there; commit the folder with the ideas to keep the record. An entry is cut at 300 characters, and an entry that would take the file past 200 KiB is refused with an error. The editor lists an idea's History read-only, newest first, under its boxes (**History (n)**, when the app runs from `serve`). History is the dated record and the Work log is the short summary: the branch card prints only `History: <n> entries, latest <YYYY-MM-DD HH:MM>`, never an entry's text, and the shared HTML export leaves History out.
 
@@ -135,6 +137,7 @@ Seven headless runs in five sessions (`claude -p`, Claude Code 2.1.332, a Sonnet
 ### Not verified yet
 
 - The `claude-cli://` link opening a terminal on your machine. It needs the handler that Claude Code registers; "Copy start command" does not.
+- A real interactive session started from the copied command (`--plugin-dir`, `-n`, the prompt): the command was run only with `claude` replaced by a script that prints its arguments (sh, bash and zsh), and the install commands only in a scratch Claude Code configuration folder.
 - An interactive `/clear` after "park this" (print mode has no `/clear`; only the `resume` source above was run). `/clear` may start a new session id, and the reset is filed under the id the hook sees: after `/clear` your next prompt should show the focus line once. If it does not, please report it.
 - Claude following the Work log, History and proposed-option rules in a real session: mapping every proposed option with an `Added to map:` line, and logging a History entry after a substantive result.
 - Safari and Firefox, for everything in this section.

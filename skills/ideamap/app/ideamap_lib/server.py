@@ -10,6 +10,7 @@ import errno
 import json
 import os
 import re
+import stat
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -96,11 +97,36 @@ def project_dir(folder: Path) -> Optional[str]:
     project = os.path.dirname(parent)
     if os.path.basename(parent) != BRAINSTORMS_DIR.name or not SLUG_RE.match(os.path.basename(real)):
         return None
-    if any(printable_path(Path(path)) != path for path in (real, project)):
-        return None
-    if os.path.dirname(project) == project:  # the filesystem root: never a project to start Claude in
+    if not all(_plain_path(path) for path in (real, project)):
         return None
     return project
+
+
+def _plain_path(path: str) -> bool:
+    """`path` is absolute, one line of plain text (no control, bidi or other hidden characters) and not the
+    filesystem root: fit to be put into a command the user runs, or a link."""
+    return os.path.isabs(path) and printable_path(Path(path)) == path and os.path.dirname(path) != path
+
+
+def plugin_dir(app_dir: Optional[Path] = None) -> Optional[str]:
+    """The root of the Claude Code plugin this app belongs to, or None.
+
+    The app lives at ``<root>/skills/<skill>/app``; `<root>` counts as a plugin only when
+    ``<root>/.claude-plugin/plugin.json`` is a regular file (not a symlink) and `<root>` passes the checks
+    `project_dir` makes. A copied plain skill has none. The browser offers ``claude --plugin-dir <root>``
+    and the install command for it. `app_dir` defaults to this app (`APP_DIR`, already resolved).
+    """
+    app = Path(APP_DIR if app_dir is None else app_dir)
+    if len(app.parents) < 3 or app.parents[1].name != "skills":
+        return None
+    root = str(app.parents[2])
+    if not _plain_path(root):
+        return None
+    try:
+        info = os.lstat(os.path.join(root, ".claude-plugin", "plugin.json"))
+    except (OSError, ValueError):
+        return None
+    return root if stat.S_ISREG(info.st_mode) else None
 
 
 def only_reviewed_differs(old: Node, new: Node) -> bool:
@@ -230,6 +256,7 @@ class Handler(BaseHTTPRequestHandler):
                 "warnings": warnings,
                 "focus": focused,
                 "project": project_dir(folder),
+                "pluginDir": plugin_dir(),
             },
             {"Cache-Control": "no-store"},
         )

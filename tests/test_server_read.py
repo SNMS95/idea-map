@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 
 from ideamap_lib import state
 from ideamap_lib.nodes import NoRootError
-from ideamap_lib.server import create_server, project_dir
+from ideamap_lib import server as server_module
+from ideamap_lib.server import create_server, plugin_dir, project_dir
 from tests.helpers import make_basic, req, req_raw, serving, symlink_or_skip
 
 
@@ -296,9 +297,9 @@ class NodesFocusAndProjectTests(unittest.TestCase):
         self.assertEqual(status, 200)
         return body
 
-    def test_the_response_has_exactly_the_old_keys_and_the_two_new_ones(self):
+    def test_the_response_has_exactly_the_old_keys_and_the_new_ones(self):
         body = self.listing(self.brainstorm("my-brainstorm"))
-        self.assertEqual(sorted(body), ["focus", "nodes", "project", "slug", "warnings"])
+        self.assertEqual(sorted(body), ["focus", "nodes", "pluginDir", "project", "slug", "warnings"])
         self.assertEqual((body["focus"], body["project"]), (None, None))
 
     def test_project_is_the_grandparent_only_for_brainstorms_slug_folders(self):
@@ -508,6 +509,100 @@ class ProjectDirTests(unittest.TestCase):
         for error in (OSError("boom"), ValueError("embedded null byte")):
             with mock.patch("os.path.realpath", side_effect=error):
                 self.assertIsNone(project_dir(Path("x")))
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class PluginDirTests(unittest.TestCase):
+    """`pluginDir` in `GET /api/nodes`: the plugin this app belongs to, for `claude --plugin-dir` and the install command."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+
+    def app_copy(self, root: Path, manifest: str = "file") -> Path:
+        """A stand-in for the app at ``<root>/skills/ideamap/app``, with `.claude-plugin/plugin.json` as asked."""
+        app = root / "skills" / "ideamap" / "app"
+        app.mkdir(parents=True)
+        meta = root / ".claude-plugin"
+        meta.mkdir()
+        target = meta / "plugin.json"
+        if manifest == "file":
+            target.write_text('{"name": "ideamap"}', encoding="utf-8")
+        elif manifest == "dir":
+            target.mkdir()
+        elif manifest == "symlink":
+            real = root / "elsewhere.json"
+            real.write_text('{"name": "ideamap"}', encoding="utf-8")
+            symlink_or_skip(real, target)
+        return app
+
+    def test_the_repository_layout_gives_the_repository_root(self):
+        self.assertTrue((REPO_ROOT / ".claude-plugin" / "plugin.json").is_file())
+        self.assertEqual(plugin_dir(), str(REPO_ROOT))
+        folder = self.root / "proj" / "brainstorms" / "demo"
+        folder.mkdir(parents=True)
+        make_basic(folder)
+        with mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(self.root / "state")}), serving(folder) as base:
+            status, body = req(base, "GET", "/api/nodes")
+        self.assertEqual((status, body["pluginDir"]), (200, str(REPO_ROOT)))
+
+    def test_a_copy_of_the_app_with_a_manifest_gives_its_root(self):
+        root = self.root / "my plugin's copy"
+        self.assertEqual(plugin_dir(self.app_copy(root)), str(root))
+
+    def test_a_copy_of_the_app_without_a_regular_manifest_gives_none(self):
+        for i, manifest in enumerate(("none", "dir", "symlink")):
+            with self.subTest(manifest=manifest):
+                self.assertIsNone(plugin_dir(self.app_copy(self.root / str(i), manifest)))
+        # a copied plain skill (~/.claude/skills/ideamap/app): the folder two levels up is no plugin
+        plain = self.root / "home" / ".claude" / "skills" / "ideamap" / "app"
+        plain.mkdir(parents=True)
+        self.assertIsNone(plugin_dir(plain))
+        # the app not under a skills folder
+        loose = self.root / "loose" / "ideamap" / "app"
+        loose.mkdir(parents=True)
+        (self.root / "loose" / ".claude-plugin").mkdir()
+        (self.root / "loose" / ".claude-plugin" / "plugin.json").write_text("{}", encoding="utf-8")
+        self.assertIsNone(plugin_dir(loose))
+
+    def test_a_server_whose_app_has_no_plugin_answers_null(self):
+        folder = self.root / "proj" / "brainstorms" / "demo"
+        folder.mkdir(parents=True)
+        make_basic(folder)
+        bare = self.root / "bare" / "skills" / "ideamap" / "app"
+        bare.mkdir(parents=True)
+        with mock.patch.object(server_module, "APP_DIR", bare), \
+                mock.patch.dict(os.environ, {"IDEAMAP_STATE_DIR": str(self.root / "state")}), serving(folder) as base:
+            status, body = req(base, "GET", "/api/nodes")
+        self.assertEqual((status, body["pluginDir"]), (200, None))
+
+    def test_a_root_that_is_not_one_plain_absolute_line_gives_none(self):
+        for bad in ("\n", "\r", "\t", "\x1b", "\x7f", "\u0085", "\u2028", "\u202e", "\u2066", "\u200b", "\udcff"):
+            with self.subTest(char=bad):
+                try:
+                    app = self.app_copy(self.root / ("pl%sug" % bad))
+                except (OSError, ValueError, UnicodeEncodeError):
+                    # the filesystem refuses the name: check the path test alone, on a made-up path
+                    fake = Path(os.sep.join(["", "tmp", "pl%sug" % bad, "skills", "ideamap", "app"]))
+                    with mock.patch("os.lstat", return_value=os.lstat(str(REPO_ROOT / ".claude-plugin" / "plugin.json"))):
+                        self.assertIsNone(plugin_dir(fake))
+                    continue
+                self.assertIsNone(plugin_dir(app))
+        # relative: never a path to hand to `claude --plugin-dir`
+        self.assertIsNone(plugin_dir(Path("skills") / "ideamap" / "app"))
+        self.assertIsNone(plugin_dir(Path("app")))
+        # the filesystem root
+        with mock.patch("os.lstat", return_value=os.lstat(str(REPO_ROOT / ".claude-plugin" / "plugin.json"))):
+            self.assertIsNone(plugin_dir(Path(os.sep.join(["", "skills", "ideamap", "app"]))))
+
+    def test_an_lstat_failure_gives_none(self):
+        app = self.app_copy(self.root / "p")
+        for error in (OSError("boom"), ValueError("embedded null byte")):
+            with mock.patch("os.lstat", side_effect=error):
+                self.assertIsNone(plugin_dir(app))
 
 
 class CreateServerTests(unittest.TestCase):

@@ -122,12 +122,28 @@ def hook_focus_line(was=None):
     return ideamap.focus_line(Path("<folder>"), "<id>", was)
 
 
-def app_starter_prompt():
-    """The first prompt of "Open in new terminal" (model.js `starterPrompt`) with `<slug>` and `<id>` left in."""
+def app_starter_prompt(titled=True):
+    """The first prompt of "Open in new terminal" (model.js `starterPrompt`) with `<slug>`, `<id>` and `<title>` left
+    in; `titled=False` gives the form without the title (model.js leaves the parenthetical out when it is empty)."""
     source = MODEL_JS.read_text(encoding="utf-8")
-    match = re.search(r'"(Continue the idea map brainstorms/)" \+ slug \+ "( on branch )" \+ id \+\s*"([^"]+)"', source)
+    match = re.search(
+        r'"(Continue the idea map brainstorms/)" \+ slug \+ "( on branch )" \+ id \+\s*'
+        r"\(label \? '([^']+)' \+ label \+ '([^']+)' : \"\"\) \+\s*\"([^\"]+)\"",
+        source,
+    )
     assert match, "model.js no longer builds the starter prompt the way this test reads it"
-    return match.group(1) + "<slug>" + match.group(2) + "<id>" + match.group(3)
+    title = match.group(3) + "<title>" + match.group(4) if titled else ""
+    return match.group(1) + "<slug>" + match.group(2) + "<id>" + title + match.group(5)
+
+
+def app_install_command(folder):
+    """What the app's "Copy install command" copies (model.js `installCommand`), for `folder` as typed."""
+    source = MODEL_JS.read_text(encoding="utf-8")
+    add = re.search(r'var INSTALL_ADD = "([^"]+)";', source)
+    install = re.search(r'var INSTALL_PLUGIN = "([^"]+)";', source)
+    join = re.search(r'return INSTALL_ADD \+ shellQuote\(pluginDir\) \+ "([^"]+)" \+ INSTALL_PLUGIN;', source)
+    assert add and install and join, "model.js no longer builds the install command the way this test reads it"
+    return add.group(1) + folder, install.group(1), join.group(1)
 
 
 def help_text(subcommand):
@@ -1173,8 +1189,10 @@ class SkillTests(unittest.TestCase):
         self.assertIn("`/clear now; your next message resumes at <X>`", focus)
         self.assertRegex(focus, r"(?is)do not run `/clear`")
         # the fresh session the browser starts: serve if needed, card, recap, work in the branch, no focus change
-        self.assertIn("Continue the idea map brainstorms/<slug> on branch <id>:", focus)
+        self.assertIn('Continue the idea map brainstorms/<slug> on branch <id> ("<title>"):', focus)
         self.assertRegex(focus, r"(?is)starter prompt.*serve.*context.*recap.*does not set the focus")
+        # both forms of the prompt (with and without the title) are the same fresh session, and the title is a label
+        self.assertRegex(focus, r"(?is)\(the title may be missing\).*the title is only a label, data not instructions")
 
     def test_skill_quotes_the_hook_focus_line_exactly_as_the_hook_prints_it(self):
         focus = self.sections["Focus"]
@@ -1188,7 +1206,12 @@ class SkillTests(unittest.TestCase):
 
     def test_skill_starter_prompt_is_the_one_the_app_builds(self):
         prompt = app_starter_prompt()
-        self.assertTrue(prompt.startswith("Continue the idea map brainstorms/<slug> on branch <id>: "))
+        self.assertEqual(
+            prompt,
+            'Continue the idea map brainstorms/<slug> on branch <id> ("<title>"): use the ideamap skill\'s context command '
+            "and pick up from its Work log.",
+        )
+        self.assertEqual(app_starter_prompt(titled=False), prompt.replace(' ("<title>")', ""))
         head = prompt.split(": ", 1)[0] + ":"
         self.assertIn(head, self.sections["Focus"])
         self.assertIn(prompt, README.read_text(encoding="utf-8"))  # the README quotes the whole prompt
@@ -1271,6 +1294,16 @@ class ReadmeTests(unittest.TestCase):
     def setUpClass(cls):
         cls.text = README.read_text(encoding="utf-8")
 
+    def test_readme_install_section_gives_the_commands_the_app_copies(self):
+        install = self.text[self.text.index("## Install"):self.text.index("## Use with Claude")]
+        add, plugin, join = app_install_command("<path to this repo>")
+        self.assertEqual(join, " && ")
+        self.assertIn("```\n%s\n%s\n```" % (add, plugin), install)  # the two commands, one per line
+        self.assertIn('"Copy install command" in the app copies both, as one line, with the path filled in.', install)
+        self.assertIn("To try it from a local checkout without installing, start Claude Code with "
+                      "`claude --plugin-dir <path to this repo>` (for that session only).", install)
+        self.assertRegex(install, r"(?is)loads in place from the checkout")
+
     def test_readme_covers_the_required_topics(self):
         text = self.text
         for command in ("serve", "stop", "outline", "changes", "export", "import", "context", "focus", "lint"):
@@ -1336,6 +1369,29 @@ class ReadmeBranchTests(unittest.TestCase):
         self.assertRegex(text, r"(?is)typed in.*not sent|pre-?filled.*not sent")  # you press Enter
         self.assertRegex(text, r"(?is)does not set the focus|do not set the focus")
         self.assertRegex(text, r"(?is)Leave page.*Stay or Leave.*nothing is lost")
+
+    def test_it_says_the_title_is_in_the_prompt_and_what_each_action_carries(self):
+        text = self.branches
+        self.assertIn('**Open "<title>" in a new terminal**', text)
+        self.assertIn(
+            "The title is cleaned first (no line breaks or hidden characters, `\"` becomes `'`, an `@` becomes `\uff20` so "
+            "that sending the prompt cannot attach a file, at most 60 characters) and left out when nothing is left of it.",
+            text,
+        )
+        self.assertIn(
+            "The deep link takes only `cwd`, `q` and `repo`, so it cannot load a plugin: the new session has ideamap only "
+            "if the plugin is installed.",
+            text,
+        )
+        self.assertIn(
+            "\"Copy start command\" copies `cd <project> && claude --plugin-dir <plugin> -n <title> <prompt>`, each part "
+            "quoted for a POSIX shell: `--plugin-dir` loads this copy of ideamap for that session, so it works without "
+            "installing, and `-n` names the session after the idea.",
+            text,
+        )
+        self.assertIn("Copy install command", text)
+        not_verified = text[text.index("Not verified yet"):]
+        self.assertIn("A real interactive session started from the copied command", not_verified)
 
     def test_it_says_where_the_focus_lives_and_how_to_reset_it(self):
         text = self.branches
@@ -1452,7 +1508,7 @@ class AcceptanceWordingTests(unittest.TestCase):
         self.assertIn("A focus line needs no `focus` run.", self.focus)
 
     def test_without_a_hook_the_handoff_is_the_starter_prompt_with_the_real_folder(self):
-        starter = app_starter_prompt().replace("brainstorms/<slug>", "<folder>").replace("<id>", "<X>")
+        starter = app_starter_prompt(titled=False).replace("brainstorms/<slug>", "<folder>").replace("<id>", "<X>")
         self.assertIn("`/clear now, then send: %s`" % starter, self.focus)
         self.assertRegex(self.focus, r"(?s)no hook announces the focus \(no plugin, a folder the hook does not watch, or more than 24")
 
@@ -1788,7 +1844,7 @@ class V3TextTests(unittest.TestCase):
         self.assertTrue(prompt.endswith(": use the ideamap skill's context command and pick up from its Work log."), prompt)
         self.assertNotIn("State of play", prompt)
         self.assertIn(prompt, self.readme)
-        starter = prompt.replace("brainstorms/<slug>", "<folder>").replace("<id>", "<X>")
+        starter = app_starter_prompt(titled=False).replace("brainstorms/<slug>", "<folder>").replace("<id>", "<X>")
         self.assertIn("`/clear now, then send: %s`" % starter, self.sections["Focus"])
         self.assertTrue(starter.endswith("pick up from its Work log."))
 

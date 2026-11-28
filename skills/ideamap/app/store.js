@@ -14,7 +14,8 @@
  *                        for the server store, which writes every change to disk)
  * The server store also has (the memory store has none of them: their absence hides the focus controls
  * and History):
- *   list()               -> also {focus: id|null, project: path|null} (null from an older server)
+ *   list()               -> also {focus: id|null, project: path|null, pluginDir: path|null} (null from an
+ *                        older server; pluginDir is the plugin this app belongs to, for `claude --plugin-dir`)
  *   setFocus(id)         -> id     PUT /api/focus: the idea Claude should work on next
  *   clearFocus()         -> null   DELETE /api/focus
  *   history(id)          -> {entries: [{time, commit, text}] newest first, total}   GET /api/history/<id>:
@@ -97,7 +98,8 @@
           nodes: data.nodes,
           warnings: Array.isArray(data.warnings) ? data.warnings : [],
           focus: typeof data.focus === "string" && FOCUS_ID_RE.test(data.focus) ? data.focus : null,
-          project: typeof data.project === "string" && data.project !== "" ? data.project : null
+          project: typeof data.project === "string" && data.project !== "" ? data.project : null,
+          pluginDir: typeof data.pluginDir === "string" && data.pluginDir !== "" ? data.pluginDir : null
         };
       },
 

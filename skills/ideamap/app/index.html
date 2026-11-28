@@ -394,7 +394,7 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #editor #btn-reviewed:hover { background: var(--review-soft); }
 .editor-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border); }
 .editor-actions .spacer { flex: 1; }
-/* the focus row: Set focus, Open in new terminal, Copy start command (server mode only) */
+/* the focus row: Set focus, Open "<title>" in a new terminal, Copy start command, the install note (server mode only) */
 .focus-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 #editor .focus-actions [hidden] { display: none; }
 #editor a.button {
@@ -403,6 +403,9 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
   border: 1px solid var(--border); border-radius: 6px;
 }
 #editor a.button:hover { border-color: var(--muted); }
+/* the link names the idea (up to 60 characters): it wraps instead of overflowing the panel */
+#editor #btn-newterm { max-width: 100%; height: auto; min-height: 30px; padding: 4px 12px; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.install-note { flex-basis: 100%; margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 #editor a.button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #editor #btn-focus { color: var(--focus-fg); border-color: var(--focus); }
 #editor #btn-focus:hover { background: var(--focus-soft); }

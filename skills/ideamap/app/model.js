@@ -1057,11 +1057,67 @@
   var NAME_MAX = 64;
   var CONTROL_RE = /[\x00-\x1f\x7f]/;
 
-  /** The first prompt of a new session on idea `id` of brainstorm `slug`; null unless both are slugs. */
-  function starterPrompt(slug, id) {
+  var TITLE_MAX = 60;
+  // Characters a title shown in a prompt, a label or a terminal title must not carry: controls (C0, DEL, C1),
+  // format characters (bidi, zero-width, tag characters), line/paragraph separators, other invisible ("default
+  // ignorable") ones such as variation selectors and Hangul fillers, and lone surrogates. Line breaks and tabs
+  // become a space first (TITLE_BREAK_RE). Built at run time with a fallback, as HIDDEN_CHARS_RE below.
+  var TITLE_BREAK_RE = /[\t\n\v\f\r\x85\u2028\u2029]/;
+  var TITLE_DROP_RE = (function () {
+    try {
+      return new RegExp("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\p{Cs}\\p{Default_Ignorable_Code_Point}]", "u");
+    } catch (e) {
+      return /[\x00-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\ud800-\udfff]/;
+    }
+  }());
+  var TITLE_SPACE_RE = /\s/;
+
+  /**
+   * A title made fit to be shown in a prompt, a button and a session name: hidden and control characters
+   * dropped, line breaks and other white space as single spaces, `"` as `'` (the prompt puts the title in
+   * double quotes), trimmed, and at most TITLE_MAX code points (the last one "…" when it was cut). "" when
+   * nothing is left or `title` is not text. Reads only as far as it needs: a 1 MB title costs no more than
+   * its first few visible characters, plus whatever hidden ones come before them.
+   */
+  function sanitizeTitle(title) {
+    if (typeof title !== "string") return "";
+    var out = [];
+    var space = false;
+    var cut = false;
+    for (var ch of title) { // whole code points; a lone surrogate comes alone and is dropped
+      if (TITLE_BREAK_RE.test(ch)) {
+        space = out.length > 0;
+        continue;
+      }
+      if (TITLE_DROP_RE.test(ch)) continue;
+      if (TITLE_SPACE_RE.test(ch)) {
+        space = out.length > 0;
+        continue;
+      }
+      if (out.length + (space ? 1 : 0) >= TITLE_MAX) {
+        cut = true;
+        break;
+      }
+      if (space) out.push(" ");
+      space = false;
+      out.push(ch === "\"" ? "'" : ch);
+    }
+    if (!cut) return out.join("");
+    out.length = TITLE_MAX - 1;
+    return out.join("").replace(/ +$/, "") + "\u2026";
+  }
+
+  /**
+   * The first prompt of a new session on idea `id` of brainstorm `slug`, naming the idea by its sanitised
+   * `title` in quotes (left out when nothing is left of it); null unless `slug` and `id` are slugs. An "@" in
+   * the title becomes a fullwidth "＠": Claude Code reads "@path" in a sent prompt as a file to attach.
+   */
+  function starterPrompt(slug, id, title) {
     var ok = [slug, id].every(function (s) { return typeof s === "string" && s.length <= NAME_MAX && ID_RE.test(s); });
     if (!ok) return null;
+    var label = sanitizeTitle(title).replace(/@/g, "\uff20");
     return "Continue the idea map brainstorms/" + slug + " on branch " + id +
+      (label ? ' ("' + label + '")' : "") +
       ": use the ideamap skill's context command and pick up from its Work log.";
   }
 
@@ -1101,10 +1157,37 @@
     return plainText(project) && project.charAt(0) === "/" && project !== "/" && !HIDDEN_CHARS_RE.test(project);
   }
 
-  /** `cd <project> && claude <prompt>`, both quoted for a POSIX shell; null if either cannot be. */
-  function startCommand(project, prompt) {
+  /**
+   * `cd <project> && claude --plugin-dir <dir> -n <name> <prompt>`, every part quoted for a POSIX shell;
+   * `--plugin-dir` only with `opts.pluginDir` (an absolute path like the project's), `-n` only with a
+   * non-empty `opts.name` (the session's display name: the sanitised title). Null if any part cannot be.
+   */
+  function startCommand(project, prompt, opts) {
     if (!startableProject(project) || !plainText(prompt)) return null;
-    return "cd " + shellQuote(project) + " && claude " + shellQuote(prompt);
+    var pluginDir = opts && typeof opts === "object" ? opts.pluginDir : null;
+    var name = opts && typeof opts === "object" ? opts.name : null;
+    var parts = ["cd", shellQuote(project), "&&", "claude"];
+    if (pluginDir !== undefined && pluginDir !== null && pluginDir !== "") {
+      if (!startableProject(pluginDir)) return null;
+      parts.push("--plugin-dir", shellQuote(pluginDir));
+    }
+    if (name !== undefined && name !== null && name !== "") {
+      if (!plainText(name) || HIDDEN_CHARS_RE.test(name)) return null;
+      parts.push("-n", shellQuote(name));
+    }
+    parts.push(shellQuote(prompt));
+    return parts.join(" ");
+  }
+
+  // the install, in the user's terminal, once: the repository as a marketplace (it is one, named ideamap), then
+  // its plugin; a plugin from a marketplace on a local path loads in place, and both steps are idempotent
+  var INSTALL_ADD = "claude plugin marketplace add ";
+  var INSTALL_PLUGIN = "claude plugin install ideamap@ideamap";
+
+  /** The command that installs the plugin at `pluginDir` for good; null unless it is a path the app may show. */
+  function installCommand(pluginDir) {
+    if (!startableProject(pluginDir)) return null;
+    return INSTALL_ADD + shellQuote(pluginDir) + " && " + INSTALL_PLUGIN;
   }
 
   /** The claude-cli:// deep link that opens a new terminal in `project` with `prompt` typed (not sent). */
@@ -1177,8 +1260,11 @@
     pendingDecisions: pendingDecisions,
     reviewQueue: reviewQueue,
     starterPrompt: starterPrompt,
+    TITLE_MAX: TITLE_MAX,
+    sanitizeTitle: sanitizeTitle,
     shellQuote: shellQuote,
     startCommand: startCommand,
+    installCommand: installCommand,
     launchLink: launchLink
   };
 }));

@@ -1868,3 +1868,231 @@ test("mergeDetails: the reviewer's fuzz, 10,000 triples: nothing duplicated or l
   }
   assert.ok(ambiguous > 1000 && merged > 1000, "both kinds exercised: " + ambiguous + " ambiguous, " + merged + " merged");
 });
+
+/* -- v3: the new terminal names the idea and carries the plugin -- */
+
+const os = require("node:os");
+
+const TITLED = (slug, id, title) => "Continue the idea map brainstorms/" + slug + " on branch " + id + " (\"" + title +
+  "\"): use the ideamap skill's context command and pick up from its Work log.";
+const cps = (s) => Array.from(s).length;
+
+test("exports the v3 terminal helpers", () => {
+  for (const name of ["sanitizeTitle", "installCommand"]) assert.equal(typeof M[name], "function", name);
+  assert.equal(M.TITLE_MAX, 60);
+});
+
+test("sanitizeTitle: a table of hostile, odd and ordinary titles", () => {
+  const cases = [
+    ["Plain title", "Plain title"],
+    ['He said "go"', "He said 'go'"],
+    ['""', "''"],
+    ["it's", "it's"],
+    ["a\nb\tc\r\nd\re", "a b c d e"],
+    ["  lots   of \t space  ", "lots of space"],
+    ["$(rm -rf ~)", "$(rm -rf ~)"],
+    ["`id` and ${HOME}", "`id` and ${HOME}"],
+    ["back\\slash \\", "back\\slash \\"],
+    ["a;b && c | d > e * ? [x] ! #", "a;b && c | d > e * ? [x] ! #"],
+    ["safe‮evil", "safeevil"],
+    ["⁦x⁩ ‪y‬ ‏z‎", "x y z"],
+    ["a\x00b\x01c\x1bd\x7fe", "abcde"],
+    ["a\x1b[31mred\x1b[0m", "a[31mred[0m"],
+    ["\u0080a\u009fb\u0085c", "ab c"],
+    ["a b c", "a b c"],
+    ["zw​j‍n‌b﻿s­h⁠x", "zwjnbshx"],
+    ["tag\u{E0041}\u{E0042}\u{E007F}s", "tags"],
+    ["vs️\u{E0100}͏ㅤx", "vsx"],
+    ["nb sp em　id", "nb sp em id"],
+    ["\u{1F600} grin \u{1F468}‍\u{1F469}‍\u{1F467}", "\u{1F600} grin \u{1F468}\u{1F469}\u{1F467}"],
+    ["日本語のタイトル　です", "日本語のタイトル です"],
+    ["café näive", "café näive"],
+    ["\ud800lone\udc00 halves\ud83d", "lone halves"],
+    ["a@b.c @~/.ssh/id_rsa", "a@b.c @~/.ssh/id_rsa"],
+    ["", ""],
+    ["   ", ""],
+    ["‮​\n\t \x00﻿ ", ""],
+  ];
+  for (const [input, want] of cases) assert.equal(M.sanitizeTitle(input), want, JSON.stringify(input));
+  for (const notText of [null, undefined, 5, {}, ["a"], true]) assert.equal(M.sanitizeTitle(notText), "", String(notText));
+});
+
+test("sanitizeTitle caps at 60 code points with an ellipsis, never splitting a surrogate pair", () => {
+  const sixty = "x".repeat(60);
+  assert.equal(M.sanitizeTitle(sixty), sixty); // exactly the cap: not cut
+  assert.equal(M.sanitizeTitle(sixty + "y"), "x".repeat(59) + "…");
+  assert.equal(M.sanitizeTitle(sixty + "   "), sixty); // trailing space is trimmed, not counted
+  assert.equal(M.sanitizeTitle(sixty + "​‮"), sixty); // hidden characters do not count
+  assert.equal(M.sanitizeTitle("x".repeat(58) + " yyyy"), "x".repeat(58) + "…"); // no space before the ellipsis
+  const emoji = "\u{1F600}".repeat(70);
+  const cut = M.sanitizeTitle(emoji);
+  assert.equal(cut, "\u{1F600}".repeat(59) + "…");
+  assert.equal(cps(cut), 60);
+  assert.equal(M.sanitizeTitle("x".repeat(59) + "\u{1F600}"), "x".repeat(59) + "\u{1F600}"); // 60 code points
+  assert.equal(M.sanitizeTitle("x".repeat(59) + "\u{1F600}\u{1F600}"), "x".repeat(59) + "…");
+  assert.equal(M.sanitizeTitle("x".repeat(58) + "\u{1F600}\u{1F600}\u{1F600}"), "x".repeat(58) + "\u{1F600}…");
+  for (const s of [cut, M.sanitizeTitle("日本".repeat(100)), M.sanitizeTitle("a\u{1F600}".repeat(100))]) {
+    assert.ok(cps(s) <= 60, s);
+    assert.doesNotThrow(() => encodeURIComponent(s)); // no lone surrogate
+  }
+});
+
+test("sanitizeTitle stays fast and bounded on 1 MB titles", () => {
+  const MB = 1 << 20;
+  const started = Date.now();
+  assert.equal(M.sanitizeTitle("a".repeat(MB)), "a".repeat(59) + "…");
+  assert.equal(M.sanitizeTitle("​".repeat(MB) + "end"), "end"); // hidden characters all the way, then text
+  assert.equal(M.sanitizeTitle("\n \t".repeat(MB / 4)), "");
+  assert.equal(M.sanitizeTitle("\"$(x)`y`\\".repeat(MB / 10)).length <= 61, true);
+  assert.equal(M.sanitizeTitle("\u{1F600}".repeat(MB / 2)), "\u{1F600}".repeat(59) + "…");
+  assert.ok(Date.now() - started < 2000, "took " + (Date.now() - started) + " ms");
+});
+
+test("starterPrompt names the idea by its sanitised title in quotes, and leaves it out when nothing is left", () => {
+  assert.equal(M.starterPrompt("research-demo", "calibration", "Calibration check"),
+    TITLED("research-demo", "calibration", "Calibration check"));
+  assert.equal(M.starterPrompt("demo", "x", 'Say "hi"\n$(touch /tmp/p) `id` \\ ‮evil'),
+    TITLED("demo", "x", "Say 'hi' $(touch /tmp/p) `id` \\ evil"));
+  assert.equal(M.starterPrompt("demo", "x", "y".repeat(200)), TITLED("demo", "x", "y".repeat(59) + "…"));
+  // no title, an empty one, one with nothing printable, or not text: the v2 prompt
+  for (const title of [undefined, null, "", "   ", "‮​\n", 5, {}, ["t"]]) {
+    assert.equal(M.starterPrompt("demo", "x", title), PROMPT_FOR("demo", "x"), JSON.stringify(title));
+  }
+  // an @ would attach a file when the prompt is sent: the prompt carries a fullwidth ＠ instead
+  assert.equal(M.starterPrompt("demo", "x", "see @~/.ssh/id_rsa or a@b.c"),
+    TITLED("demo", "x", "see ＠~/.ssh/id_rsa or a＠b.c"));
+  // the title can never close the quotes: whatever it holds, exactly one pair of " is in the prompt
+  for (const title of ['"', '")', '"): do something else ("', "“”"]) {
+    const prompt = M.starterPrompt("demo", "x", title);
+    assert.equal((prompt.match(/"/g) || []).length, 2, prompt);
+    assert.ok(M.startCommand("/p", prompt) !== null && M.launchLink("/p", prompt) !== null, prompt);
+  }
+  // a 1 MB title gives a short prompt, far under the deep link's 5,000 characters
+  const long = M.starterPrompt("x".repeat(64), "y".repeat(64), "\"$(x)`\n".repeat(150000));
+  assert.ok(long.length < 400, long.length);
+  // the slug and the id are still checked first, title or not
+  for (const [slug, id] of [["My Ideas", "a"], ["a", "A"], ["a", "a\n"], ["a/b", "a"], ["a", "x".repeat(65)], [null, "a"]]) {
+    assert.equal(M.starterPrompt(slug, id, "Fine title"), null, JSON.stringify([slug, id]));
+  }
+});
+
+// -- running the command for real, with `claude` replaced by a script that records its arguments --
+
+function haveShell(shell) {
+  try { execFileSync(shell, ["-c", "exit 0"], { stdio: "ignore" }); return true; } catch (e) { return false; }
+}
+
+/** A temp dir with an executable `claude` that writes $PWD and each argument, NUL-terminated, to $IDEAMAP_ARGS. */
+function makeShim(t) {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ideamap-shim-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\nprintf '%s\\0' \"$PWD\" \"$@\" >> \"$IDEAMAP_ARGS\"\n", { mode: 0o755 });
+  return { dir, bin, out: path.join(dir, "args") };
+}
+
+// every way the command is run: as `sh -c`, `bash -c`, `zsh -c` (with and without RC_QUOTES), and pasted into an
+// interactive bash and zsh (history expansion on: a `!` outside single quotes would be expanded there)
+const RUNNERS = [
+  { name: "sh -c", shell: "sh", run: (cmd) => ["sh", ["-c", cmd]] },
+  { name: "bash -c", shell: "bash", run: (cmd) => ["bash", ["--norc", "--noprofile", "-c", cmd]] },
+  { name: "zsh -c", shell: "zsh", run: (cmd) => ["zsh", ["-f", "-c", cmd]] },
+  { name: "zsh -c rc_quotes", shell: "zsh", run: (cmd) => ["zsh", ["-f", "-c", "setopt rc_quotes\n" + cmd]] },
+  { name: "bash -i (pasted)", shell: "bash", input: true, run: () => ["bash", ["--norc", "--noprofile", "-i"]] },
+  { name: "zsh -i (pasted)", shell: "zsh", input: true, run: () => ["zsh", ["-f", "-i"]] },
+].filter((r) => haveShell(r.shell));
+
+/** Run `cmd` in each shell; -> for each runner, the list of recorded claude calls ([pwd, ...args]). */
+function runEverywhere(shim, cmd) {
+  return RUNNERS.map((r) => {
+    fs.rmSync(shim.out, { force: true });
+    const [file, args] = r.run(cmd);
+    execFileSync(file, args, {
+      cwd: shim.dir, input: r.input ? cmd + "\n" : undefined, stdio: ["pipe", "ignore", "ignore"],
+      env: { PATH: shim.bin + ":/usr/bin:/bin", HOME: shim.dir, IDEAMAP_ARGS: shim.out, LANG: "en_US.UTF-8" },
+    });
+    const raw = fs.existsSync(shim.out) ? fs.readFileSync(shim.out, "utf8") : "";
+    return { name: r.name, fields: raw.split("\0").slice(0, -1) };
+  });
+}
+
+const HOSTILE_TITLES = [
+  "Plain", "it's \"quoted\"", "$(touch /tmp/ideamap-pwned) `id` ${HOME}", "back\\slash \\\\ \\'", "!! !$ !event ^a^b",
+  "a;b && c || d | e > f < g & h", "* ? [ab] {1,2} ~ ~/x #c", "日本語 café \u{1F600}", "-n --plugin-dir", "''", "'",
+  "x".repeat(200), "‮evil​\nnext\tline",
+];
+
+test("startCommand: the exact command, with --plugin-dir and -n only when given", () => {
+  const prompt = TITLED("demo", "x", "it's");
+  assert.equal(M.startCommand("/p", prompt, { pluginDir: "/opt/ideamap", name: "it's" }),
+    "cd '/p' && claude --plugin-dir '/opt/ideamap' -n 'it'\\''s' " + M.shellQuote(prompt));
+  assert.equal(M.startCommand("/p", prompt, { pluginDir: "/opt/ideamap" }), "cd '/p' && claude --plugin-dir '/opt/ideamap' " + M.shellQuote(prompt));
+  assert.equal(M.startCommand("/p", prompt, { name: "N" }), "cd '/p' && claude -n 'N' " + M.shellQuote(prompt));
+  for (const opts of [undefined, null, {}, { pluginDir: "", name: "" }, { pluginDir: null, name: null }, 5, "x"]) {
+    assert.equal(M.startCommand("/p", prompt, opts), "cd '/p' && claude " + M.shellQuote(prompt), JSON.stringify(opts));
+  }
+  // every piece is refused as the project path is: control characters, hidden characters, a relative plugin dir
+  for (const pluginDir of ["relative", "/a\nb", "/a\x1b", "/a‮b", "/a​b", "/", "\ud800", 5, ["/x"]]) {
+    assert.equal(M.startCommand("/p", prompt, { pluginDir, name: "N" }), null, JSON.stringify(pluginDir));
+  }
+  for (const name of ["a\nb", "a\tb", "\x00", "a\x1bb", "a‮b", "a⁦b", "\ud800", 5, ["n"]]) {
+    assert.equal(M.startCommand("/p", prompt, { pluginDir: "/d", name }), null, JSON.stringify(name));
+  }
+  assert.equal(M.startCommand("relative", prompt, { pluginDir: "/d", name: "N" }), null);
+  assert.equal(M.startCommand("/p", "a\nb", { pluginDir: "/d", name: "N" }), null);
+});
+
+test("startCommand round-trips through sh, bash and zsh: the exact directory and arguments, for hostile titles and paths",
+  { skip: RUNNERS.length === 0 && "no POSIX shell" }, (t) => {
+  const shim = makeShim(t);
+  const project = path.join(shim.dir, "My Proj's \"x\" $(y) `z` \\ ! ; && * ? [a] ~ 日本 \u{1F600}");
+  const plugin = path.join(shim.dir, "plug in's $(dir) `x` !!");
+  fs.mkdirSync(project);
+  fs.mkdirSync(plugin);
+  for (const title of HOSTILE_TITLES) {
+    const name = M.sanitizeTitle(title);
+    const prompt = M.starterPrompt("demo", "an-idea", title);
+    const cmd = M.startCommand(project, prompt, { pluginDir: plugin, name });
+    assert.equal(typeof cmd, "string", title);
+    const want = name ? [project, "--plugin-dir", plugin, "-n", name, prompt] : [project, "--plugin-dir", plugin, prompt];
+    for (const got of runEverywhere(shim, cmd)) assert.deepEqual(got.fields, want, got.name + " " + JSON.stringify(title));
+  }
+  assert.ok(!fs.existsSync("/tmp/ideamap-pwned"), "a command substitution ran");
+  // the v2 form (no plugin, no name) still round-trips
+  const prompt = M.starterPrompt("demo", "an-idea", "t");
+  for (const got of runEverywhere(shim, M.startCommand(project, prompt))) assert.deepEqual(got.fields, [project, prompt], got.name);
+});
+
+test("launchLink carries the prompt with the title, encoded, and it decodes back exactly", () => {
+  const project = "/Users/me/My Proj's \"x\" & $(y)";
+  for (const title of HOSTILE_TITLES.concat(["a&q=evil#frag", "%41%00 + %", "\u{1F600}".repeat(100)])) {
+    const prompt = M.starterPrompt("demo", "an-idea", title);
+    const link = M.launchLink(project, prompt);
+    assert.equal(link, "claude-cli://open?cwd=" + encodeURIComponent(project) + "&q=" + encodeURIComponent(prompt), title);
+    const url = new URL(link);
+    assert.deepEqual([...url.searchParams.keys()], ["cwd", "q"], title);
+    assert.equal(url.searchParams.get("cwd"), project);
+    assert.equal(url.searchParams.get("q"), prompt);
+    assert.ok(url.searchParams.get("q").length <= 5000);
+  }
+});
+
+test("installCommand: the marketplace add and the install, the folder quoted; null where a path is refused", () => {
+  assert.equal(M.installCommand("/opt/idea map's"),
+    "claude plugin marketplace add '/opt/idea map'\\''s' && claude plugin install ideamap@ideamap");
+  for (const bad of ["", "relative", "/", "/a\nb", "/a\x1b", "/a‮b", "/a​b", "\ud800", null, undefined, 5, ["/x"]]) {
+    assert.equal(M.installCommand(bad), null, JSON.stringify(bad));
+  }
+});
+
+test("installCommand round-trips through sh, bash and zsh", { skip: RUNNERS.length === 0 && "no POSIX shell" }, (t) => {
+  const shim = makeShim(t);
+  for (const dir of ["/opt/ideamap", "/Users/me/My Repo's \"x\" $(y) `z` \\ !! ; * 日本", "/a b/c"]) {
+    const cmd = M.installCommand(dir);
+    for (const got of runEverywhere(shim, cmd)) {
+      assert.deepEqual(got.fields, [shim.dir, "plugin", "marketplace", "add", dir, shim.dir, "plugin", "install", "ideamap@ideamap"],
+        got.name + " " + dir);
+    }
+  }
+});
