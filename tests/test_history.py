@@ -485,7 +485,7 @@ class GitCommitTests(unittest.TestCase):
                 self.assertTrue(kw.get("start_new_session"))
         commands = self.commands(calls)
         self.assertIn(["rev-parse", "--short", "HEAD"], commands)
-        self.assertTrue(any(c[:2] == ["log", "-1"] and "--format=%<(81,trunc)%s" in c and "--no-show-signature" in c
+        self.assertTrue(any(c[:2] == ["log", "-1"] and "--format=%s" in c and "--no-show-signature" in c
                             for c in commands), commands)
         self.assertTrue(any(c[:3] == ["status", "--porcelain", "--untracked-files=no"] for c in commands), commands)
 
@@ -515,11 +515,17 @@ class GitCommitTests(unittest.TestCase):
         # invalid bytes become U+FFFD (printable); the hash and the rest of the subject stay
         self.assertEqual(history.git_commit(self.folder), '%s "bad \ufffd\ufffd subject"' % self.head())
 
+    def test_a_wide_subject_is_cut_by_characters_not_by_display_width(self):
+        self.commit("\u6f22" * 50 + " end")  # 54 characters, 104 columns
+        self.assertEqual(history.git_commit(self.folder), '%s "%s end"' % (self.head(), "\u6f22" * 50))
+        self.commit("\u6f22" * 100)
+        self.assertEqual(history.git_commit(self.folder), '%s "%s\u2026"' % (self.head(), "\u6f22" * 79))
+
     def test_a_huge_subject_is_bounded_by_git_and_returns_quickly(self):
         raw = self.root / "huge.txt"
         tree = self.git("rev-parse", "HEAD^{tree}")
         raw.write_bytes(b"tree " + tree.encode() + b"\nauthor t <t@e> 1700000000 +0000\n"
-                        b"committer t <t@e> 1700000000 +0000\n\n" + b"\xe6\xbc\xa2\x1b" * (5 << 20) + b"\n")
+                        b"committer t <t@e> 1700000000 +0000\n\n\xff" + b"\xe6\xbc\xa2\x1b" * (5 << 20) + b"\n")
         self.git("update-ref", "HEAD", self.git("hash-object", "-t", "commit", "-w", str(raw)))
         head = self.head()
         tracemalloc.start()
@@ -531,9 +537,9 @@ class GitCommitTests(unittest.TestCase):
         finally:
             tracemalloc.stop()
         self.assertLess(elapsed, 5.0)
-        self.assertTrue(found.startswith(head + ' "\u6f22\\x1b'), found[:100])
+        self.assertTrue(found.startswith(head + ' "\ufffd\u6f22\\x1b'), found[:100])  # cut output decoded too
         self.assertLessEqual(len(found), len(head) + 3 + history.MAX_SUBJECT)
-        self.assertLess(peak, 2 * 1024 * 1024)  # never the 20 MB subject (git's own cut misses control characters)
+        self.assertLess(peak, 2 * 1024 * 1024)  # never the 20 MB subject: only MAX_GIT_OUTPUT bytes of it are read
 
     def test_the_callers_git_dir_never_redirects_git(self):
         other = self.root / "other"
@@ -579,11 +585,95 @@ class GitCommitTests(unittest.TestCase):
                 except OSError:
                     pass
 
-    def promisor_repo(self, name: str, mode: str, gitfile: bool = False):
+    def fake_git(self):
+        """Put a stand-in `git` first on PATH: it answers rev-parse and config, prints a subject for log and one changed
+        file for status; IDEAMAP_TEST_HANG=log|status makes that command print a little and then hang (with a
+        grandchild), IDEAMAP_TEST_BIG=1 makes status print more than MAX_GIT_OUTPUT. Returns the pid file."""
+        bin_dir = self.root / "fakebin"
+        bin_dir.mkdir()
+        pids = self.root / "fake.pids"
+        script = bin_dir / "git"
+        script.write_text(
+            "#!/bin/sh\n"
+            "cmd=\n"
+            "for a in \"$@\"; do case \"$a\" in\n"
+            "  rev-parse) echo 1234567; exit 0;;\n"
+            "  config) exit 1;;\n"
+            "  log|status) cmd=$a;;\n"
+            "esac; done\n"
+            "if [ \"$cmd\" = \"$IDEAMAP_TEST_HANG\" ]; then echo partial; sleep 30 & echo $! >> '%s'; sleep 30; fi\n"
+            "if [ \"$cmd\" = log ]; then echo 'a subject'; fi\n"
+            "if [ \"$cmd\" = status ]; then\n"
+            "  if [ -n \"$IDEAMAP_TEST_BIG\" ]; then head -c 70000 /dev/zero | tr '\\000' x; fi\n"
+            "  echo ' M f'\n"
+            "fi\n" % pids, encoding="utf-8")
+        script.chmod(0o755)
+        patcher = mock.patch.dict(os.environ, {"PATH": "%s%s/bin%s/usr/bin" % (bin_dir, os.pathsep, os.pathsep)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.kill_listed, pids)
+        return pids
+
+    @staticmethod
+    def kill_listed(pids: Path) -> None:
+        if pids.exists():
+            for line in pids.read_text(encoding="utf-8").split():
+                try:
+                    os.kill(int(line), 9)
+                except (OSError, ValueError):
+                    pass
+
+    def test_the_stand_in_git_answers_as_a_dirty_repository(self):
+        self.fake_git()
+        self.assertEqual(history.git_commit(self.folder), '1234567 "a subject" (uncommitted changes)')
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "no process groups on this platform")
+    def test_a_timeout_is_a_timeout_even_after_partial_output(self):
+        self.fake_git()
+        with mock.patch.object(history, "GIT_TIMEOUT", 0.5):
+            with mock.patch.dict(os.environ, {"IDEAMAP_TEST_HANG": "status"}):
+                self.assertIsNone(history._run_git(str(self.folder), "status"))
+                # a status that timed out says nothing: no note, though it had printed something
+                self.assertEqual(history.git_commit(self.folder), '1234567 "a subject"')
+            with mock.patch.dict(os.environ, {"IDEAMAP_TEST_HANG": "log"}):
+                # a log that timed out is no subject at all, never an empty or partial one: the whole commit is ""
+                self.assertEqual(history.git_commit(self.folder), "")
+
+    def test_a_status_too_long_to_read_still_counts_as_changes(self):
+        self.fake_git()
+        with mock.patch.dict(os.environ, {"IDEAMAP_TEST_BIG": "1"}):
+            code, text = history._run_git(str(self.folder), "status")
+            self.assertEqual((code, len(text)), (history.OVERFLOW, history.MAX_GIT_OUTPUT))
+            self.assertEqual(history.git_commit(self.folder), '1234567 "a subject" (uncommitted changes)')
+
+    def test_the_promisor_check_fails_closed(self):
+        # whatever keeps the config check from answering, log and status are not run
+        real = history._run_git
+        for answer in (None, (128, ""), (history.OVERFLOW, "x" * 10), (2, "")):
+            with self.subTest(answer=answer):
+                ran = []
+
+                def fake(folder, *command):
+                    ran.append(command[0])
+                    if command[:2] == ("config", "--get-regexp"):
+                        return answer
+                    return real(folder, *command)
+
+                with mock.patch.object(history, "_run_git", fake):
+                    self.assertTrue(history._repo_is_promisor(str(self.folder)))
+                    self.assertEqual(history.git_commit(self.folder), self.head())
+                self.assertNotIn("log", ran)
+                self.assertNotIn("status", ran)
+
+    PROMISOR_KEYS = ("promisor", "partialclonefilter", "mixed-case")
+
+    def promisor_repo(self, name: str, mode: str, gitfile: bool = False, key: str = "promisor"):
         """A repository whose remote is a promisor and whose HEAD names a missing commit: git would fetch it.
 
         `mode` "uploadpack": a local remote whose upload-pack program is a marker script; "ssh": an ssh remote whose
         ssh command is one. With `gitfile`, the brainstorm sits in a project whose ``.git`` is a file pointing at it.
+        `key` makes the remote a promisor: ``remote.origin.promisor=true``, or only ``partialclonefilter=blob:none``
+        (git turns that into a promisor remote on its own), or that key spelled ``[Remote "origin"] PartialCloneFilter``.
         Returns (folder to ask git_commit about, marker file).
         """
         repo = self.root / name
@@ -600,7 +690,13 @@ class GitCommitTests(unittest.TestCase):
         script = self.root / ("fetch-" + name + ".sh")
         script.write_text("#!/bin/sh\ntouch '%s'\nexit 1\n" % marker, encoding="utf-8")
         script.chmod(0o755)
-        run("config", "remote.origin.promisor", "true")
+        if key == "promisor":
+            run("config", "remote.origin.promisor", "true")
+        elif key == "partialclonefilter":
+            run("config", "remote.origin.partialclonefilter", "blob:none")
+        else:
+            with open(str(repo / ".git" / "config"), "a", encoding="utf-8") as config:
+                config.write('[Remote "origin"]\n\tPartialCloneFilter = blob:none\n')
         if mode == "ssh":
             run("config", "remote.origin.url", "ssh://example.invalid/x")
             run("config", "core.sshCommand", str(script))
@@ -619,12 +715,13 @@ class GitCommitTests(unittest.TestCase):
         return folder, marker
 
     def test_a_promisor_remote_never_gets_a_lazy_fetch(self):
-        for mode in ("uploadpack", "ssh"):
-            for gitfile in (False, True):
-                with self.subTest(mode=mode, gitfile=gitfile):
-                    folder, marker = self.promisor_repo("p-%s-%d" % (mode, gitfile), mode, gitfile)
-                    self.assertEqual(history.git_commit(folder), "1234567")  # the hash only: no log, no status
-                    self.assertFalse(marker.exists(), "git ran the %s script" % mode)
+        for key in self.PROMISOR_KEYS:
+            for mode in ("uploadpack", "ssh"):
+                for gitfile in (False, True):
+                    with self.subTest(key=key, mode=mode, gitfile=gitfile):
+                        folder, marker = self.promisor_repo("p-%s-%s-%d" % (key, mode, gitfile), mode, gitfile, key)
+                        self.assertEqual(history.git_commit(folder), "1234567")  # the hash only: no log, no status
+                        self.assertFalse(marker.exists(), "git ran the %s script" % mode)
 
     def test_no_lazy_fetch_alone_stops_the_fetch(self):
         # as if the promisor check missed the repository: GIT_NO_LAZY_FETCH must still keep git from fetching
@@ -636,13 +733,22 @@ class GitCommitTests(unittest.TestCase):
                     self.assertFalse(marker.exists(), "git ran the %s script" % mode)
 
     def test_the_promisor_check_alone_keeps_log_and_status_from_running(self):
-        # as if git ignored GIT_NO_LAZY_FETCH (older than 2.44): no command that could fetch is run at all
+        # as if git ignored GIT_NO_LAZY_FETCH (older than 2.44): the variable is not set at all here, so only the config
+        # check stands between git and the fetch, and no command that could fetch is run
+        env = {k: v for k, v in history._GIT_ENV.items() if k != "GIT_NO_LAZY_FETCH"}
+        with mock.patch.object(history, "_GIT_ENV", env):
+            for key in self.PROMISOR_KEYS:
+                for mode in ("uploadpack", "ssh"):
+                    with self.subTest(key=key, mode=mode):
+                        folder, marker = self.promisor_repo("a-%s-%s" % (key, mode), mode, key=key)
+                        calls = self.spy_popen()
+                        self.assertEqual(history.git_commit(folder), "1234567")
+                        ran = [c[0] for c in self.commands(calls)]
+                        self.assertNotIn("log", ran)
+                        self.assertNotIn("status", ran)
+                        self.assertTrue(all("GIT_NO_LAZY_FETCH" not in kw["env"] for _, kw in calls))
+                        self.assertFalse(marker.exists(), "git ran the %s script" % mode)
         folder, marker = self.promisor_repo("c-uploadpack", "uploadpack")
-        calls = self.spy_popen()
-        self.assertEqual(history.git_commit(folder), "1234567")
-        ran = [c[0] for c in self.commands(calls)]
-        self.assertNotIn("log", ran)
-        self.assertNotIn("status", ran)
         self.assertTrue(history._repo_is_promisor(str(folder)))
         self.assertFalse(history._repo_is_promisor(str(self.folder)))
         subprocess.run(["git", "-C", str(self.repo), "config", "extensions.partialClone", "origin"], check=True,
@@ -652,13 +758,14 @@ class GitCommitTests(unittest.TestCase):
 
     def test_the_lazy_fetch_does_run_without_the_guards(self):
         # the tests above are only worth something if plain git really runs the scripts here
-        for mode in ("uploadpack", "ssh"):
-            with self.subTest(mode=mode):
-                folder, marker = self.promisor_repo("u-" + mode, mode)
-                env = {k: v for k, v in os.environ.items() if k != "GIT_NO_LAZY_FETCH"}
-                subprocess.run(["git", "-C", str(folder), "log", "-1", "--format=%s"], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=30)
-                self.assertTrue(marker.exists(), mode)
+        for key in self.PROMISOR_KEYS:
+            for mode in ("uploadpack", "ssh"):
+                with self.subTest(key=key, mode=mode):
+                    folder, marker = self.promisor_repo("u-%s-%s" % (key, mode), mode, key=key)
+                    env = {k: v for k, v in os.environ.items() if k != "GIT_NO_LAZY_FETCH"}
+                    subprocess.run(["git", "-C", str(folder), "log", "-1", "--format=%s"], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=30)
+                    self.assertTrue(marker.exists(), (key, mode))
 
     def hostile_config(self, filters: bool = True):
         """Point every config hook that git could run at a script that leaves a marker file; return the markers.
