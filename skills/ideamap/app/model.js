@@ -6,7 +6,8 @@
  * tests/test_nodes.py pin the same cases. missingSections mirrors card.py's missing_sections
  * (both are held to tests/fixtures/sections_cases.json), needsReview mirrors card.py's needs_review (both
  * are held to tests/fixtures/review_cases.json). The start-command helpers quote the
- * project path for the "Open in new terminal" / "Copy start command" actions.
+ * project path for the "Open in new terminal" / "Copy start command" actions. The map helpers
+ * (detailLevel, wheelDelta, wrapText, fitView, placePeek and the zoom constants) are ui.js's layout math.
  *
  * Works as a plain <script src="model.js"> (window.IdeamapModel) and under Node
  * (module.exports). A node is {id, fields: {...}, details, notes, mtime?}.
@@ -123,11 +124,147 @@
     return result;
   }
 
+  /* -- the readable map: zoom limits, detail levels, wrapping and placing (ui.js draws) -- */
+
+  var ZOOM_MIN = 0.08;
+  var ZOOM_MAX = 4;
+  var FIT_MAX = 2.2;               // fit-to-view never zooms a small map in further than this
+  var SELECT_SCALE = 1.6;          // "zoom to the selected idea" (F): a summary-level close-up
+  var SUMMARY_SCALE = 1.1;         // from here cards show two lines of summary
+  var NOTES_SCALE = 2.2;           // from here they also show the notes count and the incomplete mark
+
   /** Zoom scale -> how much of a node the map shows. */
   function detailLevel(k) {
-    if (k < 0.7) return "titles";
-    if (k < 1.5) return "summary";
+    if (k < SUMMARY_SCALE) return "titles";
+    if (k < NOTES_SCALE) return "summary";
     return "notes";
+  }
+
+  /**
+   * The zoom step of a wheel event (d3.zoom's wheelDelta): d3's formula with a stronger pixel mode
+   * (0.0035 per px instead of 0.002); line and page modes as d3, pinch (ctrlKey) ten times stronger.
+   */
+  function wheelDelta(event) {
+    var dy = Number(event && event.deltaY) || 0;
+    var mode = event && event.deltaMode;
+    var unit = mode === 1 ? 0.05 : mode ? 1 : 0.0035;
+    return dy ? -dy * unit * (event && event.ctrlKey ? 10 : 1) : 0;
+  }
+
+  var WRAP_MAX_LINES = 50;
+  var WRAP_CHARS_PER_LINE = 200;   // code points considered per allowed line: a 1 MB text is cut first
+
+  /** Code point arrays: never split inside a surrogate pair. */
+  function joined(cps, from, to) {
+    return cps.slice(from, to).join("");
+  }
+
+  /** The largest n in [lo, hi] with ok(n), given ok(lo) or lo is the floor; binary search. */
+  function largest(lo, hi, ok) {
+    while (lo < hi) {
+      var mid = (lo + hi + 1) >> 1;
+      if (ok(mid)) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
+
+  /** `cps` cut so that it plus "…" fits `maxWidth` (just "…" when nothing does). */
+  function withEllipsis(cps, maxWidth, measure) {
+    var n = largest(0, cps.length, function (k) {
+      return measure(joined(cps, 0, k).trimEnd() + "…") <= maxWidth;
+    });
+    return joined(cps, 0, n).trimEnd() + "…";
+  }
+
+  /** Where the greedy line starting at `pos` ends: after the last whole word that fits, else a hard break. */
+  function lineEnd(cps, pos, maxWidth, measure) {
+    var end = pos;
+    var at = pos;
+    while (at < cps.length) {
+      var wordEnd = at;
+      while (wordEnd < cps.length && cps[wordEnd] !== " ") wordEnd++;
+      if (measure(joined(cps, pos, wordEnd)) > maxWidth) break;
+      end = wordEnd;
+      at = wordEnd + 1;
+    }
+    if (end > pos) return end;
+    var firstWordEnd = pos;
+    while (firstWordEnd < cps.length && cps[firstWordEnd] !== " ") firstWordEnd++;
+    // at least one code point, so a box narrower than a character still moves on
+    return pos + Math.max(1, largest(0, firstWordEnd - pos, function (k) {
+      return measure(joined(cps, pos, pos + k)) <= maxWidth;
+    }));
+  }
+
+  /**
+   * `text` word-wrapped into at most `maxLines` lines of at most `maxWidth` (as `measure(string)`
+   * reports widths). Whitespace runs count as one space; words wider than a line are broken at code
+   * points (never inside a surrogate pair); the last line ends with "…" (counted in the width) when
+   * text remains. Bounded: only the first maxLines * 200 code points are considered.
+   * -> string[] ([] for empty or blank text)
+   */
+  function wrapText(text, maxWidth, measure, maxLines) {
+    var limit = Math.min(Math.floor(maxLines) || 0, WRAP_MAX_LINES);
+    if (typeof text !== "string" || limit < 1) return [];
+    var trimmed = text.trim();
+    var cap = limit * WRAP_CHARS_PER_LINE;
+    var cps = Array.from(trimmed.slice(0, 2 * cap).replace(/\s+/g, " "));
+    var more = trimmed.length > 2 * cap || cps.length > cap;
+    cps = cps.slice(0, cap);
+    while (cps.length && cps[cps.length - 1] === " ") cps.pop();
+    var lines = [];
+    var pos = 0;
+    while (pos < cps.length) {
+      if (lines.length === limit - 1) { // the last allowed line takes the rest, cut if need be
+        var rest = cps.slice(pos);
+        var fits = !more && measure(rest.join("")) <= maxWidth;
+        lines.push(fits ? rest.join("") : withEllipsis(rest, maxWidth, measure));
+        return lines;
+      }
+      var end = lineEnd(cps, pos, maxWidth, measure);
+      lines.push(joined(cps, pos, end).trimEnd());
+      pos = end < cps.length && cps[end] === " " ? end + 1 : end;
+    }
+    if (more && lines.length) lines.push(withEllipsis(Array.from(lines.pop()), maxWidth, measure));
+    return lines;
+  }
+
+  /**
+   * The zoom transform {x, y, k} that centres `box` ({x0, x1, y0, y1}, map units) in a `width` x
+   * `height` view with `padding` px around it, at the largest scale that fits, at most `maxScale`
+   * and at least `minScale`. -> null for an empty box or a view with no size.
+   */
+  function fitView(box, width, height, padding, maxScale, minScale) {
+    var bw = box.x1 - box.x0;
+    var bh = box.y1 - box.y0;
+    if (!(width > 0 && height > 0 && bw >= 0 && bh >= 0 && isFinite(bw) && isFinite(bh))) return null;
+    var k = Math.min(bw > 0 ? (width - 2 * padding) / bw : Infinity,
+      bh > 0 ? (height - 2 * padding) / bh : Infinity, maxScale);
+    k = Math.max(minScale, k);
+    return { x: width / 2 - k * (box.x0 + box.x1) / 2, y: height / 2 - k * (box.y0 + box.y1) / 2, k: k };
+  }
+
+  function clamp(value, lo, hi) {
+    return Math.min(Math.max(value, lo), hi); // hi wins when lo > hi
+  }
+
+  /**
+   * The top-left corner of the selected card's peek (size {w, h}) over its card ({x, y, w, h}), all in
+   * map units: on the card's corner, moved into the visible area `view` ({x0, y0, x1, y1}) with
+   * `margin` to spare where it can (the left/top edge wins in a view too small), but never so far that
+   * it stops covering the card.
+   */
+  function placePeek(card, size, view, margin) {
+    function axis(at, length, peekLength, lo, hi) {
+      var v = Math.min(at, hi - margin - peekLength);
+      v = Math.max(v, lo + margin);
+      return clamp(v, at + length - peekLength, at);
+    }
+    return {
+      x: axis(card.x, card.w, size.w, view.x0, view.x1),
+      y: axis(card.y, card.h, size.h, view.y0, view.y1)
+    };
   }
 
   /** A unique file-safe id for `title`: ASCII lowercase words joined by "-", then "-2", "-3"... */
@@ -440,6 +577,16 @@
     buildTree: buildTree,
     descendants: descendants,
     detailLevel: detailLevel,
+    ZOOM_MIN: ZOOM_MIN,
+    ZOOM_MAX: ZOOM_MAX,
+    FIT_MAX: FIT_MAX,
+    SELECT_SCALE: SELECT_SCALE,
+    SUMMARY_SCALE: SUMMARY_SCALE,
+    NOTES_SCALE: NOTES_SCALE,
+    wheelDelta: wheelDelta,
+    wrapText: wrapText,
+    fitView: fitView,
+    placePeek: placePeek,
     slugifyUnique: slugifyUnique,
     cleanValue: cleanValue,
     nowIso: nowIso,

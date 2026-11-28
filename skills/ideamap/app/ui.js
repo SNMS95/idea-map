@@ -6,7 +6,7 @@
  *   the data  standalone mode (a shared file opened from disk): the ideas live in memory, a Save
  *             button writes a new copy of the file, and a localStorage backup survives a crash.
  * Sections, in order:
- *   constants and state · page layout · text fitting · render · zoom · fold · selection ·
+ *   constants and state · page layout · text fitting · render · zoom · peek · fold · selection ·
  *   banner · polling · local node updates · editor · focus and new terminal · review aids ·
  *   standalone mode · debug handle · start.
  *
@@ -27,20 +27,27 @@
   var POLL_MS = 1500;
   var CHANGED_MS = 2000;            // how long an externally changed node keeps the "changed" class
   var ZOOM_STEP = 1.4;              // #zoom-in multiplies the scale by this, #zoom-out divides
-  var SCALE_EXTENT = [0.1, 3];
-  var FIT_PADDING = 40;
-  var FIT_MAX_SCALE = 1.5;
-  var NODE_SIZE = [56, 240];        // [vertical step between siblings, horizontal step per depth]
+  var FIT_PADDING = 40;             // the zoom limits and the fit cap are Model.ZOOM_MIN/ZOOM_MAX/FIT_MAX
+  var NODE_SIZE = [68, 240];        // [vertical step between siblings, horizontal step per depth]
   var CARD_W = 200;
-  var CARD_H_SHORT = 30;            // title only
-  var CARD_H_TALL = 46;             // title + second row; < NODE_SIZE[0], so cards never touch
+  // One card height per detail level, the same for every card (so the layout never moves on zoom).
+  // Both are < NODE_SIZE[0], so cards never touch: title row at y `title`, summary rows at `rows`.
+  var CARD_TITLES = { h: 30, title: 0, rows: [] };
+  var CARD_SUMMARY = { h: 56, title: -13, rows: [4, 18] }; // the "summary" and "notes" levels
+  var CARD_H_MAX = CARD_SUMMARY.h;
   var PAD_X = 10;
+  var PEEK = {                      // the selected card's raised peek (see the peek section)
+    w: 320, pad: 10, titleLines: 3, summaryLines: 5, titleStep: 18, summaryStep: 16, gap: 4,
+    minK: 1,                        // zoomed out further, the peek keeps the size it has at 100%
+    margin: 8                       // screen px kept between the peek and the edge of the map
+  };
   var FOLD_R = 8;
   var MOVE_MS = 250;                // layout changes (fold, added/removed ideas) slide into place
   var FONTS = {
     title: { size: 13, weight: 600 },
     summary: { size: 11.5, weight: 400 },
-    notes: { size: 10.5, weight: 600 }
+    notes: { size: 10.5, weight: 600 },
+    peek: { size: 12, weight: 400 }
   };
   // Highest priority first: only one banner shows at a time. "editor" (a failed save, add or
   // delete) shows as data-kind="error" but is a separate slot, so a poll clearing its own error
@@ -130,9 +137,11 @@
     buildFocusChip(header); // server mode only
     buildReviewButton(header);
     var zoomBox = header.append("div").attr("class", "zoom").attr("role", "group").attr("aria-label", "Zoom");
-    headerButton(zoomBox, "zoom-out", "−", "Zoom out").on("click", function () { zoomBy(1 / ZOOM_STEP); });
-    headerButton(zoomBox, "zoom-in", "+", "Zoom in").on("click", function () { zoomBy(ZOOM_STEP); });
-    headerButton(zoomBox, "zoom-fit", "Fit", "Fit the map to the window").on("click", zoomFit);
+    headerButton(zoomBox, "zoom-out", "−", "Zoom out (−)").on("click", function () { zoomBy(1 / ZOOM_STEP); });
+    headerButton(zoomBox, "zoom-in", "+", "Zoom in (+)").on("click", function () { zoomBy(ZOOM_STEP); });
+    headerButton(zoomBox, "zoom-fit", "Fit", "Fit the map to the window (0)").on("click", zoomFit);
+    dom.zoomSel = headerButton(zoomBox, "zoom-sel", "Selected", "Zoom to the selected idea (F)")
+      .property("disabled", true).on("click", zoomToSelection);
     if (state.store.mode === "standalone") {
       dom.dirty = header.append("span").attr("id", "dirty").attr("role", "status").attr("data-dirty", "false");
       dom.save = headerButton(header, "btn-save", "Save", "Save this brainstorm as an HTML file (Ctrl/Cmd+S)")
@@ -145,14 +154,18 @@
     dom.viewport = dom.svg.append("g").attr("class", "viewport");
     dom.links = dom.viewport.append("g").attr("class", "links");
     dom.nodes = dom.viewport.append("g").attr("class", "nodes");
+    dom.peek = dom.viewport.append("g").attr("class", "peek-layer").attr("aria-hidden", "true"); // above every card
     dom.banner = wrap.append("div").attr("id", "banner").attr("role", "status").attr("hidden", "");
     buildReviewQueue(wrap);
     // The editor panel for the selected idea (see the editor section).
     dom.editor = main.append("aside").attr("id", "editor").attr("aria-label", "Idea editor");
 
     dom.svg.on("click.select", function (event) {
-      if (event.target === dom.svg.node()) select(null); // a click on empty map space
+      // a click on empty map space; the peek lets clicks through to the cards below it, but a click on
+      // its own text over empty space is not a request to close it
+      if (event.target === dom.svg.node() && !overPeek(event)) select(null);
     });
+    document.addEventListener("keydown", onZoomKey);
   }
 
   function headerButton(parent, id, label, tooltip) {
@@ -209,6 +222,7 @@
       state.layout = [];
       renderLinks([]);
       renderNodes([]);
+      renderPeek();
       return;
     }
     var hierarchy = d3.hierarchy(state.tree.root, function (id) {
@@ -218,6 +232,17 @@
     state.layout = hierarchy.descendants();
     renderLinks(hierarchy.links());
     renderNodes(state.layout);
+    renderPeek(); // its idea may have changed, moved or gone
+  }
+
+  /** The card geometry of the current detail level. */
+  function cardShape() {
+    return state.detail === "titles" ? CARD_TITLES : CARD_SUMMARY;
+  }
+
+  /** `font`'s width measure for Model.wrapText (through the cached textWidth). */
+  function measureWith(font) {
+    return function (text) { return textWidth(text, font); };
   }
 
   // d3's tree runs top-down: x is the vertical position, y the depth. Swapped here for left->right.
@@ -283,10 +308,9 @@
     var hasKids = kidsOf(id).length > 0;
     var folded = isFolded(id);
 
-    var summary = state.detail === "titles" ? "" : oneLine(fields.summary);
+    var shape = cardShape();
+    var h = shape.h;
     var notes = state.detail === "notes" ? notesCount(node && node.notes) : 0;
-    var tall = summary !== "" || notes > 0;
-    var h = tall ? CARD_H_TALL : CARD_H_SHORT;
     var gaps = templateGaps(node);
     var review = state.reviewSet.has(id);
 
@@ -314,8 +338,8 @@
       .attr("width", CARD_W + 6).attr("height", h + 6).attr("rx", 10);
     body.append("rect").attr("class", "card").attr("x", 0).attr("y", -h / 2)
       .attr("width", CARD_W).attr("height", h).attr("rx", kind === "question" ? 6 : 8);
-    drawTitle(body, title, kind, status, orphan, tall ? -8 : 0);
-    if (tall) drawSecondRow(body, summary, notes, 10);
+    var rows = shape.rows.length ? drawSummaryRows(body, str(fields.summary), notes, shape.rows) : false;
+    drawTitle(body, title, kind, status, orphan, rows ? shape.title : 0); // centred when nothing is below it
     if (hasKids) drawFold(body, id, folded);
     if (showGaps) drawIncompleteMark(body, gaps, h);
     if (review) drawReviewBadge(body, h);
@@ -389,17 +413,22 @@
     return x + textWidth(mark, FONTS.title) + 5;
   }
 
-  /** The second row: the summary, with "notes: n" right-aligned when the notes level shows it. */
-  function drawSecondRow(body, summary, notes, y) {
+  /**
+   * The summary wrapped into the rows at y = `ys` (the last one cut with "…"), with "notes: n"
+   * right-aligned on the last row when the notes level shows it. -> whether it drew anything.
+   */
+  function drawSummaryRows(body, summary, notes, ys) {
     var right = CARD_W - PAD_X;
     if (notes > 0) {
       var label = "notes: " + notes;
-      appendText(body, "notes", FONTS.notes, right, y, label).attr("text-anchor", "end");
+      appendText(body, "notes", FONTS.notes, right, ys[ys.length - 1], label).attr("text-anchor", "end");
       right -= textWidth(label, FONTS.notes) + 8;
     }
-    if (summary) {
-      appendText(body, "summary", FONTS.summary, PAD_X, y, fitText(summary, FONTS.summary, right - PAD_X).text);
-    }
+    var lines = Model.wrapText(summary, right - PAD_X, measureWith(FONTS.summary), ys.length);
+    lines.forEach(function (line, i) {
+      appendText(body, "summary", FONTS.summary, PAD_X, ys[i], line);
+    });
+    return lines.length > 0 || notes > 0;
   }
 
   /** The fold toggle on the card's right edge; a folded node also shows how many ideas it hides. */
@@ -438,7 +467,7 @@
   // ---- zoom ----
 
   function setupZoom() {
-    zoom = d3.zoom().scaleExtent(SCALE_EXTENT).on("zoom", onZoom);
+    zoom = d3.zoom().scaleExtent([Model.ZOOM_MIN, Model.ZOOM_MAX]).wheelDelta(Model.wheelDelta).on("zoom", onZoom);
     dom.svg.call(zoom);
     dom.svg.call(zoom.transform, d3.zoomIdentity); // sets the initial data-detail
   }
@@ -451,6 +480,7 @@
       state.detail = level;
       dom.nodes.selectAll("g.node").each(drawNode); // positions stay; only the cards change
     }
+    positionPeek(); // it keeps a readable size and stays in view
   }
 
   // No transition: repeated clicks must compound exactly (1.4 per click).
@@ -458,33 +488,153 @@
     dom.svg.call(zoom.scaleBy, factor);
   }
 
+  /** Zoom so that the map box `box` is centred, at scale <= maxScale. -> whether it ran (a map with a size). */
+  function zoomToBox(box, maxScale, minScale) {
+    var svgNode = dom.svg.node();
+    var view = Model.fitView(box, svgNode.clientWidth, svgNode.clientHeight, FIT_PADDING, maxScale, minScale);
+    if (!view) return false;
+    dom.svg.call(zoom.transform, d3.zoomIdentity.translate(view.x, view.y).scale(view.k));
+    return true;
+  }
+
+  /** The map box of layout nodes `ds` with room for the tallest card (so a fit holds at every level). */
+  function layoutBox(ds) {
+    var box = { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity };
+    ds.forEach(function (d) {
+      box.x0 = Math.min(box.x0, d.y);
+      box.x1 = Math.max(box.x1, d.y + CARD_W + FOLD_R + (isFolded(d.data) ? 24 : 0));
+      box.y0 = Math.min(box.y0, d.x - CARD_H_MAX / 2);
+      box.y1 = Math.max(box.y1, d.x + CARD_H_MAX / 2);
+    });
+    return box;
+  }
+
   /**
-   * Fit the visible nodes into the map with FIT_PADDING px around them, at scale <= FIT_MAX_SCALE.
+   * Fit the visible nodes into the map with FIT_PADDING px around them, at scale <= Model.FIT_MAX.
    * -> whether it ran (not on an empty map or a map with no size yet).
    */
   function zoomFit() {
     if (!state.layout.length) return false;
-    var svgNode = dom.svg.node();
-    var width = svgNode.clientWidth;
-    var height = svgNode.clientHeight;
-    if (!width || !height) return false;
-    var x0 = Infinity;
-    var x1 = -Infinity;
-    var y0 = Infinity;
-    var y1 = -Infinity;
-    state.layout.forEach(function (d) {
-      x0 = Math.min(x0, d.y);
-      x1 = Math.max(x1, d.y + CARD_W + FOLD_R + (isFolded(d.data) ? 24 : 0));
-      y0 = Math.min(y0, d.x - CARD_H_TALL / 2);
-      y1 = Math.max(y1, d.x + CARD_H_TALL / 2);
+    return zoomToBox(layoutBox(state.layout), Model.FIT_MAX, Model.ZOOM_MIN);
+  }
+
+  /** The visible layout node of the selected idea, or null (none, gone, or inside a folded branch). */
+  function selectedLayout() {
+    if (state.selected === null || !state.byId.has(state.selected)) return null;
+    for (var i = 0; i < state.layout.length; i++) {
+      if (state.layout[i].data === state.selected) return state.layout[i];
+    }
+    return null;
+  }
+
+  /**
+   * Zoom to the selected idea and its (visible) children at about Model.SELECT_SCALE, centred; never so
+   * far out that the summaries go (many children may then run past the edges). Nothing selected: nothing.
+   */
+  function zoomToSelection() {
+    var d = selectedLayout();
+    if (!d) return false;
+    return zoomToBox(layoutBox([d].concat(d.children || [])), Model.SELECT_SCALE, Model.SUMMARY_SCALE);
+  }
+
+  /** Whether a key typed into `el` belongs to it (a form field), not to the map's zoom keys. */
+  function typingInto(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var tag = String(el.tagName).toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
+  }
+
+  var ZOOM_KEYS = {
+    "+": function () { zoomBy(ZOOM_STEP); },
+    "=": function () { zoomBy(ZOOM_STEP); },
+    "-": function () { zoomBy(1 / ZOOM_STEP); },
+    "0": function () { zoomFit(); },
+    "f": function () { zoomToSelection(); },
+    "F": function () { zoomToSelection(); }
+  };
+
+  /** + / = zoom in, - zoom out, 0 fit, F zoom to the selection; never while typing into a field. */
+  function onZoomKey(event) {
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+    if (!hasOwn.call(ZOOM_KEYS, event.key) || typingInto(event.target)) return;
+    event.preventDefault();
+    ZOOM_KEYS[event.key]();
+  }
+
+  // ---- the peek: the selected card raised, with its whole title and up to 5 lines of summary ----
+
+  /**
+   * (Re)build the peek of the selected idea, or remove it (no selection, or the idea is not on the
+   * map). It lives in its own layer above every card, ignores the pointer (clicks reach the cards
+   * below) and is never saved anywhere.
+   */
+  function renderPeek() {
+    dom.peek.selectAll("*").remove();
+    var d = selectedLayout();
+    if (!d) return;
+    var node = state.byId.get(d.data);
+    var fields = (node && node.fields) || {};
+    var kind = str(fields.kind);
+    var g = dom.peek.append("g").attr("class", "peek").attr("data-id", d.data)
+      .attr("data-kind", kind).attr("data-status", str(fields.status));
+    var shadow = g.append("rect").attr("class", "peek-shadow").attr("x", 1).attr("y", 3).attr("rx", 10);
+    var card = g.append("rect").attr("class", "peek-card").attr("rx", 10);
+    var height = drawPeekText(g, oneLine(fields.title) || d.data, kind, state.orphans.has(d.data), str(fields.summary));
+    [shadow, card].forEach(function (r) { r.attr("width", PEEK.w).attr("height", height); });
+    g.datum({ w: PEEK.w, h: height });
+    positionPeek();
+  }
+
+  /** The peek's title (with the "⚠" and "?" marks) and summary lines, each set with textContent. -> its height. */
+  function drawPeekText(g, title, kind, orphan, summary) {
+    var x = PEEK.pad;
+    var y = PEEK.pad + PEEK.titleStep / 2;
+    if (orphan) x = drawMark(g, "warn", "⚠", x, y);
+    if (kind === "question") x = drawMark(g, "qmark", "?", x, y);
+    var titleLines = Model.wrapText(title, PEEK.w - PEEK.pad - x, measureWith(FONTS.title), PEEK.titleLines);
+    titleLines.forEach(function (line, i) {
+      appendText(g, "peek-title", FONTS.title, x, y + i * PEEK.titleStep, line);
     });
-    var k = Math.min((width - 2 * FIT_PADDING) / (x1 - x0), (height - 2 * FIT_PADDING) / (y1 - y0), FIT_MAX_SCALE);
-    k = Math.max(SCALE_EXTENT[0], k);
-    var transform = d3.zoomIdentity
-      .translate(width / 2 - k * (x0 + x1) / 2, height / 2 - k * (y0 + y1) / 2)
-      .scale(k);
-    dom.svg.call(zoom.transform, transform);
-    return true;
+    var bottom = PEEK.pad + titleLines.length * PEEK.titleStep;
+    var lines = Model.wrapText(summary, PEEK.w - 2 * PEEK.pad, measureWith(FONTS.peek), PEEK.summaryLines);
+    if (!lines.length) return bottom + PEEK.pad;
+    var text = g.append("text").attr("class", "peek-summary").attr("font-size", FONTS.peek.size)
+      .attr("font-weight", FONTS.peek.weight);
+    bottom += PEEK.gap;
+    lines.forEach(function (line, i) {
+      text.append("tspan").attr("x", PEEK.pad).attr("y", bottom + (i + 0.5) * PEEK.summaryStep).attr("dy", "0.35em")
+        .text(line);
+    });
+    return bottom + lines.length * PEEK.summaryStep + PEEK.pad;
+  }
+
+  /** Whether a pointer event happened over the peek (which itself ignores the pointer). */
+  function overPeek(event) {
+    var peek = dom.peek.select("g.peek").node();
+    if (!peek) return false;
+    var r = peek.getBoundingClientRect();
+    return event.clientX >= r.left && event.clientX <= r.right && event.clientY >= r.top && event.clientY <= r.bottom;
+  }
+
+  /**
+   * Put the peek over its card for the current zoom: drawn at least at its 100% size (PEEK.minK), moved
+   * into the visible part of the map where it can (Model.placePeek), always covering the card.
+   */
+  function positionPeek() {
+    var g = dom.peek.select("g.peek");
+    var d = g.empty() ? null : selectedLayout();
+    if (!d) return;
+    var size = g.datum();
+    var t = d3.zoomTransform(dom.svg.node());
+    var s = Math.max(1, PEEK.minK / t.k);
+    var svgNode = dom.svg.node();
+    var h = cardShape().h;
+    var at = Model.placePeek(
+      { x: d.y - 6, y: d.x - h / 2 - 6, w: CARD_W + 12, h: h + 12 },
+      { w: size.w * s, h: size.h * s },
+      { x0: -t.x / t.k, y0: -t.y / t.k, x1: (svgNode.clientWidth - t.x) / t.k, y1: (svgNode.clientHeight - t.y) / t.k },
+      PEEK.margin / t.k);
+    g.attr("transform", "translate(" + at.x + "," + at.y + ") scale(" + s + ")");
   }
 
   // ---- fold ----
@@ -506,7 +656,9 @@
   /** Highlight `id` on the map; only the editor calls this, once it shows that idea. */
   function setSelected(id) {
     state.selected = id;
-    applyNodeClasses();
+    applyNodeClasses(); // classes only: no card is rebuilt
+    renderPeek();
+    dom.zoomSel.property("disabled", id === null);
   }
 
   // ---- banner ----

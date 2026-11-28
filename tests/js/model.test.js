@@ -171,12 +171,17 @@ test("descendants of an empty tree is empty", () => {
   assert.deepEqual(M.descendants(M.buildTree([]), "root"), []);
 });
 
-test("detailLevel thresholds", () => {
-  assert.equal(M.detailLevel(0.69), "titles");
-  assert.equal(M.detailLevel(0.7), "summary");
-  assert.equal(M.detailLevel(1.49), "summary");
-  assert.equal(M.detailLevel(1.5), "notes");
-  assert.equal(M.detailLevel(0.1), "titles");
+test("detailLevel thresholds (v3: titles until 1.1, summary until 2.2, then notes)", () => {
+  assert.equal(M.detailLevel(1.09), "titles");
+  assert.equal(M.detailLevel(1.1), "summary");
+  assert.equal(M.detailLevel(1.11), "summary");
+  assert.equal(M.detailLevel(2.19), "summary");
+  assert.equal(M.detailLevel(2.2), "notes");
+  assert.equal(M.detailLevel(2.21), "notes");
+  assert.equal(M.detailLevel(1), "titles"); // the v2 summary zone (0.7..1.5) starts as titles now
+  assert.equal(M.detailLevel(0.7), "titles");
+  assert.equal(M.detailLevel(1.5), "summary");
+  assert.equal(M.detailLevel(0.08), "titles");
   assert.equal(M.detailLevel(4), "notes");
 });
 
@@ -666,4 +671,154 @@ test("reviewQueue lists pending decisions and ideas to review; mtimes only count
   assert.deepEqual(M.reviewQueue([], { root: null, children: {}, orphans: [] }, { useMtime: true }), { pending: [], changed: [] });
   assert.deepEqual(M.reviewQueue(null, null), { pending: [], changed: [] });
   assert.deepEqual(nodes[1].mtime, stale); // never mutates its input
+});
+
+/* -- v3: a readable map (wrapping, zoom constants, fitting and the peek) -- */
+
+// One unit per code point: a monospace stand-in for the canvas measure.
+function counting() {
+  const fn = (s) => { fn.calls++; return Array.from(s).length; };
+  fn.calls = 0;
+  return fn;
+}
+const mono = (s) => Array.from(s).length;
+const wellFormed = (s) => { try { encodeURIComponent(s); return true; } catch (e) { return false; } };
+
+test("exports the v3 map helpers and zoom constants", () => {
+  for (const name of ["wrapText", "wheelDelta", "fitView", "placePeek"]) {
+    assert.equal(typeof M[name], "function", name);
+  }
+  assert.equal(M.ZOOM_MIN, 0.08);
+  assert.equal(M.ZOOM_MAX, 4);
+  assert.equal(M.FIT_MAX, 2.2);
+  assert.equal(M.SELECT_SCALE, 1.6);
+  assert.equal(M.SUMMARY_SCALE, 1.1);
+  assert.equal(M.NOTES_SCALE, 2.2);
+  assert.equal(M.detailLevel(M.SUMMARY_SCALE), "summary");
+  assert.equal(M.detailLevel(M.NOTES_SCALE), "notes");
+  // fit-to-view may never go past the zoom limits, nor zoom to selection
+  assert.ok(M.ZOOM_MIN < M.FIT_MAX && M.FIT_MAX <= M.ZOOM_MAX);
+  assert.ok(M.ZOOM_MIN < M.SELECT_SCALE && M.SELECT_SCALE <= M.ZOOM_MAX);
+  assert.equal(M.detailLevel(M.ZOOM_MAX), "notes"); // deep zoom reaches every level
+  assert.equal(M.detailLevel(M.SELECT_SCALE), "summary"); // zoom to selection shows the summaries
+});
+
+test("wrapText: empty or blank text has no lines", () => {
+  for (const t of ["", "   ", "\n\t ", null, undefined, 42]) {
+    assert.deepEqual(M.wrapText(t, 10, mono, 3), [], String(t));
+  }
+  assert.deepEqual(M.wrapText("text", 10, mono, 0), []);
+  assert.deepEqual(M.wrapText("text", 10, mono, NaN), []);
+});
+
+test("wrapText: greedy word wrap, exact fit, whitespace collapsed", () => {
+  assert.deepEqual(M.wrapText("aaa bb", 6, mono, 2), ["aaa bb"]); // exactly maxWidth fits
+  assert.deepEqual(M.wrapText("aaa bbb", 6, mono, 2), ["aaa", "bbb"]);
+  assert.deepEqual(M.wrapText("  one \n two\t\tthree  ", 9, mono, 3), ["one two", "three"]);
+  assert.deepEqual(M.wrapText("short", 50, mono, 5), ["short"]);
+});
+
+test("wrapText: a word wider than the box is hard-broken", () => {
+  assert.deepEqual(M.wrapText("abcdefghijkl", 5, mono, 3), ["abcde", "fghij", "kl"]);
+  assert.deepEqual(M.wrapText("ab cdefghijkl", 5, mono, 4), ["ab", "cdefg", "hijkl"]);
+  // a box narrower than one character still moves on, one code point per line
+  assert.deepEqual(M.wrapText("abc", 0.5, mono, 5), ["a", "b", "c"]);
+});
+
+test("wrapText: the last allowed line ends with an ellipsis (inside the width) when text remains", () => {
+  assert.deepEqual(M.wrapText("one two three four five six", 9, mono, 2), ["one two", "three fo…"]);
+  assert.deepEqual(M.wrapText("abcdefghijklmnop", 5, mono, 3), ["abcde", "fghij", "klmn…"]);
+  assert.deepEqual(M.wrapText("one two three", 9, mono, 2), ["one two", "three"]); // all of it fits: no ellipsis
+  for (const line of M.wrapText("lorem ipsum dolor sit amet ".repeat(20), 12, mono, 4)) {
+    assert.ok(mono(line) <= 12, line);
+  }
+});
+
+test("wrapText: maxLines 1 cuts the whole text into one line", () => {
+  assert.deepEqual(M.wrapText("hello world", 8, mono, 1), ["hello w…"]);
+  assert.deepEqual(M.wrapText("hello world", 11, mono, 1), ["hello world"]);
+  assert.deepEqual(M.wrapText("hello", 0.5, mono, 1), ["…"]); // not even one character fits beside it
+});
+
+test("wrapText: CJK and emoji wrap at code points and never split a surrogate pair", () => {
+  assert.deepEqual(M.wrapText("数据漂移检测需要更稳健", 4, mono, 3), ["数据漂移", "检测需要", "更稳健"]);
+  const emoji = "😀😁😂🤣😃😄😅😆😉😊";
+  const lines = M.wrapText(emoji, 3, mono, 3);
+  assert.deepEqual(lines, ["😀😁😂", "🤣😃😄", "😅😆…"]);
+  lines.forEach((l) => assert.ok(wellFormed(l), l));
+  // a measure in UTF-16 units (each emoji is 2 wide) must not tempt it into halves either
+  const units = (s) => s.length;
+  M.wrapText(emoji, 3, units, 5).forEach((l) => assert.ok(wellFormed(l), l));
+  M.wrapText("a" + emoji, 2, units, 10).forEach((l) => assert.ok(wellFormed(l), l));
+});
+
+test("wrapText: ZWJ sequences may split between lines but never into lone surrogates", () => {
+  const family = "👩‍👩‍👧‍👦";
+  for (const width of [1, 2, 3, 5]) {
+    const lines = M.wrapText(family.repeat(6) + " " + family, width, mono, 4);
+    assert.ok(lines.length > 0 && lines.length <= 4);
+    lines.forEach((l) => assert.ok(wellFormed(l), width + ": " + JSON.stringify(l)));
+  }
+});
+
+test("wrapText: a 1 MB text is bounded work (few measurements, fast)", () => {
+  const cases = ["word ".repeat(200000), "x".repeat(1000000), "😀".repeat(500000), " ".repeat(500000) + "tail"];
+  for (const text of cases) {
+    const measure = counting();
+    const started = Date.now();
+    const lines = M.wrapText(text, 40, measure, 5);
+    assert.ok(Date.now() - started < 500, "took " + (Date.now() - started) + " ms");
+    assert.ok(measure.calls <= 5 * 200 + 100, "measured " + measure.calls + " times");
+    assert.ok(lines.length <= 5);
+    lines.forEach((l) => { assert.ok(mono(l) <= 40, l); assert.ok(wellFormed(l)); });
+  }
+  // even with a box so wide that everything would fit, the text considered is capped and cut
+  const wide = counting();
+  const one = M.wrapText("ab ".repeat(400000), 1e9, wide, 2);
+  assert.ok(wide.calls <= 2 * 200 + 100, "measured " + wide.calls + " times");
+  assert.equal(one.length, 1);
+  assert.ok(one[0].endsWith("…"));
+  assert.ok(one[0].length <= 2 * 200 + 1);
+});
+
+test("wheelDelta: stronger pixel zoom, d3's line/page modes, pinch (ctrlKey) x10", () => {
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-12, a + " != " + b);
+  close(M.wheelDelta({ deltaY: 100, deltaMode: 0 }), -0.35);
+  close(M.wheelDelta({ deltaY: -100, deltaMode: 0 }), 0.35);
+  close(M.wheelDelta({ deltaY: 3, deltaMode: 1 }), -0.15);
+  close(M.wheelDelta({ deltaY: 1, deltaMode: 2 }), -1);
+  close(M.wheelDelta({ deltaY: 10, deltaMode: 0, ctrlKey: true }), -0.35);
+  close(M.wheelDelta({ deltaY: 0, deltaMode: 0 }), 0);
+  assert.equal(M.wheelDelta({}), 0);
+});
+
+test("fitView: centres a box at the largest scale that fits, capped, never below the floor", () => {
+  const box = { x0: 0, x1: 100, y0: 0, y1: 50 };
+  assert.deepEqual(M.fitView(box, 300, 200, 50, 10, 0.1), { x: 50, y: 50, k: 2 });
+  const capped = M.fitView(box, 3000, 2000, 50, 2.2, 0.1);
+  assert.equal(capped.k, 2.2);
+  assert.equal(capped.x, 1500 - 2.2 * 50);
+  assert.equal(capped.y, 1000 - 2.2 * 25);
+  assert.equal(M.fitView({ x0: 0, x1: 1e6, y0: 0, y1: 10 }, 300, 200, 40, 2, 0.08).k, 0.08);
+  assert.equal(M.fitView(box, 60, 60, 40, 2, 0.08).k, 0.08); // no room at all
+  assert.equal(M.fitView(box, 0, 200, 40, 2, 0.08), null);
+  assert.equal(M.fitView({ x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity }, 300, 200, 40, 2, 0.08), null);
+});
+
+test("placePeek: over the card by default, pushed into view, but always covering the card", () => {
+  const card = { x: 100, y: 100, w: 200, h: 40 };
+  const size = { w: 300, h: 120 };
+  const view = { x0: 0, y0: 0, x1: 1000, y1: 1000 };
+  assert.deepEqual(M.placePeek(card, size, view, 10), { x: 100, y: 100 });
+  // near the right edge: moved left, at most until its right edge meets the card's
+  assert.deepEqual(M.placePeek(card, size, { x0: 0, y0: 0, x1: 350, y1: 1000 }, 10), { x: 40, y: 100 });
+  // a view narrower than the peek: its left side (where the text starts) stays in view
+  assert.deepEqual(M.placePeek(card, size, { x0: 0, y0: 0, x1: 250, y1: 1000 }, 10), { x: 10, y: 100 });
+  // near the bottom: moved up, at most until its bottom meets the card's
+  assert.deepEqual(M.placePeek(card, size, { x0: 0, y0: 0, x1: 1000, y1: 200 }, 10), { x: 100, y: 70 });
+  assert.deepEqual(M.placePeek(card, size, { x0: 0, y0: 0, x1: 1000, y1: 120 }, 10), { x: 100, y: 20 });
+  // a card scrolled off to the left: the peek never leaves it to chase the view
+  assert.deepEqual(M.placePeek(card, size, { x0: 400, y0: 0, x1: 1400, y1: 1000 }, 10), { x: 100, y: 100 });
+  // a peek smaller than the card stays on the card's corner
+  assert.deepEqual(M.placePeek(card, { w: 50, h: 20 }, { x0: 0, y0: 0, x1: 120, y1: 110 }, 10), { x: 100, y: 100 });
 });

@@ -325,6 +325,18 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #map .node[data-folded="true"] .fold text { fill: var(--surface); }
 #map .hidden-count { fill: var(--muted); font-size: 11px; }
 
+/* the selected card's peek: raised above its neighbours, whole title and summary; clicks go through it */
+#map .peek-layer { pointer-events: none; }
+#map .peek-card { fill: var(--surface); stroke: var(--accent); stroke-width: 1.5; }
+#map .peek-shadow { fill: #000; opacity: 0.18; }
+#map .peek-title { fill: var(--fg); }
+#map .peek-summary { fill: var(--fg); opacity: 0.82; }
+#map .peek .qmark { fill: var(--accent); }
+#map .peek[data-status="chosen"] .peek-card { fill: var(--chosen-bg); }
+#map .peek[data-status="chosen"] .peek-title { fill: var(--chosen-fg); }
+#map .peek[data-status="rejected"] .peek-title { fill: var(--rejected-fg); text-decoration: line-through; }
+#app > header button:disabled { opacity: 0.45; cursor: default; }
+
 @media (prefers-reduced-motion: reduce) {
   #map .node.changed .halo { animation: none; opacity: 1; }
   #banner.flash { animation: none; }
