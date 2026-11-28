@@ -30,9 +30,15 @@ def invisible(char: str) -> bool:
     )
 
 
+TEXT_SUFFIXES = (".py", ".js", ".json", ".html", ".md", ".txt")
+
+
 def scanned_files():
-    """Every file under tests/ (but caches) and the app's own .js, .py and .html files (not the vendored d3)."""
-    tests = [p for p in (REPO / "tests").rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+    """The text files under tests/ (by suffix; no dotfiles such as a Finder-made .DS_Store, no caches) and the app's
+    own .js, .py and .html files (not the vendored d3)."""
+    tests_dir = REPO / "tests"
+    tests = [p for p in tests_dir.rglob("*") if p.is_file() and p.suffix in TEXT_SUFFIXES
+             and "__pycache__" not in p.parts and not any(part.startswith(".") for part in p.relative_to(tests_dir).parts)]
     app_dir = REPO / "skills" / "ideamap" / "app"
     app = [p for p in app_dir.rglob("*") if p.is_file() and p.suffix in (".js", ".py", ".html")
            and "vendor" not in p.relative_to(app_dir).parts and "__pycache__" not in p.parts]
@@ -46,6 +52,27 @@ class InvisibleCharacterTests(unittest.TestCase):
             self.assertTrue(invisible(chr(code)), hex(code))
         for char in "a \t\n\r\u00e9\u65e5\u0445\uff20\u2026\u201c\U0001F600":
             self.assertFalse(invisible(char), hex(ord(char)))
+
+    def test_a_binary_file_under_tests_is_skipped_not_an_error(self):
+        # a Finder-made tests/.DS_Store (or any other non-text file) must not make the scan fail on its bytes
+        probes = [REPO / "tests" / ".hygiene-probe-dotfile", REPO / "tests" / "hygiene-probe.bin"]
+        for probe in probes:
+            self.assertFalse(probe.exists(), probe)
+        try:
+            for probe in probes:
+                probe.write_bytes(b"\x00\x00\x00\x01Bud1\x87\xff\xfe")
+            files = scanned_files()
+            for probe in probes:
+                self.assertNotIn(probe, files)
+            self.assertIn(REPO / "tests" / "test_hygiene.py", files)
+            self.assertIn(REPO / "tests" / "js" / "model.test.js", files)
+            self.assertTrue(any(p.suffix == ".json" for p in files))  # the fixtures are still scanned
+            for path in files:
+                path.read_bytes().decode("utf-8")  # every scanned file is text
+        finally:
+            for probe in probes:
+                if probe.exists():
+                    probe.unlink()
 
     def test_no_raw_invisible_characters_in_tests_and_app_sources(self):
         files = scanned_files()

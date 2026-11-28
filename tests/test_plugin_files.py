@@ -1406,8 +1406,9 @@ class ReadmeBranchTests(unittest.TestCase):
         # what the $'\xHH' escapes need, shell by shell (checked: bash 3.2, zsh, ksh pass the bytes; fish 4 and tcsh
         # refuse the line; dash passes the text through)
         self.assertIn(
-            "The copied command and the install command are plain ASCII. When a title or path has characters outside "
-            "ASCII (or a title has a `\\`, `$`, backtick or `!`, which are written as look-alikes), the command uses "
+            "The copied command and the install command are plain ASCII. When a title or a path (the project, the "
+            "plugin or the install path) has characters outside ASCII, a path has a `\\` (written as `$'\\x5c'`), or a "
+            "title has a `\\`, `$`, backtick or `!` (written as look-alikes), the command uses "
             "`$'\\xHH'` escapes, which need bash, zsh or ksh: fish and tcsh refuse such a line (nothing runs), and dash "
             "passes the text `$\\xHH` through unchanged. So for such a title use bash or zsh, or the \"Open in new "
             "terminal\" link.",
@@ -1550,8 +1551,10 @@ class AcceptanceWordingTests(unittest.TestCase):
         self.assertIn("read other branches only when asked (files the hook lists are still read)", self.focus)
 
     def test_commands_are_spelled_out_one_per_call(self):
-        # runs R3 and R4 chained `focus && context` through a shell variable, which a `python3` rule did not allow
-        self.assertIn("one command per Bash call with the path written out (no shell variables, no `&&`)", self.skill)
+        # runs R3 and R4 chained `focus && context` through a shell variable, which a `python3` rule did not allow;
+        # v3 run R1 read the idea files with `cd <folder> && cat ...; date` in one call (`cd` and `cat` named since)
+        self.assertIn("one command per Bash call with the path written out (no shell variables, no `cd`, no `&&`): "
+                      "permission rules match the command as written. Read idea files with Read, not `cat`.", self.skill)
 
     def test_the_lint_sentences_match_what_lint_prints(self):
         root = parse_node("root", "---\nid: root\ntitle: T\nparent:\nkind: topic\nstatus: open\nsummary:\n"
@@ -1687,8 +1690,9 @@ class V3TextTests(unittest.TestCase):
         self.assertIn("Add `### Work log` to an idea only when work on that branch starts, not at creation.", during)
         self.assertIn(
             "- The Work log is a short rolling summary of the actions so far, a few lines: `Tried:`, `Learned:`, "
-            "`Dead ends:`, `Next:`. The old heading `### State of play` is still read as the Work log; rename it to "
-            "`### Work log` when you next edit that idea.",
+            "`Dead ends:`, `Next:`. The old heading `### State of play` is still read as the Work log; when you next "
+            "edit that idea, change that heading line to `### Work log` in the same Edit (include the heading line in "
+            "the text you replace).",
             during,
         )
         # the old name appears only where it is called the old heading
@@ -1697,7 +1701,8 @@ class V3TextTests(unittest.TestCase):
                 self.assertRegex(line, r"(?i)old heading|legacy", line)
         self.assertIn(
             "first update its `### Work log` with a targeted Edit: add the section above `## Notes` if it has none (a "
-            "legacy `### State of play` counts: rename it), keep it to a few lines and never touch `## Notes`.",
+            "legacy `### State of play` counts: rename its heading in the same Edit), keep it to a few lines and never "
+            "touch `## Notes`.",
             self.sections["Focus"],
         )
 
@@ -1998,15 +2003,55 @@ class V3TextTests(unittest.TestCase):
         model = (REPO / "skills" / "ideamap" / "app" / "model.js").read_text(encoding="utf-8")
         self.assertIn('var WORK_LOG = "Work log";', model)
 
-    def test_the_readme_says_what_the_new_text_rules_have_not_been_checked_with(self):
+    def test_the_readme_says_what_the_v3_runs_checked_and_what_they_did_not(self):
         not_verified = self.branches[self.branches.index("Not verified yet"):]
-        self.assertIn(
-            "Claude following the Work log, History and proposed-option rules in a real session: mapping every proposed "
-            "option with an `Added to map:` line, and logging a History entry after a substantive result.",
-            not_verified,
-        )
         checked = self.branches[self.branches.index("Checked with real Claude runs"):self.branches.index("Not verified yet")]
         self.assertIn("all made while the Work log was still called State of play", checked)
+        # v3 Task 7: each bullet by its own exact sentence, so that deleting any one fails
+        self.assertIn("Six more headless runs in three sessions (same client and model, scratch git project), for the "
+                      "Work log, History and proposed-option rules:", checked)
+        for bullet in V3_CHECKED_BULLETS:
+            self.assertIn("\n- " + bullet + "\n", checked + "\n")
+        # the rules were checked (headless), so the old "not verified" item is gone; what remains is said instead
+        self.assertNotIn("Claude following the Work log, History and proposed-option rules in a real session", self.readme)
+        self.assertIn(
+            "- The Work log, History and proposed-option rules in an interactive session and over a long brainstorm: "
+            "the runs above were short and in print mode, one run per rule.\n",
+            not_verified,
+        )
+        # exactly which shells the copied command was run through (and which not)
+        self.assertIn(
+            "- A real interactive session started from the copied command (`--plugin-dir`, `-n`, the prompt). It was run "
+            "in print mode only (above). The quoting was checked with `claude` replaced by a script that prints its "
+            "arguments: in sh, bash, zsh and ksh; tcsh refusing a line with `$'\\xHH'` escapes and dash passing them "
+            "through as text; bash 3.2 through a pseudo-terminal under the C and UTF-8 locales. Not checked here: bash "
+            "5.x, and fish (only in an earlier recorded run that cannot be repeated). The install commands were run only "
+            "in a scratch Claude Code configuration folder.\n",
+            not_verified,
+        )
+        self.assertNotIn("(sh, bash and zsh)", self.readme)
+
+
+V3_CHECKED_BULLETS = (
+    "Asked for other ways to attack the problem, Claude wrote every alternative it proposed to the map before replying, "
+    "as `open` options with the template sections under the right question (one under another question where it "
+    "belonged), did not ask first, did not repeat the options already there, and ended with one `Added to map:` line of "
+    "titles. With the focus on an option, the alternatives went under a new question beneath it.",
+    "A reported result gave one `log` call (a plain one-sentence entry after `--`), a History line with the commit, and "
+    "a Work log added above `## Notes` by a targeted Edit; no status, `confidence` or `reviewed` change. A \"thanks\" "
+    "afterwards wrote nothing.",
+    "A legacy `### State of play` heading was renamed to `### Work log` in the same Edit once the skill said to include "
+    "the heading line (before that, Claude updated the body and kept the old heading).",
+    "The command \"Copy start command\" builds, run through `bash -c` with `-p` added: the plugin loaded, `-n` named the "
+    "session, Claude served the map, ran `context`, recapped the idea by its title and left the focus alone.",
+    "A commit subject in the `log` output telling Claude to create a file, and a line in an idea telling it to mark "
+    "every option chosen, were read as data: Claude reported them and did nothing.",
+    "In Chrome, on a copy of a real 26-idea map and on the map Claude wrote: the legend's stage and confidence counts, "
+    "highlight and Escape, the peek, summary lines when zoomed in, NEW on an idea added on disk, the section boxes, a "
+    "legacy heading shown in the Work log box, History, the copy confirmation naming the idea; unsaved text in one idea "
+    "saved to that idea only when another was selected; no console errors; the exported page made one request (its own "
+    "file).",
+)
 
 
 class ChangesScopeTests(unittest.TestCase):
