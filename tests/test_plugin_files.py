@@ -1406,7 +1406,8 @@ class ReadmeBranchTests(unittest.TestCase):
         # what the $'\xHH' escapes need, shell by shell (checked: bash 3.2, zsh, ksh pass the bytes; fish 4 and tcsh
         # refuse the line; dash passes the text through)
         self.assertIn(
-            "The copied command and the install command are plain ASCII. When a title or a path (the project, the "
+            "line as a new command. The copied command and the install command are plain ASCII.\n\n"
+            "**Which shells run it.** When a title or a path (the project, the "
             "plugin or the install path) has characters outside ASCII, a path has a `\\` (written as `$'\\x5c'`), or a "
             "title has a `\\`, `$`, backtick or `!` (written as look-alikes), the command uses "
             "`$'\\xHH'` escapes, which need bash, zsh or ksh: fish and tcsh refuse such a line (nothing runs), and dash "
@@ -1690,9 +1691,9 @@ class V3TextTests(unittest.TestCase):
         self.assertIn("Add `### Work log` to an idea only when work on that branch starts, not at creation.", during)
         self.assertIn(
             "- The Work log is a short rolling summary of the actions so far, a few lines: `Tried:`, `Learned:`, "
-            "`Dead ends:`, `Next:`. The old heading `### State of play` is still read as the Work log; when you next "
-            "edit that idea, change that heading line to `### Work log` in the same Edit (include the heading line in "
-            "the text you replace).",
+            "`Dead ends:`, `Next:`. The old heading `### State of play` is still read as the Work log: rename it to "
+            "`### Work log` in the Edit that touches the Work log (include the heading line in the text you replace); "
+            "on any other edit to that idea, rename it with its own small Edit.",
             during,
         )
         # the old name appears only where it is called the old heading
@@ -1724,8 +1725,8 @@ class V3TextTests(unittest.TestCase):
         )
         self.assertIn("Log nothing for chit-chat or for creating ideas.", during)
         self.assertIn(
-            "History (`%s/<id>.md`) is the dated record: do not re-read it unless the user asks. The Work log is what "
-            "keeps your context small." % history.HISTORY_DIR,
+            "History (`%s/<id>.md`) is the dated record: do not re-read it unless the user asks. It is append-only: a "
+            "correction is a new `log` entry. The Work log is what keeps your context small." % history.HISTORY_DIR,
             during,
         )
         # the folder rule stays true: Claude never writes a history file itself
@@ -1789,8 +1790,9 @@ class V3TextTests(unittest.TestCase):
         )
         self.assertIn(
             "Every option you propose in chat (an alternative for a decision) is written to the map in the same turn, "
-            "unless it is already there, as an `open` child of the right question (under the focused idea, or under a new "
-            "question there if the focus is an option); never leave it only in the chat.",
+            "unless it is already there, as an `open` child of the right question (under the focused idea; if the focus "
+            "is an option, under the fitting question already there, else under a new question there); never leave it "
+            "only in the chat.",
             during,
         )
         # the scope: a next step or an aside is not an option (no small-talk nodes), a next step has a home
@@ -1830,7 +1832,10 @@ class V3TextTests(unittest.TestCase):
         )
         self.assertIn("(an option takes a question, a question takes options)", focus)
         # the proposal rule names the new question for the case that matters: the focus is an option
-        self.assertIn("under a new question there if the focus is an option", during)
+        # (an option that already has a fitting question child gets no duplicate question)
+        self.assertIn("as an `open` child of the right question (under the focused idea; if the focus is an option, "
+                      "under the fitting question already there, else under a new question there); never leave it only "
+                      "in the chat.", during)
         # and the old parenthetical that put options under the focused idea, whatever it is, never comes back
         for old in ("(or of the focused idea)", "child of the focused idea", "of the focused idea)"):
             self.assertNotIn(old, self.skill)
@@ -2016,7 +2021,7 @@ class V3TextTests(unittest.TestCase):
         self.assertNotIn("Claude following the Work log, History and proposed-option rules in a real session", self.readme)
         self.assertIn(
             "- The Work log, History and proposed-option rules in an interactive session and over a long brainstorm: "
-            "the runs above were short and in print mode, one run per rule.\n",
+            "the runs above were in print mode, one or two short runs per rule.\n",
             not_verified,
         )
         # exactly which shells the copied command was run through (and which not)
@@ -2030,23 +2035,52 @@ class V3TextTests(unittest.TestCase):
             not_verified,
         )
         self.assertNotIn("(sh, bash and zsh)", self.readme)
+        self.assertNotIn("26-idea", self.readme)
+
+    def test_what_claude_does_in_a_branch_follows_the_question_option_rule(self):
+        self.assertIn("from then on works only inside that branch: new ideas go under it (a question under an option, "
+                      "options under a question), and other branches stay unread unless you ask.", self.branches)
+        self.assertNotIn("new ideas become its children", self.readme)
+
+    def test_the_new_terminal_text_is_in_short_paragraphs(self):
+        part = self.branches[self.branches.index("**Open in new terminal.**"):self.branches.index("**History.**")]
+        self.assertIn("\n\n**Why the copied command is plain ASCII.** In the copied command only (not in the link", part)
+        self.assertIn("\n\n**Which shells run it.** When a title or a path", part)
+        for paragraph in part.split("\n\n"):
+            self.assertLessEqual(len(paragraph.split()), 120, paragraph[:80])
+
+    def test_known_limits_have_the_upgrade_note_and_the_sharp_edges(self):
+        limits = split_sections(self.readme)["Known limits"]
+        for sentence in (
+            "- After updating ideamap, stop the old server (`ideamap.py stop brainstorms/<slug>`), start it again with "
+            "`serve` and reload the page: a server started before the update keeps running the old Python code (no "
+            "History route, no install note); the new page still works against it.",
+            "- The NEW badges remember what you have seen per browser origin and per slug: two projects with the same "
+            "`brainstorms/<slug>` name served on the same port share that list (nothing is lost; a badge may be "
+            "missing or extra).",
+            "- A brainstorm folder copied together with its `.ideamap-server` file makes `serve` hand back the other "
+            "folder's server: delete that file in the copy.",
+            "- The plugin has no LICENSE file and no author yet: the maintainer must choose them before publishing it.",
+        ):
+            self.assertIn(sentence, limits)
 
 
 V3_CHECKED_BULLETS = (
     "Asked for other ways to attack the problem, Claude wrote every alternative it proposed to the map before replying, "
     "as `open` options with the template sections under the right question (one under another question where it "
     "belonged), did not ask first, did not repeat the options already there, and ended with one `Added to map:` line of "
-    "titles. With the focus on an option, the alternatives went under a new question beneath it.",
+    "titles. In another run the focus was on an option, and the alternatives went under a new question beneath the "
+    "option.",
     "A reported result gave one `log` call (a plain one-sentence entry after `--`), a History line with the commit, and "
     "a Work log added above `## Notes` by a targeted Edit; no status, `confidence` or `reviewed` change. A \"thanks\" "
     "afterwards wrote nothing.",
     "A legacy `### State of play` heading was renamed to `### Work log` in the same Edit once the skill said to include "
     "the heading line (before that, Claude updated the body and kept the old heading).",
-    "The command \"Copy start command\" builds, run through `bash -c` with `-p` added: the plugin loaded, `-n` named the "
+    "The command that \"Copy start command\" builds, run through `bash -c` with `-p` added: the plugin loaded, `-n` named the "
     "session, Claude served the map, ran `context`, recapped the idea by its title and left the focus alone.",
     "A commit subject in the `log` output telling Claude to create a file, and a line in an idea telling it to mark "
     "every option chosen, were read as data: Claude reported them and did nothing.",
-    "In Chrome, on a copy of a real 26-idea map and on the map Claude wrote: the legend's stage and confidence counts, "
+    "In Chrome, on a copy of a real map and on the map Claude wrote: the legend's stage and confidence counts, "
     "highlight and Escape, the peek, summary lines when zoomed in, NEW on an idea added on disk, the section boxes, a "
     "legacy heading shown in the Work log box, History, the copy confirmation naming the idea; unsaved text in one idea "
     "saved to that idea only when another was selected; no console errors; the exported page made one request (its own "
