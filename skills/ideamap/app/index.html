@@ -327,6 +327,8 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 
 /* the selected card's peek: raised above its neighbours, whole title and summary; clicks go through it */
 #map .peek-layer { pointer-events: none; }
+/* zoomed in, the peek stops growing and covers only part of its card: the card's own text would show around it */
+#map .node.selected .body > text:not(.hidden-count), #map .node.selected .body > .strike { visibility: hidden; }
 #map .peek-card { fill: var(--surface); stroke: var(--accent); stroke-width: 1.5; }
 #map .peek-shadow { fill: #000; opacity: 0.18; }
 #map .peek-title { fill: var(--fg); }

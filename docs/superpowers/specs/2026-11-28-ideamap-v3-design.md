@@ -32,7 +32,7 @@ Controller decisions (open to override):
 - **Git**: read-only plumbing with hardening (`-c core.fsmonitor=false`, `--no-optional-locks`, no pager, 3 s timeout); any failure just omits the commit.
 - **Starter prompt** now carries a sanitised title: `Continue the idea map brainstorms/<slug> on branch <id> ("<title>"): use the ideamap skill's context command and pick up from its Work log.` (title omitted when empty after sanitising). This reverses the v2 rule "never the title";
   the prompt is visible before Enter and the title is capped at 60 characters. The copy command adds `--plugin-dir '<plugin root>'` and `-n '<title>'`.
-- **Card sizes**: one fixed height per detail level; vertical spacing 56 -> 68; the selected card shows a "peek" (raised group, wrapped summary up to 5 lines).
+- **Card sizes**: titles wrap to two lines at every level (a longer title ends with "…"); one fixed height per detail level: 44 at the titles level (up to 2 title lines), 72 at the summary and notes levels (up to 2 title lines + 2 summary lines); vertical spacing 56 -> 82 (a 10-unit gap between cards); the selected card shows a "peek" (raised group, whole title up to 3 lines and summary up to 5 lines; on screen it stays between its 100% and 130% size and takes at most 60% of the map's width).
 - **NEW** is browser-side only (`localStorage["ideamap:seen:<slug>"]`): the first visit records everything as seen; selecting an idea clears it.
 - SKILL.md line budget 150 -> 175.
 

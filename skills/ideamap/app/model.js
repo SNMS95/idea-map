@@ -209,8 +209,10 @@
     if (typeof text !== "string" || limit < 1) return [];
     var trimmed = text.trim();
     var cap = limit * WRAP_CHARS_PER_LINE;
-    var cps = Array.from(trimmed.slice(0, 2 * cap).replace(/\s+/g, " "));
-    var more = trimmed.length > 2 * cap || cps.length > cap;
+    var head = trimmed.slice(0, 2 * cap);
+    if (/[\ud800-\udbff]$/.test(head)) head = head.slice(0, -1); // the slice cut a surrogate pair in two
+    var cps = Array.from(head.replace(/\s+/g, " "));
+    var more = trimmed.length > head.length || cps.length > cap;
     cps = cps.slice(0, cap);
     while (cps.length && cps[cps.length - 1] === " ") cps.pop();
     var lines = [];
@@ -245,6 +247,20 @@
     return { x: width / 2 - k * (box.x0 + box.x1) / 2, y: height / 2 - k * (box.y0 + box.y1) / 2, k: k };
   }
 
+  /**
+   * How to draw the selected card's peek at zoom `k` in a map `mapWidth` px wide -> {scale, width}.
+   * On screen it shows at zoom clamp(k, minK, maxK): never smaller than at minK (readable zoomed out),
+   * never larger than at maxK (zoomed in). `scale` is the extra factor on top of the map's zoom.
+   * `width` (whole peek units) is opts.width, narrowed so that it takes at most maxShare of the map on
+   * screen, but not below minWidth; a narrower peek wraps into more lines.
+   */
+  function peekLayout(k, mapWidth, opts) {
+    var screen = clamp(k, opts.minK, opts.maxK);
+    var width = opts.width;
+    if (mapWidth > 0) width = Math.max(opts.minWidth, Math.min(width, Math.floor(opts.maxShare * mapWidth / screen)));
+    return { scale: screen / k, width: width };
+  }
+
   function clamp(value, lo, hi) {
     return Math.min(Math.max(value, lo), hi); // hi wins when lo > hi
   }
@@ -253,13 +269,14 @@
    * The top-left corner of the selected card's peek (size {w, h}) over its card ({x, y, w, h}), all in
    * map units: on the card's corner, moved into the visible area `view` ({x0, y0, x1, y1}) with
    * `margin` to spare where it can (the left/top edge wins in a view too small), but never so far that
-   * it stops covering the card.
+   * it stops covering the card, or (a peek smaller than the card, zoomed in) that it leaves the card.
    */
   function placePeek(card, size, view, margin) {
     function axis(at, length, peekLength, lo, hi) {
       var v = Math.min(at, hi - margin - peekLength);
       v = Math.max(v, lo + margin);
-      return clamp(v, at + length - peekLength, at);
+      var other = at + length - peekLength; // the other end of where it still covers or stays on the card
+      return clamp(v, Math.min(at, other), Math.max(at, other));
     }
     return {
       x: axis(card.x, card.w, size.w, view.x0, view.x1),
@@ -587,6 +604,7 @@
     wrapText: wrapText,
     fitView: fitView,
     placePeek: placePeek,
+    peekLayout: peekLayout,
     slugifyUnique: slugifyUnique,
     cleanValue: cleanValue,
     nowIso: nowIso,

@@ -11,9 +11,9 @@ It needs Python 3.9 or newer (standard library only) and a browser. Claude Code 
 The map is a tree that grows from left to right, with an editor panel on the right.
 
 - **Questions** are plain labels with a "?". **Options** are cards coloured by status: chosen is green, open is grey, rejected is struck through, parked is faded.
-- **Zoom** with the mouse wheel, pinch, the `−` `+` `Fit` `Selected` buttons or the keys `+` `−` `0` (fit) and `F` (zoom to the selected idea and its children). Zoomed out, cards show their titles only; zoomed in, they add two lines of the summary, and closer still the number of notes.
+- **Zoom** with the mouse wheel, pinch, the `−` `+` `Fit` `Selected` buttons or the keys `+` `−` `0` (fit) and `F` (zoom to the selected idea and its children). Cards show their titles (up to two lines); zoomed in, they add the summary in two lines, and closer still the number of notes.
 - Every node with children can **fold** its branch with the small `−` / `+` button on its card.
-- Select a node and its card lifts above the others to show the whole title and summary (up to five lines). The panel lets you edit its title, status, summary, details and notes (Markdown, with a preview). You can add a child question or option and delete an idea (with its descendants).
+- Select a node and its card lifts above the others: a peek with up to three lines of title and five of summary. The panel lets you edit its title, status, summary, details and notes (Markdown, with a preview). You can add a child question or option and delete an idea (with its descendants).
 
 ## Install
 

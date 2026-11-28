@@ -821,4 +821,67 @@ test("placePeek: over the card by default, pushed into view, but always covering
   assert.deepEqual(M.placePeek(card, size, { x0: 400, y0: 0, x1: 1400, y1: 1000 }, 10), { x: 100, y: 100 });
   // a peek smaller than the card stays on the card's corner
   assert.deepEqual(M.placePeek(card, { w: 50, h: 20 }, { x0: 0, y0: 0, x1: 120, y1: 110 }, 10), { x: 100, y: 100 });
+  // ... and slides inside the card (never off it) to stay in view, as when zoomed in past the peek's cap
+  assert.deepEqual(M.placePeek(card, { w: 50, h: 20 }, { x0: 150, y0: 115, x1: 1000, y1: 1000 }, 10), { x: 160, y: 120 });
+  assert.deepEqual(M.placePeek(card, { w: 50, h: 20 }, { x0: 400, y0: 400, x1: 1000, y1: 1000 }, 10), { x: 250, y: 120 });
+});
+
+/* -- v3 fix round 1: no lone surrogates after the cut, the line cap, the peek's on-screen size -- */
+
+test("wrapText: a cut at the character cap never leaves half a surrogate pair (regression)", () => {
+  const text = "a" + " ".repeat(398) + "😀tail"; // the 400-unit slice ended inside the emoji
+  const lines = M.wrapText(text, 10, mono, 1);
+  assert.deepEqual(lines, ["a…"]);
+  lines.forEach((l) => assert.ok(wellFormed(l), JSON.stringify(l)));
+});
+
+test("wrapText: at most 50 lines, whatever maxLines asks for", () => {
+  const lines = M.wrapText("a ".repeat(100), 1, mono, 1000);
+  assert.equal(lines.length, 50);
+  assert.equal(lines[49], "…"); // more remains and "a…" is wider than 1
+  assert.equal(M.wrapText("a ".repeat(100), 1, mono, Infinity).length, 50);
+  assert.equal(M.wrapText("a ".repeat(40), 1, mono, 1000).length, 40);
+});
+
+test("wrapText property: random mixed text never yields a lone surrogate or too many lines", () => {
+  let seed = 12345;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const pieces = [
+    () => "word".slice(0, 1 + rnd(4)), () => "x".repeat(1 + rnd(300)), () => " ".repeat(1 + rnd(400)),
+    () => "\t", () => "\n", () => "😀", () => "🇯🇵", () => "👩‍👩‍👧‍👦", () => "数据漂移", () => "é",
+  ];
+  const units = (s) => s.length;
+  for (let i = 0; i < 3000; i++) {
+    let text = "";
+    const count = rnd(40);
+    for (let j = 0; j < count; j++) text += pieces[rnd(pieces.length)]();
+    const maxLines = 1 + rnd(6);
+    const width = 1 + rnd(30);
+    const measure = rnd(2) ? mono : units;
+    const lines = M.wrapText(text, width, measure, maxLines);
+    assert.ok(lines.length <= maxLines, "case " + i);
+    lines.forEach((l) => assert.ok(wellFormed(l), "case " + i + ": " + JSON.stringify(l)));
+  }
+});
+
+test("peekLayout: readable when zoomed out, capped when zoomed in, at most a share of the map", () => {
+  const opts = { width: 320, minK: 1, maxK: 1.3, maxShare: 0.6, minWidth: 160 };
+  const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, a + " != " + b);
+  let p = M.peekLayout(0.5, 1000, opts); // zoomed out: drawn at its 100% size
+  close(p.scale, 2); assert.equal(p.width, 320);
+  p = M.peekLayout(1.2, 1000, opts); // between the limits: map units
+  close(p.scale, 1); assert.equal(p.width, 320);
+  p = M.peekLayout(2.6, 1000, opts); // zoomed in: stops growing at its 130% size
+  close(p.scale, 0.5); assert.equal(p.width, 320);
+  close(M.peekLayout(4, 1000, opts).scale, 1.3 / 4);
+  p = M.peekLayout(0.3, 440, opts); // a narrow map: at most 60% of it on screen, fewer words per line
+  assert.equal(p.width, 264); close(p.scale, 1 / 0.3);
+  assert.equal(M.peekLayout(1, 441, opts).width, 264); // whole units, so small resizes do not rewrap
+  assert.equal(M.peekLayout(2, 440, opts).width, Math.floor(264 / 1.3));
+  assert.equal(M.peekLayout(1, 100, opts).width, 160); // never narrower than minWidth
+  assert.equal(M.peekLayout(1, 0, opts).width, 320); // a map with no size yet
+  for (const k of [0.08, 0.5, 1, 1.15, 1.3, 2, 4]) { // on-screen size = width * k * scale
+    const q = M.peekLayout(k, 1000, opts);
+    assert.ok(q.width * k * q.scale <= 320 * 1.3 + 1e-9 && q.width * k * q.scale >= 320 - 1e-9, String(k));
+  }
 });

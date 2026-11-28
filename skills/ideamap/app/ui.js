@@ -28,17 +28,23 @@
   var CHANGED_MS = 2000;            // how long an externally changed node keeps the "changed" class
   var ZOOM_STEP = 1.4;              // #zoom-in multiplies the scale by this, #zoom-out divides
   var FIT_PADDING = 40;             // the zoom limits and the fit cap are Model.ZOOM_MIN/ZOOM_MAX/FIT_MAX
-  var NODE_SIZE = [68, 240];        // [vertical step between siblings, horizontal step per depth]
+  var NODE_SIZE = [82, 240];        // [vertical step between siblings, horizontal step per depth]
   var CARD_W = 200;
-  // One card height per detail level, the same for every card (so the layout never moves on zoom).
-  // Both are < NODE_SIZE[0], so cards never touch: title row at y `title`, summary rows at `rows`.
-  var CARD_TITLES = { h: 30, title: 0, rows: [] };
-  var CARD_SUMMARY = { h: 56, title: -13, rows: [4, 18] }; // the "summary" and "notes" levels
+  // One card height per detail level, the same for every card (so the layout never moves on zoom):
+  // up to TITLE_LINES title lines, plus `summaryRows` summary lines at the "summary" and "notes"
+  // levels, stacked and centred. The tallest is NODE_SIZE[0] - 10, so cards keep a 10-unit gap.
+  var TITLE_LINES = 2;
+  var TITLE_STEP = 16;              // line spacing of the card's title lines
+  var SUMMARY_STEP = 14;            // and of its summary lines
+  var ROWS_GAP = 2;                 // between the title and the summary
+  var CARD_TITLES = { h: 44, summaryRows: 0 };  // 2 x 16 + 12
+  var CARD_SUMMARY = { h: 72, summaryRows: 2 }; // 2 x 16 + 2 + 2 x 14 + 10
   var CARD_H_MAX = CARD_SUMMARY.h;
   var PAD_X = 10;
   var PEEK = {                      // the selected card's raised peek (see the peek section)
-    w: 320, pad: 10, titleLines: 3, summaryLines: 5, titleStep: 18, summaryStep: 16, gap: 4,
-    minK: 1,                        // zoomed out further, the peek keeps the size it has at 100%
+    width: 320, pad: 10, titleLines: 3, summaryLines: 5, titleStep: 18, summaryStep: 16, gap: 4,
+    minK: 1, maxK: 1.3,             // on screen it shows as at a zoom between these (Model.peekLayout)
+    maxShare: 0.6, minWidth: 160,   // and takes at most 60% of the map's width (narrower: more lines)
     margin: 8                       // screen px kept between the peek and the edge of the map
   };
   var FOLD_R = 8;
@@ -166,6 +172,7 @@
       if (event.target === dom.svg.node() && !overPeek(event)) select(null);
     });
     document.addEventListener("keydown", onZoomKey);
+    window.addEventListener("resize", positionPeek); // the peek's share of the map and its place in view
   }
 
   function headerButton(parent, id, label, tooltip) {
@@ -173,7 +180,7 @@
       .attr("title", tooltip).attr("aria-label", tooltip).text(label);
   }
 
-  // ---- text fitting (SVG text has no ellipsis, so titles are measured and cut here) ----
+  // ---- text fitting (SVG text neither wraps nor has an ellipsis: text is measured, then Model.wrapText) ----
 
   var measureCtx = document.createElement("canvas").getContext("2d");
   var fontFamily = "sans-serif";
@@ -189,22 +196,6 @@
       widthCache.set(key, width);
     }
     return width;
-  }
-
-  /** `text` cut with an ellipsis so it fits `maxWidth` px -> {text, width}. */
-  function fitText(text, font, maxWidth) {
-    var full = textWidth(text, font);
-    if (full <= maxWidth) return { text: text, width: full };
-    var chars = Array.from(text); // code points: never split an emoji
-    var lo = 0;
-    var hi = chars.length;
-    while (lo < hi) { // the longest prefix that still fits with "…"
-      var mid = (lo + hi + 1) >> 1;
-      if (textWidth(chars.slice(0, mid).join("").trimEnd() + "…", font) <= maxWidth) lo = mid;
-      else hi = mid - 1;
-    }
-    var cut = chars.slice(0, lo).join("").trimEnd() + "…";
-    return { text: cut, width: textWidth(cut, font) };
   }
 
   function appendText(parent, cls, font, x, y, text) {
@@ -338,8 +329,8 @@
       .attr("width", CARD_W + 6).attr("height", h + 6).attr("rx", 10);
     body.append("rect").attr("class", "card").attr("x", 0).attr("y", -h / 2)
       .attr("width", CARD_W).attr("height", h).attr("rx", kind === "question" ? 6 : 8);
-    var rows = shape.rows.length ? drawSummaryRows(body, str(fields.summary), notes, shape.rows) : false;
-    drawTitle(body, title, kind, status, orphan, rows ? shape.title : 0); // centred when nothing is below it
+    drawCardText(body, { title: title, kind: kind, status: status, orphan: orphan }, str(fields.summary),
+      notes, shape.summaryRows);
     if (hasKids) drawFold(body, id, folded);
     if (showGaps) drawIncompleteMark(body, gaps, h);
     if (review) drawReviewBadge(body, h);
@@ -394,41 +385,46 @@
     badge.append("circle").attr("class", "review-dot").attr("r", 4);
   }
 
-  /** The title row: optional "⚠" (orphan) and "?" (question) marks, then the cut title. */
-  function drawTitle(body, title, kind, status, orphan, y) {
-    var x = PAD_X;
-    var right = CARD_W - PAD_X;
-    if (orphan) x = drawMark(body, "warn", "⚠", x, y);
-    if (kind === "question") x = drawMark(body, "qmark", "?", x, y);
-    var fitted = fitText(title, FONTS.title, right - x);
-    appendText(body, "title", FONTS.title, x, y, fitted.text);
-    if (status === "rejected") {
-      body.append("line").attr("class", "strike")
-        .attr("x1", x - 1).attr("x2", x + fitted.width + 1).attr("y1", y).attr("y2", y);
+  /**
+   * The card's text, stacked and centred on y = 0: the title in up to TITLE_LINES lines (after the "⚠"
+   * orphan and "?" question marks; struck through when rejected), then up to `summaryRows` summary
+   * lines, with "notes: n" right-aligned on the last of them when the notes level shows it. A title or
+   * summary longer than its lines ends with "…" (Model.wrapText).
+   */
+  function drawCardText(body, t, summary, notes, summaryRows) {
+    var marks = [];
+    if (t.orphan) marks.push(["warn", "⚠"]);
+    if (t.kind === "question") marks.push(["qmark", "?"]);
+    var x = marks.reduce(function (at, m) { return at + textWidth(m[1], FONTS.title) + 5; }, PAD_X);
+    var titleLines = Model.wrapText(t.title, CARD_W - PAD_X - x, measureWith(FONTS.title), TITLE_LINES);
+    var label = notes > 0 ? "notes: " + notes : "";
+    var right = CARD_W - PAD_X - (label ? textWidth(label, FONTS.notes) + 8 : 0);
+    var rows = summaryRows ? Model.wrapText(summary, right - PAD_X, measureWith(FONTS.summary), summaryRows) : [];
+    if (label && !rows.length) rows = [""];
+    var height = titleLines.length * TITLE_STEP + (rows.length ? ROWS_GAP + rows.length * SUMMARY_STEP : 0);
+    var y = -height / 2 + TITLE_STEP / 2;
+    marks.reduce(function (at, m) { return drawMark(body, m[0], m[1], at, y); }, PAD_X);
+    titleLines.forEach(function (line, i) {
+      var ly = y + i * TITLE_STEP;
+      appendText(body, "title", FONTS.title, x, ly, line);
+      if (t.status === "rejected") {
+        body.append("line").attr("class", "strike")
+          .attr("x1", x - 1).attr("x2", x + textWidth(line, FONTS.title) + 1).attr("y1", ly).attr("y2", ly);
+      }
+    });
+    var ry = -height / 2 + titleLines.length * TITLE_STEP + ROWS_GAP + SUMMARY_STEP / 2;
+    rows.forEach(function (line, i) {
+      if (line) appendText(body, "summary", FONTS.summary, PAD_X, ry + i * SUMMARY_STEP, line);
+    });
+    if (label) {
+      appendText(body, "notes", FONTS.notes, CARD_W - PAD_X, ry + (rows.length - 1) * SUMMARY_STEP, label)
+        .attr("text-anchor", "end");
     }
   }
 
   function drawMark(body, cls, mark, x, y) {
     appendText(body, cls, FONTS.title, x, y, mark);
     return x + textWidth(mark, FONTS.title) + 5;
-  }
-
-  /**
-   * The summary wrapped into the rows at y = `ys` (the last one cut with "…"), with "notes: n"
-   * right-aligned on the last row when the notes level shows it. -> whether it drew anything.
-   */
-  function drawSummaryRows(body, summary, notes, ys) {
-    var right = CARD_W - PAD_X;
-    if (notes > 0) {
-      var label = "notes: " + notes;
-      appendText(body, "notes", FONTS.notes, right, ys[ys.length - 1], label).attr("text-anchor", "end");
-      right -= textWidth(label, FONTS.notes) + 8;
-    }
-    var lines = Model.wrapText(summary, right - PAD_X, measureWith(FONTS.summary), ys.length);
-    lines.forEach(function (line, i) {
-      appendText(body, "summary", FONTS.summary, PAD_X, ys[i], line);
-    });
-    return lines.length > 0 || notes > 0;
   }
 
   /** The fold toggle on the card's right edge; a folded node also shows how many ideas it hides. */
@@ -488,11 +484,17 @@
     dom.svg.call(zoom.scaleBy, factor);
   }
 
-  /** Zoom so that the map box `box` is centred, at scale <= maxScale. -> whether it ran (a map with a size). */
-  function zoomToBox(box, maxScale, minScale) {
+  /**
+   * Zoom so that the map box `box` is centred, at scale <= maxScale; with `keepLeft`, a box too wide for the
+   * map keeps its left edge in view instead. -> whether it ran (a map with a size).
+   */
+  function zoomToBox(box, maxScale, minScale, keepLeft) {
     var svgNode = dom.svg.node();
     var view = Model.fitView(box, svgNode.clientWidth, svgNode.clientHeight, FIT_PADDING, maxScale, minScale);
     if (!view) return false;
+    if (keepLeft && view.k * (box.x1 - box.x0) > svgNode.clientWidth - 2 * FIT_PADDING) {
+      view.x = FIT_PADDING - view.k * box.x0;
+    }
     dom.svg.call(zoom.transform, d3.zoomIdentity.translate(view.x, view.y).scale(view.k));
     return true;
   }
@@ -529,12 +531,13 @@
 
   /**
    * Zoom to the selected idea and its (visible) children at about Model.SELECT_SCALE, centred; never so
-   * far out that the summaries go (many children may then run past the edges). Nothing selected: nothing.
+   * far out that the summaries go (children may then run past the edges, but the idea itself stays in
+   * view). Nothing selected: nothing.
    */
   function zoomToSelection() {
     var d = selectedLayout();
     if (!d) return false;
-    return zoomToBox(layoutBox([d].concat(d.children || [])), Model.SELECT_SCALE, Model.SUMMARY_SCALE);
+    return zoomToBox(layoutBox([d].concat(d.children || [])), Model.SELECT_SCALE, Model.SUMMARY_SCALE, true);
   }
 
   /** Whether a key typed into `el` belongs to it (a form field), not to the map's zoom keys. */
@@ -577,26 +580,36 @@
     var kind = str(fields.kind);
     var g = dom.peek.append("g").attr("class", "peek").attr("data-id", d.data)
       .attr("data-kind", kind).attr("data-status", str(fields.status));
+    var layout = peekLayoutNow();
     var shadow = g.append("rect").attr("class", "peek-shadow").attr("x", 1).attr("y", 3).attr("rx", 10);
     var card = g.append("rect").attr("class", "peek-card").attr("rx", 10);
-    var height = drawPeekText(g, oneLine(fields.title) || d.data, kind, state.orphans.has(d.data), str(fields.summary));
-    [shadow, card].forEach(function (r) { r.attr("width", PEEK.w).attr("height", height); });
-    g.datum({ w: PEEK.w, h: height });
-    positionPeek();
+    var height = drawPeekText(g, layout.width, oneLine(fields.title) || d.data, kind, state.orphans.has(d.data),
+      str(fields.summary));
+    [shadow, card].forEach(function (r) { r.attr("width", layout.width).attr("height", height); });
+    g.datum({ w: layout.width, h: height });
+    movePeek(g, d, layout);
   }
 
-  /** The peek's title (with the "⚠" and "?" marks) and summary lines, each set with textContent. -> its height. */
-  function drawPeekText(g, title, kind, orphan, summary) {
+  /** The peek's width and extra scale for the current zoom and map width (Model.peekLayout). */
+  function peekLayoutNow() {
+    return Model.peekLayout(d3.zoomTransform(dom.svg.node()).k, dom.svg.node().clientWidth, PEEK);
+  }
+
+  /**
+   * The peek's title (with the "⚠" and "?" marks) and summary lines, each set with textContent, in a peek
+   * `width` units wide. -> its height.
+   */
+  function drawPeekText(g, width, title, kind, orphan, summary) {
     var x = PEEK.pad;
     var y = PEEK.pad + PEEK.titleStep / 2;
     if (orphan) x = drawMark(g, "warn", "⚠", x, y);
     if (kind === "question") x = drawMark(g, "qmark", "?", x, y);
-    var titleLines = Model.wrapText(title, PEEK.w - PEEK.pad - x, measureWith(FONTS.title), PEEK.titleLines);
+    var titleLines = Model.wrapText(title, width - PEEK.pad - x, measureWith(FONTS.title), PEEK.titleLines);
     titleLines.forEach(function (line, i) {
       appendText(g, "peek-title", FONTS.title, x, y + i * PEEK.titleStep, line);
     });
     var bottom = PEEK.pad + titleLines.length * PEEK.titleStep;
-    var lines = Model.wrapText(summary, PEEK.w - 2 * PEEK.pad, measureWith(FONTS.peek), PEEK.summaryLines);
+    var lines = Model.wrapText(summary, width - 2 * PEEK.pad, measureWith(FONTS.peek), PEEK.summaryLines);
     if (!lines.length) return bottom + PEEK.pad;
     var text = g.append("text").attr("class", "peek-summary").attr("font-size", FONTS.peek.size)
       .attr("font-weight", FONTS.peek.weight);
@@ -617,16 +630,26 @@
   }
 
   /**
-   * Put the peek over its card for the current zoom: drawn at least at its 100% size (PEEK.minK), moved
-   * into the visible part of the map where it can (Model.placePeek), always covering the card.
+   * Fit the peek to the current zoom and map size: rewrapped when its width must change (Model.peekLayout),
+   * else only moved (movePeek).
    */
   function positionPeek() {
     var g = dom.peek.select("g.peek");
     var d = g.empty() ? null : selectedLayout();
     if (!d) return;
+    var layout = peekLayoutNow();
+    if (layout.width !== g.datum().w) renderPeek();
+    else movePeek(g, d, layout);
+  }
+
+  /**
+   * Put the peek over its card, at its on-screen size (`layout.scale`), moved into the visible part of the
+   * map where it can (Model.placePeek), always covering the card's corner.
+   */
+  function movePeek(g, d, layout) {
     var size = g.datum();
     var t = d3.zoomTransform(dom.svg.node());
-    var s = Math.max(1, PEEK.minK / t.k);
+    var s = layout.scale;
     var svgNode = dom.svg.node();
     var h = cardShape().h;
     var at = Model.placePeek(
