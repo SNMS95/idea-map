@@ -1,0 +1,91 @@
+"""The browser app's colour tokens: every stage and confidence value has its colours in both themes.
+
+The ids are read from model.js (`STAGES` / `CONFIDENCES`), so a new stage cannot ship without a light and a
+dark colour in index.html.
+"""
+import re
+import unittest
+from pathlib import Path
+
+APP = Path(__file__).resolve().parent.parent / "skills" / "ideamap" / "app"
+INDEX_HTML = APP / "index.html"
+MODEL_JS = APP / "model.js"
+PARTS = ("bg", "border", "text")
+
+
+def table_ids(source: str, name: str):
+    """The `id: "..."` values of model.js's `var <name> = freeze([...]);` table, in order."""
+    match = re.search(r"var %s = freeze\(\[(.*?)\]\);" % name, source, re.DOTALL)
+    if not match:
+        raise AssertionError("model.js no longer defines %s the way this test reads it" % name)
+    return re.findall(r'\bid: "([a-z-]+)"', match.group(1))
+
+
+def block_after(text: str, opener: str) -> str:
+    """The text of the `{...}` block that starts at the first `opener` (which ends with "{")."""
+    start = text.index(opener) + len(opener)
+    depth = 1
+    for at in range(start, len(text)):
+        if text[at] == "{":
+            depth += 1
+        elif text[at] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:at]
+    raise AssertionError("unbalanced block after " + opener)
+
+
+def tokens(block: str):
+    return set(re.findall(r"(--[a-z0-9-]+)\s*:", block))
+
+
+class ColourTokenTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = MODEL_JS.read_text(encoding="utf-8")
+        cls.stages = table_ids(source, "STAGES")
+        cls.confidences = table_ids(source, "CONFIDENCES")
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        style = html[html.index("<style>"):html.index("</style>")]
+        cls.light = tokens(block_after(style, ":root {"))
+        dark_media = block_after(style, "@media (prefers-color-scheme: dark) {")
+        cls.dark = tokens(block_after(dark_media, ":root {"))
+        cls.style = style
+
+    def test_the_tables_are_read(self):
+        self.assertEqual(self.stages, ["topic", "not-started", "in-progress", "needs-decision", "decided", "chosen",
+                                       "rejected", "parked"])
+        self.assertEqual(self.confidences, ["high", "medium", "low", "none"])
+        self.assertEqual(self.style.count("@media (prefers-color-scheme: dark)"), 1)
+
+    def test_every_stage_has_its_colours_in_both_themes(self):
+        for stage in self.stages:
+            for part in PARTS:
+                name = "--stage-%s-%s" % (stage, part)
+                with self.subTest(token=name):
+                    self.assertIn(name, self.light, "light theme")
+                    self.assertIn(name, self.dark, "dark theme")
+
+    def test_every_confidence_has_its_colours_in_both_themes(self):
+        for value in self.confidences:
+            for part in PARTS:
+                name = "--conf-%s-%s" % (value, part)
+                with self.subTest(token=name):
+                    self.assertIn(name, self.light, "light theme")
+                    self.assertIn(name, self.dark, "dark theme")
+
+    def test_every_stage_and_confidence_has_a_colour_rule(self):
+        for stage in self.stages:
+            with self.subTest(stage=stage):
+                self.assertIn('[data-color-by="stage"] [data-stage="%s"]' % stage, self.style)
+        for value in self.confidences:
+            with self.subTest(confidence=value):
+                self.assertIn('[data-color-by="confidence"] [data-confidence="%s"]' % value, self.style)
+
+    def test_no_stage_token_is_only_in_one_theme(self):
+        ours = re.compile(r"^--(stage|conf)-")
+        self.assertEqual({t for t in self.light if ours.match(t)}, {t for t in self.dark if ours.match(t)})
+
+
+if __name__ == "__main__":
+    unittest.main()

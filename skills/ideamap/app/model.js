@@ -7,7 +7,11 @@
  * (both are held to tests/fixtures/sections_cases.json), needsReview mirrors card.py's needs_review (both
  * are held to tests/fixtures/review_cases.json). The start-command helpers quote the
  * project path for the "Open in new terminal" / "Copy start command" actions. The map helpers
- * (detailLevel, wheelDelta, wrapText, fitView, placePeek and the zoom constants) are ui.js's layout math.
+ * (detailLevel, wheelDelta, wrapText, fitView, placePeek, the zoom constants and the card geometry) are
+ * ui.js's layout math. workLogOf mirrors card.py's split_work_log (both are held to
+ * tests/fixtures/worklog_cases.json); stageOf, confidenceOf and the STAGES / CONFIDENCES / MARKS / HELP
+ * tables are what the map's colours, its legend and its help panel show; unseenIds / parseSeen /
+ * rememberSeen are the NEW badge's bookkeeping.
  *
  * Works as a plain <script src="model.js"> (window.IdeamapModel) and under Node
  * (module.exports). A node is {id, fields: {...}, details, notes, mtime?}.
@@ -132,6 +136,34 @@
   var SELECT_SCALE = 1.6;          // "zoom to the selected idea" (F): a summary-level close-up
   var SUMMARY_SCALE = 1.1;         // from here cards show two lines of summary
   var NOTES_SCALE = 2.2;           // from here they also show the notes count and the incomplete mark
+
+  function freeze(value) {
+    if (value && typeof value === "object" && !Object.isFrozen(value)) {
+      Object.keys(value).forEach(function (key) { freeze(value[key]); });
+      Object.freeze(value);
+    }
+    return value;
+  }
+
+  // The card geometry ui.js draws with (map units). One card height per detail level, the same for every
+  // card (so the layout never moves on zoom): up to TITLE_LINES title lines, plus `summaryRows` summary lines
+  // at the "summary" and "notes" levels. The tallest card is MIN_GAP shorter than the vertical step, so
+  // siblings never touch; tests/js/model.test.js holds these relations.
+  var NODE_SIZE = freeze([82, 240]);   // [vertical step between siblings, horizontal step per depth]
+  var CARD_W = 200;
+  var MIN_GAP = 10;
+  var TITLE_LINES = 2;
+  var TITLE_STEP = 16;                 // line spacing of the card's title lines
+  var SUMMARY_STEP = 14;               // and of its summary lines
+  var ROWS_GAP = 2;                    // between the title and the summary
+  var CARD_TITLES = freeze({ h: 44, summaryRows: 0 });  // 2 x 16 + 12
+  var CARD_SUMMARY = freeze({ h: 72, summaryRows: 2 }); // 2 x 16 + 2 + 2 x 14 + 10
+  var PEEK = freeze({                  // the selected card's raised peek (ui.js's peek section)
+    width: 320, pad: 10, titleLines: 3, summaryLines: 5, titleStep: 18, summaryStep: 16, gap: 4,
+    minK: 1, maxK: 1.3,                // on screen it shows as at a zoom between these (peekLayout)
+    maxShare: 0.6, minWidth: 160,      // and takes at most 60% of the map's width (narrower: more lines)
+    margin: 8                          // screen px kept between the peek and the edge of the map
+  });
 
   /** Zoom scale -> how much of a node the map shows. */
   function detailLevel(k) {
@@ -501,6 +533,174 @@
     return byId;
   }
 
+  /* -- stage, confidence and NEW: what the map's colours and badges show (ui.js draws, the legend explains) -- */
+
+  var WORK_LOG_KEYS = new Set(["work log", "state of play"]); // headingKey of "Work log" and its old name
+
+  /**
+   * The body of the first non-blank "### Work log" or (its old name) "### State of play" section, or "".
+   * The same answer as card.py's split_work_log (both are held to tests/fixtures/worklog_cases.json).
+   */
+  function workLogOf(details) {
+    var sections = sectionsOf(details);
+    for (var i = 0; i < sections.length; i++) {
+      if (sections[i].body !== "" && WORK_LOG_KEYS.has(headingKey(sections[i].heading))) return sections[i].body;
+    }
+    return "";
+  }
+
+  // One source for the legend, the help panel and the CSS tokens (tests/test_app_files.py reads the ids).
+  var STAGES = freeze([
+    { id: "topic", label: "Topic", meaning: "The problem the whole map is about (the root idea)." },
+    { id: "not-started", label: "Not started", meaning: "Open, and no work recorded yet (no Work log)." },
+    { id: "in-progress", label: "In progress", meaning: "Open, with a Work log: work on it has started." },
+    { id: "needs-decision", label: "Needs a decision", meaning: "A question with options, none of them chosen yet." },
+    { id: "decided", label: "Decided", meaning: "A question with a chosen option (or marked chosen itself)." },
+    { id: "chosen", label: "Chosen", meaning: "An option you picked. Its card has a check mark." },
+    { id: "rejected", label: "Rejected", meaning: "Dropped. Its title is grey and struck through." },
+    { id: "parked", label: "Parked", meaning: "Set aside for now. Its card is faded, with a dashed border." }
+  ]);
+
+  var CONFIDENCES = freeze([
+    { id: "high", label: "High", meaning: "You are confident in this idea." },
+    { id: "medium", label: "Medium", meaning: "You are fairly sure, with some doubts." },
+    { id: "low", label: "Low", meaning: "You doubt this idea." },
+    { id: "none", label: "Not set", meaning: "No confidence set yet. Only you set it, in the editor." }
+  ]);
+
+  var MARKS = freeze([
+    { id: "selected", symbol: "Blue outline and soft glow", meaning: "The idea open in the editor, raised with its whole title and summary." },
+    { id: "focus", symbol: "Solid purple ring", meaning: "The focus: the idea you are working on now." },
+    { id: "on-path", symbol: "Dashed purple ring, purple links", meaning: "The ideas on the path from the root to the focus." },
+    { id: "new", symbol: "NEW", meaning: "Added since you last looked, and not opened yet. Selecting it clears the badge." },
+    { id: "review", symbol: "Filled dot, top left", meaning: "New or changed since you last marked it reviewed." },
+    { id: "incomplete", symbol: "Dotted circle, top right", meaning: "A template section is still empty (shown when zoomed in close)." },
+    { id: "changed", symbol: "Amber glow", meaning: "The file just changed on disk (shown for two seconds)." },
+    { id: "chosen", symbol: "Check mark ✓ before the title", meaning: "Chosen (an option) or decided (a question)." },
+    { id: "rejected", symbol: "Struck-through title", meaning: "Rejected: an idea you dropped." },
+    { id: "parked", symbol: "Faded card, dashed border", meaning: "Parked: set aside for now, not dropped." },
+    { id: "question", symbol: "? before the title", meaning: "A question: a decision between the options under it." },
+    { id: "orphan", symbol: "⚠ and a dashed orange border", meaning: "Its parent is missing (or part of a loop), so it hangs under the root." },
+    { id: "fold", symbol: "− / + on the right edge", meaning: "Fold or unfold the ideas under it; a folded card shows how many are hidden." },
+    { id: "notes", symbol: "“notes: n” at the bottom right", meaning: "How many lines of your own notes it has (shown when zoomed in close)." }
+  ]);
+
+  var HELP = freeze([
+    { title: "Focus", text: "The idea you are working on now. It highlights that idea and its path on the map and, " +
+      "on your next message, tells Claude to load its summary and work only inside it. It is saved on your computer, not in the project." },
+    { title: "Work log", text: "A short summary of what was tried, what was learned and what is next for an idea. " +
+      "Claude keeps it current, and it is what lets a fresh chat pick up where you left off." },
+    { title: "History", text: "A dated list of what was done on an idea, with the git commit when the project is a git repository. " +
+      "Claude writes it with its log command; it is not shared in the exported page." },
+    { title: "Stage", text: "Where an idea stands, worked out from its status, its Work log and, for a question, its options. " +
+      "Colour by Stage shows it; the legend lists the stages." },
+    { title: "Confidence", text: "How sure you are of an idea: high, medium or low. Only you set it, in the editor; Claude never sets it. " +
+      "Colour by Confidence shows it." },
+    { title: "NEW", text: "Claude (or someone) added this idea and you have not opened it yet. Selecting it clears the badge; " +
+      "this is remembered in this browser only." },
+    { title: "Review", text: "The dot marks an idea that is new or changed since you last marked it reviewed. " +
+      "Use Mark reviewed in the editor, or Mark all reviewed in the Review list." },
+    { title: "Proposed options", text: "Every alternative Claude proposes in the chat is added to the map as an open option. " +
+      "Claude says so in one line that starts with \"Added to map:\"." }
+  ]);
+
+  var nodeMaps = new WeakMap(); // nodes array -> nodeMap(nodes): stageOf is called once per idea
+
+  function nodeMapOf(nodes) {
+    if (!Array.isArray(nodes)) return new Map();
+    var byId = nodeMaps.get(nodes);
+    if (!byId) {
+      byId = nodeMap(nodes);
+      nodeMaps.set(nodes, byId);
+    }
+    return byId;
+  }
+
+  /**
+   * Where `node` stands (a STAGES id). The root and a topic are "topic"; status rejected/parked wins next.
+   * A question is "decided" when it or one of its children is chosen, "needs-decision" when it has children
+   * but none chosen (as pendingDecisions), else "not-started". Anything else is "chosen" by its status, else
+   * "in-progress" with a Work log, else "not-started". `tree`/`nodes` as pendingDecisions takes them; fields,
+   * children and nodes are read by own property only, so any id is safe.
+   */
+  function stageOf(node, tree, nodes) {
+    if (!node || typeof node !== "object") return "not-started";
+    var kind = ownField(node, "kind");
+    var status = ownField(node, "status");
+    if (kind === "topic" || node.id === ROOT_ID) return "topic";
+    if (status === "rejected" || status === "parked") return status;
+    if (kind === "question") {
+      if (status === "chosen") return "decided";
+      var byId = nodeMapOf(nodes);
+      var kids = kidsOf(tree, node.id).filter(function (kid) { return byId.has(kid); });
+      if (kids.some(function (kid) { return ownField(byId.get(kid), "status") === "chosen"; })) return "decided";
+      return kids.length ? "needs-decision" : "not-started";
+    }
+    if (status === "chosen") return "chosen";
+    return workLogOf(nodeDetails(node)) !== "" ? "in-progress" : "not-started";
+  }
+
+  /** The idea's confidence: "high", "medium" or "low" (ASCII blanks and case ignored), else "none". */
+  function confidenceOf(node) {
+    var value = headingKey(ownField(node, "confidence"));
+    return value === "high" || value === "medium" || value === "low" ? value : "none";
+  }
+
+  var SEEN_CAP = 2000; // ids kept in localStorage["ideamap:seen:<slug>"]
+
+  function stringsOnly(list) {
+    return Array.isArray(list) ? list.filter(function (x) { return typeof x === "string"; }) : [];
+  }
+
+  /**
+   * The ids to badge NEW: those of `nodeIds` not in `seenIds` (an array or a Set), once each, in order.
+   * A first visit badges nothing (the app then records everything as seen).
+   */
+  function unseenIds(nodeIds, seenIds, firstVisit) {
+    if (firstVisit) return [];
+    var seen = seenIds instanceof Set ? seenIds : new Set(stringsOnly(seenIds));
+    var out = new Set();
+    stringsOnly(nodeIds).forEach(function (id) { if (!seen.has(id)) out.add(id); });
+    return Array.from(out);
+  }
+
+  /** The stored seen list (JSON text) -> its string ids (at most SEEN_CAP, the newest), or null when unusable. */
+  function parseSeen(text) {
+    if (typeof text !== "string") return null;
+    var data;
+    try {
+      data = JSON.parse(text);
+    } catch (e) {
+      return null;
+    }
+    if (!Array.isArray(data)) return null;
+    var ids = stringsOnly(data);
+    return ids.length > SEEN_CAP ? ids.slice(ids.length - SEEN_CAP) : ids;
+  }
+
+  /**
+   * `seenIds` plus `addIds` (each id once, the added ones last), at most `cap` (default SEEN_CAP): over it,
+   * the ids no longer in `liveIds` go first, then the oldest.
+   */
+  function rememberSeen(seenIds, addIds, liveIds, cap) {
+    var limit = cap === undefined ? SEEN_CAP : cap;
+    var all = new Set(stringsOnly(seenIds));
+    stringsOnly(addIds).forEach(function (id) { all.add(id); }); // an id already there keeps its place
+    var list = Array.from(all);
+    if (list.length > limit && Array.isArray(liveIds)) {
+      var live = new Set(stringsOnly(liveIds));
+      var extra = list.length - limit;
+      list = list.filter(function (id) {
+        if (extra > 0 && !live.has(id)) {
+          extra--;
+          return false;
+        }
+        return true;
+      });
+    }
+    return list.length > limit ? list.slice(list.length - limit) : list;
+  }
+
   /** The questions that have options (children) but no `chosen` one, in map order (as lint's "decision pending"). */
   function pendingDecisions(tree, nodes) {
     var byId = nodeMap(nodes);
@@ -605,6 +805,27 @@
     fitView: fitView,
     placePeek: placePeek,
     peekLayout: peekLayout,
+    NODE_SIZE: NODE_SIZE,
+    CARD_W: CARD_W,
+    MIN_GAP: MIN_GAP,
+    TITLE_LINES: TITLE_LINES,
+    TITLE_STEP: TITLE_STEP,
+    SUMMARY_STEP: SUMMARY_STEP,
+    ROWS_GAP: ROWS_GAP,
+    CARD_TITLES: CARD_TITLES,
+    CARD_SUMMARY: CARD_SUMMARY,
+    PEEK: PEEK,
+    workLogOf: workLogOf,
+    stageOf: stageOf,
+    confidenceOf: confidenceOf,
+    STAGES: STAGES,
+    CONFIDENCES: CONFIDENCES,
+    MARKS: MARKS,
+    HELP: HELP,
+    SEEN_CAP: SEEN_CAP,
+    unseenIds: unseenIds,
+    parseSeen: parseSeen,
+    rememberSeen: rememberSeen,
     slugifyUnique: slugifyUnique,
     cleanValue: cleanValue,
     nowIso: nowIso,

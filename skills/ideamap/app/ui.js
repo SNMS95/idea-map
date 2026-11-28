@@ -28,25 +28,19 @@
   var CHANGED_MS = 2000;            // how long an externally changed node keeps the "changed" class
   var ZOOM_STEP = 1.4;              // #zoom-in multiplies the scale by this, #zoom-out divides
   var FIT_PADDING = 40;             // the zoom limits and the fit cap are Model.ZOOM_MIN/ZOOM_MAX/FIT_MAX
-  var NODE_SIZE = [82, 240];        // [vertical step between siblings, horizontal step per depth]
-  var CARD_W = 200;
-  // One card height per detail level, the same for every card (so the layout never moves on zoom):
-  // up to TITLE_LINES title lines, plus `summaryRows` summary lines at the "summary" and "notes"
-  // levels, stacked and centred. The tallest is NODE_SIZE[0] - 10, so cards keep a 10-unit gap.
-  var TITLE_LINES = 2;
-  var TITLE_STEP = 16;              // line spacing of the card's title lines
-  var SUMMARY_STEP = 14;            // and of its summary lines
-  var ROWS_GAP = 2;                 // between the title and the summary
-  var CARD_TITLES = { h: 44, summaryRows: 0 };  // 2 x 16 + 12
-  var CARD_SUMMARY = { h: 72, summaryRows: 2 }; // 2 x 16 + 2 + 2 x 14 + 10
+  // The card geometry lives in model.js, where tests/js/model.test.js holds its relations (cards fit the
+  // vertical step with a gap, two title lines fit, the peek's size limits).
+  var NODE_SIZE = Model.NODE_SIZE;  // [vertical step between siblings, horizontal step per depth]
+  var CARD_W = Model.CARD_W;
+  var TITLE_LINES = Model.TITLE_LINES;
+  var TITLE_STEP = Model.TITLE_STEP;
+  var SUMMARY_STEP = Model.SUMMARY_STEP;
+  var ROWS_GAP = Model.ROWS_GAP;
+  var CARD_TITLES = Model.CARD_TITLES;
+  var CARD_SUMMARY = Model.CARD_SUMMARY;
   var CARD_H_MAX = CARD_SUMMARY.h;
   var PAD_X = 10;
-  var PEEK = {                      // the selected card's raised peek (see the peek section)
-    width: 320, pad: 10, titleLines: 3, summaryLines: 5, titleStep: 18, summaryStep: 16, gap: 4,
-    minK: 1, maxK: 1.3,             // on screen it shows as at a zoom between these (Model.peekLayout)
-    maxShare: 0.6, minWidth: 160,   // and takes at most 60% of the map's width (narrower: more lines)
-    margin: 8                       // screen px kept between the peek and the edge of the map
-  };
+  var PEEK = Model.PEEK;            // the selected card's raised peek (see the peek section)
   var FOLD_R = 8;
   var MOVE_MS = 250;                // layout changes (fold, added/removed ideas) slide into place
   var FONTS = {
@@ -84,7 +78,10 @@
     review: { pending: [], changed: [] }, // Model.reviewQueue of the last redraw
     reviewSet: new Set(),           // review.changed, for drawNode
     writing: 0,                     // store writes (update/create/remove) in flight
-    writeGen: 0                     // bumped when a write starts or ends: a poll that overlapped one is dropped
+    writeGen: 0,                    // bumped when a write starts or ends: a poll that overlapped one is dropped
+    colorBy: "stage",               // "stage" | "confidence": what the card colours show (see the legend section)
+    stages: new Map(),              // id -> Model.stageOf, recomputed on each redraw
+    unseen: new Set()               // ids badged NEW (see the legend section)
   };
   // Standalone mode only (see that section).
   var sa = {
@@ -142,6 +139,7 @@
     header.append("span").attr("class", "spacer");
     buildFocusChip(header); // server mode only
     buildReviewButton(header);
+    buildHelpButton(header);
     var zoomBox = header.append("div").attr("class", "zoom").attr("role", "group").attr("aria-label", "Zoom");
     headerButton(zoomBox, "zoom-out", "−", "Zoom out (−)").on("click", function () { zoomBy(1 / ZOOM_STEP); });
     headerButton(zoomBox, "zoom-in", "+", "Zoom in (+)").on("click", function () { zoomBy(ZOOM_STEP); });
@@ -156,15 +154,18 @@
 
     var main = app.append("main");
     var wrap = main.append("div").attr("class", "map-wrap");
-    dom.svg = wrap.append("svg").attr("id", "map").attr("role", "tree").attr("aria-label", "Idea map");
+    dom.svg = wrap.append("svg").attr("id", "map").attr("role", "tree").attr("aria-label", "Idea map")
+      .attr("data-color-by", state.colorBy);
     dom.viewport = dom.svg.append("g").attr("class", "viewport");
     dom.links = dom.viewport.append("g").attr("class", "links");
     dom.nodes = dom.viewport.append("g").attr("class", "nodes");
     dom.peek = dom.viewport.append("g").attr("class", "peek-layer").attr("aria-hidden", "true"); // above every card
     dom.banner = wrap.append("div").attr("id", "banner").attr("role", "status").attr("hidden", "");
     buildReviewQueue(wrap);
+    buildHelpPanel(wrap);
     // The editor panel for the selected idea (see the editor section).
     dom.editor = main.append("aside").attr("id", "editor").attr("aria-label", "Idea editor");
+    buildLegend(wrap); // after the editor panel: it measures the map's width
 
     dom.svg.on("click.select", function (event) {
       // a click on empty map space; the peek lets clicks through to the cards below it, but a click on
@@ -224,6 +225,8 @@
     renderLinks(hierarchy.links());
     renderNodes(state.layout);
     renderPeek(); // its idea may have changed, moved or gone
+    applyHighlight(); // the legend's highlight holds for new and moved cards
+    updateLegendCounts();
   }
 
   /** The card geometry of the current detail level. */
@@ -304,10 +307,15 @@
     var notes = state.detail === "notes" ? notesCount(node && node.notes) : 0;
     var gaps = templateGaps(node);
     var review = state.reviewSet.has(id);
+    var stage = state.stages.get(id) || "not-started";
+    var unseen = state.unseen.has(id);
 
     g.attr("data-id", id)
       .attr("data-kind", kind)
       .attr("data-status", status)
+      .attr("data-stage", stage)
+      .attr("data-confidence", Model.confidenceOf(node))
+      .attr("data-new", unseen ? "true" : "false")
       .attr("data-folded", folded ? "true" : "false")
       .attr("data-orphan", orphan ? "true" : "false")
       .attr("data-incomplete", gaps.length ? "true" : "false")
@@ -329,11 +337,17 @@
       .attr("width", CARD_W + 6).attr("height", h + 6).attr("rx", 10);
     body.append("rect").attr("class", "card").attr("x", 0).attr("y", -h / 2)
       .attr("width", CARD_W).attr("height", h).attr("rx", kind === "question" ? 6 : 8);
-    drawCardText(body, { title: title, kind: kind, status: status, orphan: orphan }, str(fields.summary),
-      notes, shape.summaryRows);
+    drawCardText(body, { title: title, kind: kind, status: status, orphan: orphan, settled: settledStage(stage) },
+      str(fields.summary), notes, shape.summaryRows);
     if (hasKids) drawFold(body, id, folded);
     if (showGaps) drawIncompleteMark(body, gaps, h);
     if (review) drawReviewBadge(body, h);
+    if (unseen) drawNewBadge(body, h);
+  }
+
+  /** Whether a stage gets the "✓" mark: a chosen option or a decided question. */
+  function settledStage(stage) {
+    return stage === "chosen" || stage === "decided";
   }
 
   function tooltipText(title, fields, orphan, gaps, review) {
@@ -385,9 +399,22 @@
     badge.append("circle").attr("class", "review-dot").attr("r", 4);
   }
 
+  var NEW_TEXT = "NEW: added since you last looked, not opened yet (select it to clear)";
+  var NEW_BADGE = { w: 30, h: 13, right: 34 }; // its right end sits clear of the incomplete mark (CARD_W - 16, r 9)
+
+  /** The mark of an idea not opened yet (see the legend section): a small "NEW" pill on the card's top edge. */
+  function drawNewBadge(body, h) {
+    var badge = body.append("g").attr("class", "new-badge")
+      .attr("transform", "translate(" + (CARD_W - NEW_BADGE.right - NEW_BADGE.w) + "," + (-h / 2 - NEW_BADGE.h / 2) + ")");
+    badge.append("title").text(NEW_TEXT);
+    badge.append("rect").attr("width", NEW_BADGE.w).attr("height", NEW_BADGE.h).attr("rx", NEW_BADGE.h / 2);
+    badge.append("text").attr("x", NEW_BADGE.w / 2).attr("y", NEW_BADGE.h / 2).attr("dy", "0.35em")
+      .attr("text-anchor", "middle").text("NEW");
+  }
+
   /**
    * The card's text, stacked and centred on y = 0: the title in up to TITLE_LINES lines (after the "⚠"
-   * orphan and "?" question marks; struck through when rejected), then up to `summaryRows` summary
+   * orphan, "?" question and "✓" chosen/decided marks; struck through when rejected), then up to `summaryRows` summary
    * lines, with "notes: n" right-aligned on the last of them when the notes level shows it. A title or
    * summary longer than its lines ends with "…" (Model.wrapText).
    */
@@ -395,6 +422,7 @@
     var marks = [];
     if (t.orphan) marks.push(["warn", "⚠"]);
     if (t.kind === "question") marks.push(["qmark", "?"]);
+    if (t.settled) marks.push(["check", "✓"]);
     var x = marks.reduce(function (at, m) { return at + textWidth(m[1], FONTS.title) + 5; }, PAD_X);
     var titleLines = Model.wrapText(t.title, CARD_W - PAD_X - x, measureWith(FONTS.title), TITLE_LINES);
     var label = notes > 0 ? "notes: " + notes : "";
@@ -490,13 +518,24 @@
    */
   function zoomToBox(box, maxScale, minScale, keepLeft) {
     var svgNode = dom.svg.node();
-    var view = Model.fitView(box, svgNode.clientWidth, svgNode.clientHeight, FIT_PADDING, maxScale, minScale);
+    var inset = legendInset();
+    var width = svgNode.clientWidth - inset;
+    var view = Model.fitView(box, width, svgNode.clientHeight, FIT_PADDING, maxScale, minScale);
     if (!view) return false;
-    if (keepLeft && view.k * (box.x1 - box.x0) > svgNode.clientWidth - 2 * FIT_PADDING) {
+    if (keepLeft && view.k * (box.x1 - box.x0) > width - 2 * FIT_PADDING) {
       view.x = FIT_PADDING - view.k * box.x0;
     }
+    view.x += inset;
     dom.svg.call(zoom.transform, d3.zoomIdentity.translate(view.x, view.y).scale(view.k));
     return true;
+  }
+
+  /** The px the open legend covers on the map's left, when the map is wide enough to fit beside it (else 0). */
+  function legendInset() {
+    if (!lgDom.box || !lg.open) return 0;
+    var map = dom.svg.node().getBoundingClientRect();
+    var right = lgDom.box.getBoundingClientRect().right - map.left;
+    return right > 0 && map.width - right >= 480 ? right : 0;
   }
 
   /** The map box of layout nodes `ds` with room for the tallest card (so a fit holds at every level). */
@@ -578,13 +617,15 @@
     var node = state.byId.get(d.data);
     var fields = (node && node.fields) || {};
     var kind = str(fields.kind);
+    var stage = state.stages.get(d.data) || "not-started";
     var g = dom.peek.append("g").attr("class", "peek").attr("data-id", d.data)
-      .attr("data-kind", kind).attr("data-status", str(fields.status));
+      .attr("data-kind", kind).attr("data-status", str(fields.status))
+      .attr("data-stage", stage).attr("data-confidence", Model.confidenceOf(node));
     var layout = peekLayoutNow();
     var shadow = g.append("rect").attr("class", "peek-shadow").attr("x", 1).attr("y", 3).attr("rx", 10);
     var card = g.append("rect").attr("class", "peek-card").attr("rx", 10);
     var height = drawPeekText(g, layout.width, oneLine(fields.title) || d.data, kind, state.orphans.has(d.data),
-      str(fields.summary));
+      str(fields.summary), settledStage(stage));
     [shadow, card].forEach(function (r) { r.attr("width", layout.width).attr("height", height); });
     g.datum({ w: layout.width, h: height });
     movePeek(g, d, layout);
@@ -596,14 +637,15 @@
   }
 
   /**
-   * The peek's title (with the "⚠" and "?" marks) and summary lines, each set with textContent, in a peek
+   * The peek's title (with the "⚠", "?" and "✓" marks) and summary lines, each set with textContent, in a peek
    * `width` units wide. -> its height.
    */
-  function drawPeekText(g, width, title, kind, orphan, summary) {
+  function drawPeekText(g, width, title, kind, orphan, summary, settled) {
     var x = PEEK.pad;
     var y = PEEK.pad + PEEK.titleStep / 2;
     if (orphan) x = drawMark(g, "warn", "⚠", x, y);
     if (kind === "question") x = drawMark(g, "qmark", "?", x, y);
+    if (settled) x = drawMark(g, "check", "✓", x, y);
     var titleLines = Model.wrapText(title, width - PEEK.pad - x, measureWith(FONTS.title), PEEK.titleLines);
     titleLines.forEach(function (line, i) {
       appendText(g, "peek-title", FONTS.title, x, y + i * PEEK.titleStep, line);
@@ -679,6 +721,7 @@
   /** Highlight `id` on the map; only the editor calls this, once it shows that idea. */
   function setSelected(id) {
     state.selected = id;
+    if (id !== null) markSeen([id]); // opened: no longer NEW
     applyNodeClasses(); // classes only: no card is rebuilt
     renderPeek();
     dom.zoomSel.property("disabled", id === null);
@@ -803,6 +846,7 @@
     dom.slug.text(state.store.slug || "");
     document.title = state.store.slug ? state.store.slug + " · ideamap" : "ideamap";
     editorSync(); // before the redraw, so the map shows the selection the editor settled on
+    syncSeen(); // which ideas are NEW (drawn by the redraw: a new idea always redraws)
 
     if (redraw) {
       markChanged(changed);
@@ -829,6 +873,7 @@
       state.folded.forEach(function (id) { if (!state.byId.has(id)) state.folded.delete(id); });
       if (fx.focus !== null && !state.byId.has(fx.focus)) fx.focus = null; // e.g. deleted from the editor
       computeReview();
+      computeStages();
       render();
       refreshFocusUi(); // the focused idea's title may have changed
       updateReviewUi(); // the queue follows every redraw: no timer of its own
@@ -1493,6 +1538,7 @@
         return;
       }
       unfoldPath(parentId);
+      markSeen([node.id]); // the user made it: never NEW
       putNode(node);
       // text typed into the parent while the request ran is saved before the editor moves on
       if (!(await save(false)) || ed.id !== parentId) return;
@@ -1867,6 +1913,7 @@
    */
   function toggleReviewQueue(open, moveFocus) {
     rv.open = open;
+    if (open && lg.help) toggleHelp(false, false); // the two share the map's top right corner
     rvDom.panel.hidden = !open;
     rvDom.count.setAttribute("aria-expanded", open ? "true" : "false");
     rv.listKey = null; // rebuilt when shown
@@ -2003,6 +2050,351 @@
       rv.busy = false;
       updateReviewUi();
     }
+  }
+
+  /* ===== colour, legend, help and NEW ===== */
+  /*
+   * What the colours and marks mean, in the app itself (Model.STAGES, Model.CONFIDENCES, Model.MARKS and
+   * Model.HELP are the one source of the words):
+   *  - #map[data-color-by] is "stage" (default) or "confidence" (state.colorBy, kept in localStorage under
+   *    "ideamap:colorBy"); every card has data-stage and data-confidence and the CSS does the rest, so a
+   *    switch redraws nothing.
+   *  - The legend (bottom left of the map; open or closed is remembered, open the first time unless the map
+   *    is narrow) has the switch, one row per stage or confidence with its count, the marks and "Mark all
+   *    seen". A row click highlights its ideas and dims the rest (again, or Escape, clears; not saved).
+   *    Polls only change the counts' text: the legend is never rebuilt by a poll.
+   *  - The "?" header button opens the help panel; Escape closes it and puts the focus back on "?".
+   *  - NEW: localStorage["ideamap:seen:<slug>"] lists the ids already seen (Model.SEEN_CAP at most). The
+   *    first visit to a brainstorm records every idea as seen, so nothing is badged; later ideas are badged
+   *    until selected (or "Mark all seen"). Without storage there are no badges. The exported page uses the
+   *    same key with the slug of its data block.
+   * Every storage access goes through storageGet/storageSet (never throws); the page works without it.
+   */
+
+  var COLOR_BY_KEY = "ideamap:colorBy";
+  var LEGEND_KEY = "ideamap:legend";
+  var SEEN_PREFIX = "ideamap:seen:";
+  var LEGEND_NARROW = 640;          // a map narrower than this (px) starts with the legend closed
+  var lg = {
+    open: true,
+    highlight: null,                // the stage or confidence id highlighted, or null
+    entries: new Map(),             // id -> {button, count} of the rows shown
+    help: false                     // the help panel is shown
+  };
+  var lgDom = {};
+  var nw = { key: null, seen: [], enabled: false };
+
+  function loadColorBy() {
+    return storageGet(COLOR_BY_KEY) === "confidence" ? "confidence" : "stage";
+  }
+
+  /** The value the current colouring shows for idea `id`: its stage, or its confidence (null for the topic). */
+  function colourValue(id) {
+    var stage = state.stages.get(id) || "not-started";
+    if (state.colorBy !== "confidence") return stage;
+    return stage === "topic" ? null : Model.confidenceOf(state.byId.get(id));
+  }
+
+  function colourTable() {
+    return state.colorBy === "confidence" ? Model.CONFIDENCES : Model.STAGES;
+  }
+
+  function computeStages() {
+    var stages = new Map();
+    state.byId.forEach(function (node, id) { stages.set(id, Model.stageOf(node, state.tree, state.nodes)); });
+    state.stages = stages;
+  }
+
+  // -- the legend --
+
+  function buildLegend(wrap) {
+    var stored = storageGet(LEGEND_KEY);
+    var narrow = wrap.node().clientWidth > 0 && wrap.node().clientWidth < LEGEND_NARROW;
+    lg.open = stored === "open" || (stored !== "closed" && !narrow);
+    var box = lgDom.box = wrap.append("section").attr("id", "legend").attr("aria-label", "Legend")
+      .attr("data-color-by", state.colorBy).node();
+    lgDom.toggle = box.appendChild(h("button", {
+      type: "button", id: "legend-toggle", "aria-controls": "legend-body", title: "Show or hide the legend"
+    }, "Legend"));
+    var body = lgDom.body = box.appendChild(h("div", { id: "legend-body" }));
+
+    var group = body.appendChild(h("div", { class: "legend-colorby", role: "radiogroup", "aria-labelledby": "legend-colorby-label" }));
+    group.appendChild(h("span", { id: "legend-colorby-label", class: "legend-label" }, "Colour by"));
+    lgDom.radios = [["stage", "Stage"], ["confidence", "Confidence"]].map(function (item) {
+      var label = group.appendChild(h("label", { class: "legend-radio" }));
+      var input = label.appendChild(h("input", { type: "radio", name: "ideamap-color-by", value: item[0], id: "color-by-" + item[0] }));
+      label.appendChild(h("span", {}, item[1]));
+      input.checked = item[0] === state.colorBy;
+      input.addEventListener("change", function () { if (input.checked) setColorBy(item[0]); });
+      return input;
+    });
+    body.appendChild(h("p", { class: "legend-hint" }, "Click a row to highlight those ideas."));
+    lgDom.list = body.appendChild(h("ul", { id: "legend-entries" }));
+
+    var marks = body.appendChild(h("details", { class: "legend-marks" }));
+    marks.appendChild(h("summary", {}, "What the marks mean"));
+    var markList = marks.appendChild(h("ul", { id: "legend-marks" }));
+    Model.MARKS.forEach(function (m) {
+      var li = markList.appendChild(h("li", { "data-mark": m.id }));
+      li.appendChild(markIcon(m.id));
+      var text = li.appendChild(h("span", { class: "legend-mark-text" }));
+      text.appendChild(h("span", { class: "legend-mark-symbol" }, m.symbol));
+      text.appendChild(h("span", { class: "legend-meaning" }, m.meaning));
+    });
+    lgDom.seenAll = body.appendChild(h("button", {
+      type: "button", id: "btn-seen-all", hidden: "", title: "Clear every NEW badge (remembered in this browser)"
+    }, "Mark all seen"));
+
+    lgDom.toggle.addEventListener("click", function () { setLegendOpen(!lg.open, true); });
+    lgDom.seenAll.addEventListener("click", markAllSeen);
+    box.addEventListener("keydown", function (event) {
+      if (event.key !== "Escape") return;
+      if (lg.highlight !== null) {
+        setHighlight(null); // the focus stays on the row
+      } else if (lg.open) {
+        setLegendOpen(false, true);
+        lgDom.toggle.focus();
+      }
+    });
+    setLegendOpen(lg.open, false);
+    buildLegendEntries();
+  }
+
+  function setLegendOpen(open, remember) {
+    lg.open = open;
+    lgDom.body.hidden = !open;
+    lgDom.box.setAttribute("data-open", open ? "true" : "false");
+    lgDom.toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (remember) storageSet(LEGEND_KEY, open ? "open" : "closed");
+  }
+
+  /** The rows of the current colouring (only when it changes: polls just update the counts). */
+  function buildLegendEntries() {
+    lgDom.list.textContent = "";
+    lg.entries = new Map();
+    var attr = state.colorBy === "confidence" ? "data-confidence" : "data-stage";
+    colourTable().forEach(function (entry) {
+      var li = lgDom.list.appendChild(h("li"));
+      var button = li.appendChild(h("button", {
+        type: "button", class: "legend-entry", "data-value": entry.id, "aria-pressed": "false", title: entry.meaning
+      }));
+      var swatch = button.appendChild(h("span", { class: "legend-swatch", "aria-hidden": "true" }, settledStage(entry.id) ? "✓" : ""));
+      swatch.setAttribute(attr, entry.id);
+      var text = button.appendChild(h("span", { class: "legend-text" }));
+      var head = text.appendChild(h("span", { class: "legend-row" }));
+      head.appendChild(h("span", { class: "legend-name" }, entry.label));
+      var count = head.appendChild(h("span", { class: "legend-count" }, "")); // set (with the label) just below
+      text.appendChild(h("span", { class: "legend-meaning" }, entry.meaning));
+      button.addEventListener("click", function () { setHighlight(lg.highlight === entry.id ? null : entry.id); });
+      lg.entries.set(entry.id, { button: button, count: count, label: entry.label });
+    });
+    updateLegendCounts();
+  }
+
+  /** The counts (and the NEW count): text changes only, nothing is rebuilt and the focus stays where it is. */
+  function updateLegendCounts() {
+    if (!lgDom.list) return;
+    var counts = new Map();
+    state.byId.forEach(function (node, id) {
+      var value = colourValue(id);
+      if (value !== null) counts.set(value, (counts.get(value) || 0) + 1);
+    });
+    lg.entries.forEach(function (entry, id) {
+      var n = String(counts.get(id) || 0);
+      if (entry.count.textContent !== n) {
+        entry.count.textContent = n;
+        entry.button.setAttribute("aria-label", entry.label + ": " + n + (n === "1" ? " idea" : " ideas"));
+      }
+      entry.button.setAttribute("data-count", n);
+    });
+    var unseen = state.unseen.size;
+    var label = "Mark all seen (" + unseen + " NEW)";
+    if (lgDom.seenAll.textContent !== label) lgDom.seenAll.textContent = label;
+    lgDom.seenAll.hidden = !nw.enabled;
+    lgDom.seenAll.disabled = unseen === 0;
+  }
+
+  function setColorBy(value) {
+    if (value !== "stage" && value !== "confidence") return;
+    storageSet(COLOR_BY_KEY, value);
+    if (value === state.colorBy) return;
+    state.colorBy = value;
+    lg.highlight = null;
+    dom.svg.attr("data-color-by", value);
+    lgDom.box.setAttribute("data-color-by", value);
+    lgDom.radios.forEach(function (r) { r.checked = r.value === value; });
+    buildLegendEntries();
+    applyHighlight();
+  }
+
+  /** Highlight the ideas whose stage or confidence is `value` (null: none); never saved. */
+  function setHighlight(value) {
+    lg.highlight = value;
+    applyHighlight();
+  }
+
+  function isDimmed(id) {
+    return lg.highlight !== null && colourValue(id) !== lg.highlight;
+  }
+
+  /** The dimming, the rows' pressed state and the map's data-highlight; classes only, no redraw. */
+  function applyHighlight() {
+    if (lg.highlight !== null && !lg.entries.has(lg.highlight)) lg.highlight = null;
+    dom.svg.attr("data-highlight", lg.highlight);
+    lg.entries.forEach(function (entry, id) { entry.button.setAttribute("aria-pressed", id === lg.highlight ? "true" : "false"); });
+    dom.nodes.selectAll("g.node").classed("dim", function (d) { return isDimmed(d.data); });
+    dom.links.selectAll("path.link").classed("dim", function (l) { return isDimmed(l.target.data) || isDimmed(l.source.data); });
+  }
+
+  // Tiny pictures of the marks for the legend: [tag, attributes, text?], drawn with createElementNS.
+  var CARD_ICON = ["rect", { class: "ic-card", x: 4, y: 4, width: 26, height: 14, rx: 3 }];
+  var MARK_ICONS = {
+    selected: [["rect", { class: "ic-halo", x: 2, y: 2, width: 30, height: 18, rx: 5 }], CARD_ICON,
+      ["rect", { class: "ic-selected", x: 4, y: 4, width: 26, height: 14, rx: 3 }]],
+    focus: [CARD_ICON, ["rect", { class: "ic-focus", x: 1.5, y: 1.5, width: 31, height: 19, rx: 5 }]],
+    "on-path": [["line", { class: "ic-path-link", x1: 0, y1: 11, x2: 4, y2: 11 }], CARD_ICON,
+      ["rect", { class: "ic-onpath", x: 1.5, y: 1.5, width: 31, height: 19, rx: 5 }]],
+    "new": [["rect", { class: "ic-new", x: 2, y: 4, width: 30, height: 13, rx: 6.5 }],
+      ["text", { class: "ic-new-text", x: 17, y: 10.5, dy: "0.35em", "text-anchor": "middle" }, "NEW"]],
+    review: [CARD_ICON, ["circle", { class: "ic-review", cx: 9, cy: 4, r: 3.5 }]],
+    incomplete: [CARD_ICON, ["circle", { class: "ic-incomplete", cx: 25, cy: 4, r: 4 }]],
+    changed: [["rect", { class: "ic-changed", x: 2, y: 2, width: 30, height: 18, rx: 5 }], CARD_ICON],
+    chosen: [["text", { class: "ic-glyph", x: 17, y: 11, dy: "0.35em", "text-anchor": "middle" }, "✓"]],
+    rejected: [["text", { class: "ic-rejected", x: 17, y: 11, dy: "0.35em", "text-anchor": "middle" }, "Abc"],
+      ["line", { class: "ic-strike", x1: 6, y1: 11, x2: 28, y2: 11 }]],
+    parked: [["rect", { class: "ic-card ic-parked", x: 4, y: 4, width: 26, height: 14, rx: 3 }]],
+    question: [["text", { class: "ic-qmark", x: 17, y: 11, dy: "0.35em", "text-anchor": "middle" }, "?"]],
+    orphan: [["text", { class: "ic-warn", x: 17, y: 11, dy: "0.35em", "text-anchor": "middle" }, "⚠"]],
+    fold: [["circle", { class: "ic-fold", cx: 17, cy: 11, r: 7 }],
+      ["text", { class: "ic-fold-text", x: 17, y: 11, dy: "0.35em", "text-anchor": "middle" }, "−"]],
+    notes: [["text", { class: "ic-notes", x: 17, y: 11, dy: "0.35em", "text-anchor": "middle" }, "notes: 2"]]
+  };
+
+  function markIcon(id) {
+    var ns = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "legend-icon");
+    svg.setAttribute("viewBox", "0 0 34 22");
+    svg.setAttribute("width", "34");
+    svg.setAttribute("height", "22");
+    svg.setAttribute("aria-hidden", "true");
+    (hasOwn.call(MARK_ICONS, id) ? MARK_ICONS[id] : []).forEach(function (part) {
+      var el = svg.appendChild(document.createElementNS(ns, part[0]));
+      Object.keys(part[1]).forEach(function (key) { el.setAttribute(key, part[1][key]); });
+      if (part[2] !== undefined) el.textContent = part[2];
+    });
+    return svg;
+  }
+
+  // -- the help panel --
+
+  function buildHelpButton(header) {
+    lgDom.helpBtn = header.append("button").attr("type", "button").attr("id", "btn-help")
+      .attr("aria-expanded", "false").attr("aria-controls", "help-panel")
+      .attr("title", "Help: what the words, colours and marks mean").attr("aria-label", "Help")
+      .text("?").on("click", function () { toggleHelp(!lg.help, true); })
+      .on("keydown", function (event) {
+        if (event.key === "Escape" && lg.help) toggleHelp(false, true);
+      }).node();
+  }
+
+  function buildHelpPanel(wrap) {
+    var panel = lgDom.help = wrap.append("div").attr("id", "help-panel").attr("role", "region")
+      .attr("aria-label", "Help").attr("tabindex", "-1").attr("hidden", "").node();
+    var head = panel.appendChild(h("div", { class: "help-head" }));
+    head.appendChild(h("span", { class: "help-title" }, "What things mean"));
+    var close = head.appendChild(h("button", { type: "button", id: "help-close", "aria-label": "Close help", title: "Close (Esc)" }));
+    var list = panel.appendChild(h("dl", { id: "help-list" }));
+    Model.HELP.forEach(function (entry) {
+      list.appendChild(h("dt", {}, entry.title));
+      var dd = list.appendChild(h("dd", {}, entry.text));
+      var table = entry.title === "Stage" ? Model.STAGES : entry.title === "Confidence" ? Model.CONFIDENCES : null;
+      if (!table) return;
+      var ul = dd.appendChild(h("ul"));
+      table.forEach(function (row) {
+        var li = ul.appendChild(h("li"));
+        li.appendChild(h("strong", {}, row.label + ": "));
+        li.appendChild(document.createTextNode(row.meaning));
+      });
+    });
+    panel.appendChild(h("p", { class: "help-foot" }, "The legend at the bottom left of the map explains every colour and mark."));
+    close.addEventListener("click", function () { toggleHelp(false, true); });
+    panel.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") toggleHelp(false, true);
+    });
+  }
+
+  /** Show or hide the help panel; with `moveFocus`, opening focuses it and closing puts the focus back on "?". */
+  function toggleHelp(open, moveFocus) {
+    lg.help = open;
+    lgDom.help.hidden = !open;
+    lgDom.helpBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open && rv.open) toggleReviewQueue(false, false); // the two share the map's top right corner
+    if (!moveFocus) return;
+    if (open) lgDom.help.focus();
+    else lgDom.helpBtn.focus();
+  }
+
+  // -- NEW --
+
+  /**
+   * After each list: the ideas to badge (state.unseen). The first visit to this brainstorm (no usable seen
+   * list) records every idea as seen; storage that cannot be written turns the badges off.
+   */
+  function syncSeen() {
+    var slug = state.store.slug;
+    if (typeof slug !== "string" || slug === "") return;
+    var ids = Array.from(state.byId.keys());
+    var key = SEEN_PREFIX + slug;
+    if (nw.key !== key) {
+      nw.key = key;
+      var stored = Model.parseSeen(storageGet(key));
+      if (stored === null) {
+        nw.seen = Model.rememberSeen([], ids, ids);
+        nw.enabled = storageSet(key, JSON.stringify(nw.seen));
+      } else {
+        nw.seen = stored;
+        nw.enabled = true;
+      }
+    }
+    state.unseen = nw.enabled ? new Set(Model.unseenIds(ids, nw.seen, false)) : new Set();
+  }
+
+  /** Record `ids` as seen and take their badges off the map (only those cards change). */
+  function markSeen(ids) {
+    if (!nw.enabled || nw.key === null) return;
+    var known = new Set(nw.seen);
+    var add = ids.filter(function (id) { return typeof id === "string" && !known.has(id); });
+    if (!add.length) return;
+    nw.seen = Model.rememberSeen(nw.seen, add, Array.from(state.byId.keys()).concat(add));
+    storageSet(nw.key, JSON.stringify(nw.seen)); // full storage: still cleared for this page
+    var gone = new Set(add.filter(function (id) { return state.unseen.delete(id); }));
+    if (!gone.size) return;
+    dom.nodes.selectAll("g.node").filter(function (d) { return gone.has(d.data); })
+      .attr("data-new", "false").select("g.body").selectAll("g.new-badge").remove();
+    updateLegendCounts();
+  }
+
+  function markAllSeen() {
+    var hadFocus = document.activeElement === lgDom.seenAll;
+    markSeen(Array.from(state.byId.keys()));
+    if (hadFocus && lgDom.seenAll.disabled) lgDom.toggle.focus(); // a disabled button would drop the focus
+  }
+
+  /** Another tab of this page changed the seen list: follow it (only the cards whose badge changes). */
+  function onSeenStorage(event) {
+    if (!nw.enabled || event.key !== nw.key) return;
+    var stored = Model.parseSeen(event.newValue);
+    if (stored === null) return;
+    nw.seen = stored;
+    var before = state.unseen;
+    syncSeen();
+    var changed = new Set();
+    before.forEach(function (id) { if (!state.unseen.has(id)) changed.add(id); });
+    state.unseen.forEach(function (id) { if (!before.has(id)) changed.add(id); });
+    if (!changed.size) return;
+    dom.nodes.selectAll("g.node").filter(function (d) { return changed.has(d.data); }).each(drawNode);
+    updateLegendCounts();
   }
 
   /* ===== standalone mode (a shared file opened from disk) ===== */
@@ -2386,6 +2778,11 @@
         return { id: ed.id, dirty: isDirty(), saving: !!ed.inflight, conflict: !!ed.conflict, gone: ed.gone };
       },
       get focus() { return fx.focus; },
+      get colorBy() { return state.colorBy; },
+      set colorBy(value) { setColorBy(value); },
+      stages: function () { return Object.fromEntries(state.stages); },
+      unseen: function () { return Array.from(state.unseen); },
+      get highlight() { return lg.highlight; },
       review: function () { return { pending: state.review.pending.slice(), changed: state.review.changed.slice() }; },
       backupKey: function () { return sa.book ? sa.book.ownKey() : null; },
       backupOffers: function () {
@@ -2405,8 +2802,10 @@
       sa.pristine = pristineCopy(); // before anything below changes the page
       state.store = window.IdeamapStore.createMemoryStore(embedded.nodes, embedded.slug);
     }
+    state.colorBy = loadColorBy();
     buildLayout();
     buildEditor();
+    window.addEventListener("storage", onSeenStorage); // another tab marked ideas seen
     fontFamily = window.getComputedStyle(dom.svg.node()).fontFamily || fontFamily;
     setupZoom();
     exposeDebugHandle();

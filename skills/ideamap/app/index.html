@@ -20,17 +20,7 @@
   --on-accent: #ffffff;
   --changed: #f59e0b;
   --warn: #b45309;
-  --topic-bg: #1f2937;
-  --topic-fg: #f9fafb;
-  --open-bg: #f3f4f6;
   --open-border: #a3a9b1;
-  --chosen-bg: #e3f4e8;
-  --chosen-border: #2f9e5b;
-  --chosen-fg: #14532d;
-  --rejected-bg: #f7f7f7;
-  --rejected-border: #cfd3d8;
-  --rejected-fg: #8b9099;
-  --question-fg: #374151;
   --error-bg: #fde8e8;
   --error-fg: #9b1c1c;
   --info-bg: #fef3c7;
@@ -44,6 +34,21 @@
   --incomplete: #b45309;
   --review: #0e7490;
   --review-soft: rgba(14, 116, 144, 0.10);
+  /* card colours by stage and by confidence (contrast-checked: text >= 4.5:1 on its card, border >= 3:1 on --bg) */
+  --muted-on-card: #555b64;
+  --qmark: #1d4ed8; /* the "?" of a question, darker than --accent: >= 4.5:1 on every card colour */
+  --stage-topic-bg: #1f2937; --stage-topic-border: #1f2937; --stage-topic-text: #f9fafb;
+  --stage-not-started-bg: #f3f4f6; --stage-not-started-border: #7c838d; --stage-not-started-text: #1f2328;
+  --stage-in-progress-bg: #dbeafe; --stage-in-progress-border: #2563eb; --stage-in-progress-text: #1e3a8a;
+  --stage-needs-decision-bg: #fef3c7; --stage-needs-decision-border: #b45309; --stage-needs-decision-text: #78350f;
+  --stage-decided-bg: #ccfbf1; --stage-decided-border: #0f766e; --stage-decided-text: #134e4a;
+  --stage-chosen-bg: #dcfce7; --stage-chosen-border: #15803d; --stage-chosen-text: #14532d;
+  --stage-rejected-bg: #f3f3f3; --stage-rejected-border: #868c94; --stage-rejected-text: #5f656e;
+  --stage-parked-bg: #f3eee6; --stage-parked-border: #8a7a63; --stage-parked-text: #4a3f30;
+  --conf-high-bg: #dcfce7; --conf-high-border: #15803d; --conf-high-text: #14532d;
+  --conf-medium-bg: #fef9c3; --conf-medium-border: #a16207; --conf-medium-text: #713f12;
+  --conf-low-bg: #ffe4d6; --conf-low-border: #c2410c; --conf-low-text: #7c2d12;
+  --conf-none-bg: #ffffff; --conf-none-border: #7c838d; --conf-none-text: #1f2328;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -58,17 +63,7 @@
     --on-accent: #0b1730;
     --changed: #fbbf24;
     --warn: #fbbf24;
-    --topic-bg: #e5e7eb;
-    --topic-fg: #111827;
-    --open-bg: #262a30;
     --open-border: #6b7280;
-    --chosen-bg: #173b26;
-    --chosen-border: #3fb871;
-    --chosen-fg: #c6f1d5;
-    --rejected-bg: #202327;
-    --rejected-border: #3a3f46;
-    --rejected-fg: #7d838c;
-    --question-fg: #d1d5db;
     --error-bg: #4a1d1d;
     --error-fg: #fecaca;
     --info-bg: #44351a;
@@ -82,6 +77,20 @@
     --incomplete: #fbbf24;
     --review: #22d3ee;
     --review-soft: rgba(34, 211, 238, 0.14);
+    --muted-on-card: #b3b9c1;
+    --qmark: #60a5fa;
+    --stage-topic-bg: #e5e7eb; --stage-topic-border: #e5e7eb; --stage-topic-text: #111827;
+    --stage-not-started-bg: #262a30; --stage-not-started-border: #6b7280; --stage-not-started-text: #e6e8eb;
+    --stage-in-progress-bg: #172b4d; --stage-in-progress-border: #60a5fa; --stage-in-progress-text: #dbeafe;
+    --stage-needs-decision-bg: #3d2c0c; --stage-needs-decision-border: #f59e0b; --stage-needs-decision-text: #fde68a;
+    --stage-decided-bg: #0f302c; --stage-decided-border: #2dd4bf; --stage-decided-text: #ccfbf1;
+    --stage-chosen-bg: #173b26; --stage-chosen-border: #3fb871; --stage-chosen-text: #c6f1d5;
+    --stage-rejected-bg: #202327; --stage-rejected-border: #666e78; --stage-rejected-text: #a3a9b1;
+    --stage-parked-bg: #2a2620; --stage-parked-border: #9c8b72; --stage-parked-text: #e3d9c8;
+    --conf-high-bg: #173b26; --conf-high-border: #3fb871; --conf-high-text: #c6f1d5;
+    --conf-medium-bg: #3a3410; --conf-medium-border: #eab308; --conf-medium-text: #fef08a;
+    --conf-low-bg: #40200f; --conf-low-border: #f97316; --conf-low-text: #fed7aa;
+    --conf-none-bg: #1d2024; --conf-none-border: #6b7280; --conf-none-text: #e6e8eb;
   }
 }
 * { box-sizing: border-box; }
@@ -148,6 +157,117 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 .review-item[data-reason="changed"] .review-item-reason { color: var(--review); }
 .review-empty { margin: 6px 0 2px; color: var(--muted); }
 .review-empty[hidden] { display: none; }
+/* the help panel: "?" in the header opens it over the map's top right (closing the review queue) */
+#app > header #btn-help { font-weight: 700; }
+#app > header #btn-help[aria-expanded="true"], #app > header #review-count[aria-expanded="true"] { border-color: var(--accent); background: var(--accent-soft); }
+#help-panel {
+  position: absolute; top: 10px; right: 10px; z-index: 3; width: min(380px, calc(100% - 20px));
+  max-height: calc(100% - 20px); overflow: auto; padding: 10px 14px 12px; border-radius: 8px;
+  background: var(--surface); border: 1px solid var(--border); box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
+}
+#help-panel[hidden] { display: none; }
+#help-panel:focus { outline: none; }
+#help-panel:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.help-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.help-title { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+#help-close {
+  width: 26px; height: 26px; padding: 0; cursor: pointer; line-height: 1; color: var(--fg);
+  background: transparent; border: 1px solid transparent; border-radius: 6px;
+}
+#help-close::before { content: "\00d7"; font-size: 18px; }
+#help-close:hover { border-color: var(--border); }
+#help-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#help-list { margin: 0; }
+#help-list dt { font-weight: 700; margin-top: 10px; }
+#help-list dd { margin: 2px 0 0; line-height: 1.45; }
+#help-list ul { margin: 4px 0 0; padding-left: 18px; }
+#help-list li { margin: 2px 0; }
+.help-foot { margin: 12px 0 0; font-size: 12px; color: var(--muted); }
+/* the legend: bottom left of the map; only its own box takes the pointer */
+#legend {
+  position: absolute; left: 10px; bottom: 10px; z-index: 2; width: min(290px, calc(100% - 20px));
+  max-height: calc(100% - 20px); overflow: auto; border-radius: 8px; font-size: 12.5px;
+  background: var(--surface); border: 1px solid var(--border); box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14);
+}
+#legend[data-open="false"] { width: auto; }
+#legend button { font: inherit; color: var(--fg); cursor: pointer; }
+#legend button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#legend-toggle {
+  display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 10px; text-align: left; font-weight: 700;
+  background: transparent; border: 0; border-radius: 8px;
+}
+#legend-toggle::before { content: "\25be"; color: var(--muted); }
+#legend-toggle[aria-expanded="false"]::before { content: "\25b8"; }
+#legend-body { padding: 0 10px 10px; }
+#legend-body[hidden] { display: none; }
+.legend-colorby { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+.legend-label { font-weight: 600; color: var(--muted-on-card); margin-right: 2px; }
+.legend-radio { position: relative; cursor: pointer; }
+.legend-radio input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }
+.legend-radio span { display: inline-block; padding: 3px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+.legend-radio input:checked + span { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.legend-radio input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 1px; }
+.legend-hint { margin: 0 0 4px; font-size: 11.5px; color: var(--muted-on-card); }
+#legend-entries, #legend-marks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.legend-entry {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 4px 6px; text-align: left;
+  background: transparent; border: 1px solid transparent; border-radius: 6px;
+}
+.legend-entry:hover { background: var(--accent-soft); }
+.legend-entry[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.legend-swatch {
+  flex: none; width: 26px; height: 16px; margin-top: 1px; border-radius: 4px; text-align: center;
+  font-size: 11px; font-weight: 700; line-height: 13px; color: var(--card-text);
+  background: var(--card-bg); border: 1.5px solid var(--card-border);
+}
+.legend-swatch[data-stage="needs-decision"] { border-width: 2px; line-height: 12px; }
+.legend-swatch[data-stage="parked"] {
+  border-style: dashed; background: var(--card-bg);
+  background: color-mix(in srgb, var(--card-bg) 55%, var(--surface));
+}
+.legend-swatch[data-stage="rejected"] {
+  background-image: linear-gradient(var(--card-text), var(--card-text));
+  background-size: 64% 1.5px; background-position: center; background-repeat: no-repeat;
+}
+.legend-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.legend-row { display: flex; justify-content: space-between; gap: 8px; }
+.legend-name { font-weight: 600; }
+.legend-count { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--muted-on-card); }
+.legend-meaning { font-size: 11.5px; line-height: 1.3; color: var(--muted-on-card); }
+.legend-marks summary { margin: 8px 0 4px; font-weight: 600; cursor: pointer; }
+.legend-marks summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#legend-marks { gap: 5px; }
+#legend-marks li { display: flex; align-items: flex-start; gap: 8px; }
+.legend-mark-text { display: flex; flex-direction: column; min-width: 0; }
+.legend-mark-symbol { font-weight: 600; }
+#btn-seen-all {
+  margin-top: 8px; height: 26px; padding: 0 10px; font-size: 12px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+}
+#btn-seen-all:hover { border-color: var(--muted); }
+#btn-seen-all:disabled { opacity: 0.5; cursor: default; }
+#btn-seen-all[hidden] { display: none; }
+.legend-icon { flex: none; overflow: visible; font-family: var(--font); }
+.legend-icon .ic-card { fill: var(--stage-not-started-bg); stroke: var(--stage-not-started-border); stroke-width: 1.2; }
+.legend-icon .ic-halo { fill: none; stroke: var(--accent-soft); stroke-width: 4; }
+.legend-icon .ic-selected { fill: none; stroke: var(--accent); stroke-width: 2; }
+.legend-icon .ic-focus { fill: none; stroke: var(--focus); stroke-width: 2; }
+.legend-icon .ic-onpath { fill: none; stroke: var(--focus); stroke-width: 1.5; stroke-dasharray: 3 2; }
+.legend-icon .ic-path-link { stroke: var(--focus); stroke-width: 2.5; }
+.legend-icon .ic-new { fill: var(--accent); }
+.legend-icon .ic-new-text { fill: var(--on-accent); font-size: 8px; font-weight: 700; }
+.legend-icon .ic-review { fill: var(--review); stroke: var(--surface); stroke-width: 1.5; }
+.legend-icon .ic-incomplete { fill: var(--surface); stroke: var(--incomplete); stroke-width: 1.4; stroke-dasharray: 1.4 1.6; }
+.legend-icon .ic-changed { fill: none; stroke: var(--changed); stroke-width: 3; }
+.legend-icon .ic-glyph { fill: var(--stage-chosen-text); font-size: 15px; font-weight: 700; }
+.legend-icon .ic-rejected { fill: var(--stage-rejected-text); font-size: 11px; font-weight: 600; }
+.legend-icon .ic-strike { stroke: var(--stage-rejected-text); stroke-width: 1.3; }
+.legend-icon .ic-parked { fill: var(--stage-parked-bg); fill-opacity: 0.55; stroke: var(--stage-parked-border); stroke-dasharray: 4 2.5; }
+.legend-icon .ic-qmark { fill: var(--qmark); font-size: 15px; font-weight: 700; }
+.legend-icon .ic-warn { fill: var(--warn); font-size: 14px; }
+.legend-icon .ic-fold { fill: var(--surface); stroke: var(--open-border); stroke-width: 1.2; }
+.legend-icon .ic-fold-text { fill: var(--muted); font-size: 11px; }
+.legend-icon .ic-notes { fill: var(--muted); font-size: 7.5px; font-weight: 600; }
 /* standalone mode (a shared file): the unsaved-changes indicator and Save */
 #dirty { font-size: 12px; color: var(--muted); white-space: nowrap; }
 #dirty[data-dirty="true"] { color: var(--warn); font-weight: 600; }
@@ -266,6 +386,27 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #confirm .confirm-buttons { display: flex; justify-content: flex-end; gap: 6px; }
 #editor #confirm-yes { background: var(--danger); border-color: var(--danger); color: var(--danger-fg); font-weight: 600; }
 
+/* card colours: by stage (the default) or by confidence. #map and #legend carry data-color-by, cards and
+   swatches data-stage / data-confidence; these rules only set the --card-* colours the two draw with */
+[data-color-by] {
+  --card-bg: var(--stage-not-started-bg); --card-border: var(--stage-not-started-border);
+  --card-text: var(--stage-not-started-text); --card-muted: var(--muted-on-card);
+}
+[data-color-by="stage"] [data-stage="topic"] { --card-bg: var(--stage-topic-bg); --card-border: var(--stage-topic-border); --card-text: var(--stage-topic-text); --card-muted: var(--stage-topic-text); }
+[data-color-by="stage"] [data-stage="not-started"] { --card-bg: var(--stage-not-started-bg); --card-border: var(--stage-not-started-border); --card-text: var(--stage-not-started-text); }
+[data-color-by="stage"] [data-stage="in-progress"] { --card-bg: var(--stage-in-progress-bg); --card-border: var(--stage-in-progress-border); --card-text: var(--stage-in-progress-text); --card-stroke-w: 1.6; }
+[data-color-by="stage"] [data-stage="needs-decision"] { --card-bg: var(--stage-needs-decision-bg); --card-border: var(--stage-needs-decision-border); --card-text: var(--stage-needs-decision-text); --card-stroke-w: 2; }
+[data-color-by="stage"] [data-stage="decided"] { --card-bg: var(--stage-decided-bg); --card-border: var(--stage-decided-border); --card-text: var(--stage-decided-text); --card-stroke-w: 1.6; }
+[data-color-by="stage"] [data-stage="chosen"] { --card-bg: var(--stage-chosen-bg); --card-border: var(--stage-chosen-border); --card-text: var(--stage-chosen-text); --card-stroke-w: 1.6; }
+[data-color-by="stage"] [data-stage="rejected"] { --card-bg: var(--stage-rejected-bg); --card-border: var(--stage-rejected-border); --card-text: var(--stage-rejected-text); }
+[data-color-by="stage"] [data-stage="parked"] { --card-bg: var(--stage-parked-bg); --card-border: var(--stage-parked-border); --card-text: var(--stage-parked-text); }
+[data-color-by="confidence"] [data-confidence="high"] { --card-bg: var(--conf-high-bg); --card-border: var(--conf-high-border); --card-text: var(--conf-high-text); --card-stroke-w: 1.6; }
+[data-color-by="confidence"] [data-confidence="medium"] { --card-bg: var(--conf-medium-bg); --card-border: var(--conf-medium-border); --card-text: var(--conf-medium-text); --card-stroke-w: 1.6; }
+[data-color-by="confidence"] [data-confidence="low"] { --card-bg: var(--conf-low-bg); --card-border: var(--conf-low-border); --card-text: var(--conf-low-text); --card-stroke-w: 1.6; }
+[data-color-by="confidence"] [data-confidence="none"] { --card-bg: var(--conf-none-bg); --card-border: var(--conf-none-border); --card-text: var(--conf-none-text); }
+/* the topic is never coloured by confidence (it comes after the confidence rules on purpose) */
+[data-color-by="confidence"] [data-kind="topic"] { --card-bg: var(--stage-topic-bg); --card-border: var(--stage-topic-border); --card-text: var(--stage-topic-text); --card-muted: var(--stage-topic-text); --card-stroke-w: 1.2; }
+
 /* the map */
 #map { display: block; width: 100%; height: 100%; font-family: var(--font); cursor: grab; user-select: none; }
 #map:active { cursor: grabbing; }
@@ -275,26 +416,21 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #map .node { cursor: pointer; }
 #map .node:focus { outline: none; }
 #map .node:focus-visible .card { stroke: var(--accent); stroke-width: 2; }
-#map .card { fill: var(--open-bg); stroke: var(--open-border); stroke-width: 1.2; }
-#map .title { fill: var(--fg); }
-#map .summary, #map .notes { fill: var(--muted); }
-#map .strike { stroke: var(--rejected-fg); stroke-width: 1.3; }
+#map .card { fill: var(--card-bg); stroke: var(--card-border); stroke-width: var(--card-stroke-w, 1.2); }
+#map .title, #map .check { fill: var(--card-text); }
+#map .summary, #map .notes { fill: var(--card-muted); }
+#map .strike { stroke: var(--stage-rejected-text); stroke-width: 1.3; }
 #map .warn { fill: var(--warn); }
-
-#map .node[data-kind="topic"] .card { fill: var(--topic-bg); stroke: var(--topic-bg); }
-#map .node[data-kind="topic"] .title { fill: var(--topic-fg); }
-#map .node[data-kind="topic"] .summary, #map .node[data-kind="topic"] .notes { fill: var(--topic-fg); opacity: 0.75; }
-#map .node[data-kind="question"] .card { fill: transparent; stroke: none; }
-#map .node[data-kind="question"] .title { fill: var(--question-fg); }
-#map .node[data-kind="question"] .qmark { fill: var(--accent); }
-#map .node[data-kind="question"]:hover .card { fill: var(--accent-soft); }
-#map .node[data-status="chosen"] .card { fill: var(--chosen-bg); stroke: var(--chosen-border); stroke-width: 1.6; }
-#map .node[data-status="chosen"] .title { fill: var(--chosen-fg); }
-#map .node[data-status="rejected"] .card { fill: var(--rejected-bg); stroke: var(--rejected-border); }
-#map .node[data-status="rejected"] .title { fill: var(--rejected-fg); }
-#map .node[data-status="parked"] .body { opacity: 0.55; } /* the change glow stays at full strength */
+#map .qmark { fill: var(--qmark); }
+#map .node[data-kind="topic"] .qmark { fill: var(--card-text); }
+/* by confidence a question stays a plain label, its title in the confidence's text colour */
+#map[data-color-by="confidence"] .node[data-kind="question"] .card { fill: transparent; stroke: none; }
+#map[data-color-by="confidence"] .node[data-kind="question"]:hover .card { fill: var(--accent-soft); }
+/* what shows without colour: rejected is struck through and grey, parked is faded with a dashed border */
+#map .node[data-status="rejected"] .title { fill: var(--stage-rejected-text); }
+#map .node[data-status="parked"] .card { fill-opacity: 0.55; stroke-dasharray: 5 3; }
 #map .node[data-orphan="true"] .card { stroke: var(--warn); stroke-dasharray: 5 3; stroke-width: 1.5; }
-#map .node[data-kind="question"][data-orphan="true"] .card { stroke: var(--warn); }
+#map[data-color-by="confidence"] .node[data-kind="question"][data-orphan="true"] .card { stroke: var(--warn); }
 #map .node:hover .card { stroke-width: 2; }
 #map .node.selected .card { stroke: var(--accent); stroke-width: 2.5; stroke-dasharray: none; }
 #map .node.selected .halo-select { opacity: 1; }
@@ -313,6 +449,14 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 /* an idea new or changed since the user last reviewed it: a small dot on the card's top edge */
 #map .review-dot { fill: var(--review); stroke: var(--surface); stroke-width: 1.5; }
 
+/* an idea added since the user last looked and not opened yet: a "NEW" pill on the card's top edge */
+#map .new-badge rect { fill: var(--accent); stroke: var(--surface); stroke-width: 1.5; }
+#map .new-badge text { fill: var(--on-accent); font-size: 8.5px; font-weight: 700; letter-spacing: 0.04em; }
+
+/* the legend's highlight: the other ideas and their links fade back */
+#map .node.dim:not(.selected) { opacity: 0.25; }
+#map .link.dim { opacity: 0.12; }
+
 /* external change: a glow that fades out over the 2 s the "changed" class is set */
 #map .halo { fill: none; stroke: var(--changed); stroke-width: 4; opacity: 0; }
 #map .node.changed .halo { animation: ideamap-flash 2s ease-out forwards; }
@@ -329,14 +473,11 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #map .peek-layer { pointer-events: none; }
 /* zoomed in, the peek stops growing and covers only part of its card: the card's own text would show around it */
 #map .node.selected .body > text:not(.hidden-count), #map .node.selected .body > .strike { visibility: hidden; }
-#map .peek-card { fill: var(--surface); stroke: var(--accent); stroke-width: 1.5; }
+#map .peek-card { fill: var(--card-bg); stroke: var(--accent); stroke-width: 1.5; }
 #map .peek-shadow { fill: #000; opacity: 0.18; }
-#map .peek-title { fill: var(--fg); }
-#map .peek-summary { fill: var(--fg); opacity: 0.82; }
-#map .peek .qmark { fill: var(--accent); }
-#map .peek[data-status="chosen"] .peek-card { fill: var(--chosen-bg); }
-#map .peek[data-status="chosen"] .peek-title { fill: var(--chosen-fg); }
-#map .peek[data-status="rejected"] .peek-title { fill: var(--rejected-fg); text-decoration: line-through; }
+#map .peek-title { fill: var(--card-text); }
+#map .peek-summary { fill: var(--card-muted); }
+#map .peek[data-status="rejected"] .peek-title { fill: var(--stage-rejected-text); text-decoration: line-through; }
 #app > header button:disabled { opacity: 0.45; cursor: default; }
 
 @media (prefers-reduced-motion: reduce) {

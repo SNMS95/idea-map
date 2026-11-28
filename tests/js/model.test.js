@@ -885,3 +885,231 @@ test("peekLayout: readable when zoomed out, capped when zoomed in, at most a sha
     assert.ok(q.width * k * q.scale <= 320 * 1.3 + 1e-9 && q.width * k * q.scale >= 320 - 1e-9, String(k));
   }
 });
+
+/* -- v3: stage and confidence colours, the legend's tables, NEW, card geometry -- */
+
+const WORKLOG_CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "fixtures", "worklog_cases.json"), "utf8"));
+
+test("exports the v3 colour, legend and NEW helpers", () => {
+  for (const name of ["workLogOf", "stageOf", "confidenceOf", "unseenIds", "parseSeen", "rememberSeen"]) {
+    assert.equal(typeof M[name], "function", name);
+  }
+  assert.equal(M.SEEN_CAP, 2000);
+});
+
+test("workLogOf agrees with the shared Work log cases (the same file Python's split_work_log passes)", () => {
+  assert.ok(WORKLOG_CASES.length >= 20);
+  for (const c of WORKLOG_CASES) {
+    assert.equal(M.workLogOf(c.details), c.body || "", c.name);
+  }
+  for (const odd of [undefined, null, 42, {}, []]) assert.equal(M.workLogOf(odd), "");
+});
+
+function withLog(node, heading = "Work log") {
+  return Object.assign({}, node, { details: "### Hypothesis\nH.\n\n### " + heading + "\nTried: x.\n" });
+}
+
+test("stageOf: options, questions and the topic, as the spec defines them", () => {
+  const nodes = [
+    rootNode(),
+    opt("fresh", "root"),
+    withLog(opt("busy", "root")),
+    withLog(opt("legacy", "root"), "State of play"),
+    withLog(opt("legacy-caps", "root"), "STATE OF PLAY  "),
+    Object.assign(opt("blank-log", "root"), { details: "### Work log\n   \n" }),
+    Object.assign(opt("fenced-log", "root"), { details: "```\n### Work log\nfake\n```\n" }),
+    opt("won", "root", "chosen"),
+    withLog(opt("lost", "root", "rejected")),
+    withLog(opt("later", "root", "parked")),
+    q("pending"), opt("p1", "pending"), opt("p2", "pending", "rejected"),
+    q("by-child"), opt("c1", "by-child", "chosen"), opt("c2", "by-child"),
+    q("by-self", "root", { status: "chosen" }),
+    q("empty-q"),
+    withLog(q("empty-q-log")),
+    q("dropped-q", "root", { status: "rejected" }), opt("d1", "dropped-q", "chosen"),
+    q("parked-q", "root", { status: "parked" }), opt("pq1", "parked-q"),
+    q("only-sub", "root"), q("sub", "only-sub"),
+    mk("plain", "root", "2026-01-01T00:00:00", { status: "open" }), // no kind: an option-like idea
+    mk("odd-status", "root", "2026-01-01T00:00:00", { kind: "option", status: "maybe" }),
+  ];
+  const tree = M.buildTree(nodes);
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const expect = {
+    root: "topic", fresh: "not-started", busy: "in-progress", legacy: "in-progress", "legacy-caps": "in-progress",
+    "blank-log": "not-started", "fenced-log": "not-started", won: "chosen", lost: "rejected", later: "parked",
+    pending: "needs-decision", p1: "not-started", p2: "rejected", "by-child": "decided", c1: "chosen",
+    "by-self": "decided", "empty-q": "not-started", "empty-q-log": "not-started", "dropped-q": "rejected",
+    "parked-q": "parked", "only-sub": "needs-decision", sub: "not-started", plain: "not-started", "odd-status": "not-started",
+  };
+  for (const [id, stage] of Object.entries(expect)) {
+    assert.equal(M.stageOf(byId.get(id), tree, nodes), stage, id);
+  }
+  // the root is the topic even when its file says another kind
+  const oddRoot = mk("root", "", "2026-01-01T00:00:00", { kind: "question" });
+  assert.equal(M.stageOf(oddRoot, M.buildTree([oddRoot]), [oddRoot]), "topic");
+  assert.equal(M.stageOf(mk("t", "root", "2026-01-01T00:00:00", { kind: "topic" }), tree, nodes), "topic");
+  // every answer is a STAGES id
+  const ids = new Set(M.STAGES.map((s) => s.id));
+  nodes.forEach((n) => assert.ok(ids.has(M.stageOf(n, tree, nodes)), n.id));
+});
+
+test("stageOf agrees with pendingDecisions on what needs a decision", () => {
+  const nodes = [
+    rootNode(), q("q1"), opt("a", "q1"), q("q2"), opt("b", "q2", "chosen"), q("q3"), q("q4", "a"), opt("e", "q4", "parked"),
+  ];
+  const tree = M.buildTree(nodes);
+  const needs = nodes.filter((n) => M.stageOf(n, tree, nodes) === "needs-decision").map((n) => n.id);
+  assert.deepEqual(needs.sort(), M.pendingDecisions(tree, nodes).slice().sort());
+});
+
+test("stageOf survives cycles, orphans, ids like constructor and odd input", () => {
+  const nodes = [
+    rootNode(),
+    q("constructor"), opt("__proto__", "constructor"), q("toString"), opt("hasOwnProperty", "toString", "chosen"),
+    q("valueOf"),
+    opt("lost-parent", "nowhere"), // an orphan
+    q("cyc-a", "cyc-b"), opt("cyc-b", "cyc-a"), // a cycle: one of them is put under the root
+  ];
+  const tree = M.buildTree(nodes);
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  assert.equal(M.stageOf(byId.get("constructor"), tree, nodes), "needs-decision");
+  assert.equal(M.stageOf(byId.get("__proto__"), tree, nodes), "not-started");
+  assert.equal(M.stageOf(byId.get("toString"), tree, nodes), "decided");
+  assert.equal(M.stageOf(byId.get("valueOf"), tree, nodes), "not-started");
+  assert.equal(M.stageOf(byId.get("lost-parent"), tree, nodes), "not-started");
+  assert.equal(M.stageOf(byId.get("cyc-a"), tree, nodes), "needs-decision");
+  assert.equal(M.stageOf(byId.get("cyc-b"), tree, nodes), "not-started");
+  // a hand-made tree with a loop and a child the nodes do not have
+  const loopy = { root: "root", children: { root: ["qa"], qa: ["x", "ghost"], x: ["qa"] } };
+  const loopNodes = [rootNode(), q("qa"), opt("x", "qa")];
+  assert.equal(M.stageOf(loopNodes[1], loopy, loopNodes), "needs-decision");
+  const onlyGhosts = { root: "root", children: { root: ["qa"], qa: ["ghost"] } };
+  assert.equal(M.stageOf(q("qa"), onlyGhosts, [rootNode(), q("qa")]), "not-started");
+  // inherited members are not fields, children or nodes
+  const sneaky = Object.create({ kind: "topic", status: "chosen" });
+  assert.equal(M.stageOf({ id: "x", fields: sneaky }, tree, nodes), "not-started");
+  for (const [n, t, ns] of [[null, tree, nodes], [undefined, null, null], [{}, undefined, undefined], [{ id: "x" }, {}, []],
+    [q("zz"), null, null], [q("zz"), tree, null], [opt("zz", "root", "chosen"), null, undefined]]) {
+    assert.ok(M.STAGES.some((s) => s.id === M.stageOf(n, t, ns)));
+  }
+  assert.equal(M.stageOf(opt("zz", "root", "chosen"), null, undefined), "chosen");
+});
+
+test("confidenceOf: only high, medium and low; trimmed, any case; anything else is none", () => {
+  const c = (v) => M.confidenceOf({ id: "x", fields: { confidence: v } });
+  assert.equal(c("high"), "high");
+  assert.equal(c("medium"), "medium");
+  assert.equal(c("low"), "low");
+  assert.equal(c("  High \t"), "high");
+  assert.equal(c("MEDIUM"), "medium");
+  for (const bad of ["", "very high", "hi", "med", "none", "0.9", "constructor", "__proto__", "l ow", "high x", 3, null, undefined, {}, ["high"]]) {
+    assert.equal(c(bad), "none", String(bad));
+  }
+  assert.equal(M.confidenceOf(null), "none");
+  assert.equal(M.confidenceOf({ id: "x" }), "none");
+  assert.equal(M.confidenceOf({ id: "x", fields: Object.create({ confidence: "high" }) }), "none");
+  assert.deepEqual(M.CONFIDENCES.map((x) => x.id), ["high", "medium", "low", "none"]);
+});
+
+test("unseenIds: nothing on a first visit, then only ids not seen yet; deleted ids are ignored", () => {
+  assert.deepEqual(M.unseenIds(["root", "a", "b"], [], true), []);
+  assert.deepEqual(M.unseenIds(["root", "a", "b"], null, true), []);
+  assert.deepEqual(M.unseenIds(["root", "a", "b", "c"], ["root", "a", "gone"], false), ["b", "c"]);
+  assert.deepEqual(M.unseenIds(["root", "a"], new Set(["root", "a"]), false), []);
+  assert.deepEqual(M.unseenIds(["a", "a", "constructor", "__proto__"], ["toString"], false), ["a", "constructor", "__proto__"]);
+  assert.deepEqual(M.unseenIds([], ["a"], false), []);
+  assert.deepEqual(M.unseenIds(null, null, false), []);
+  assert.deepEqual(M.unseenIds(["a", 3, null, "b"], ["b"], false), ["a"]);
+});
+
+test("parseSeen reads only a JSON array of strings; anything else is null (treated as a first visit)", () => {
+  assert.deepEqual(M.parseSeen('["root","a"]'), ["root", "a"]);
+  assert.deepEqual(M.parseSeen("[]"), []);
+  assert.deepEqual(M.parseSeen('["a", 3, null, "b", {"x":1}]'), ["a", "b"]); // stray entries dropped
+  for (const bad of [null, undefined, "", "nope", "{}", '{"0":"a"}', '"a"', "42", "null", "[", 7]) {
+    assert.equal(M.parseSeen(bad), null, String(bad));
+  }
+  const many = JSON.stringify(Array.from({ length: 5000 }, (_, i) => "id-" + i));
+  assert.equal(M.parseSeen(many).length, M.SEEN_CAP); // capped on the way in too
+});
+
+test("rememberSeen: adds ids once, keeps the newest, drops gone ids first when over the cap", () => {
+  assert.deepEqual(M.rememberSeen(["a", "b"], ["c", "a"], ["a", "b", "c"], 10), ["a", "b", "c"]);
+  assert.deepEqual(M.rememberSeen([], ["root"], ["root"]), ["root"]);
+  // over the cap: ids no longer on the map go first, then the oldest
+  assert.deepEqual(M.rememberSeen(["gone1", "a", "gone2", "b"], ["c"], ["a", "b", "c"], 3), ["a", "b", "c"]);
+  assert.deepEqual(M.rememberSeen(["a", "b", "c"], ["d"], ["a", "b", "c", "d"], 3), ["b", "c", "d"]);
+  const big = Array.from({ length: 3000 }, (_, i) => "id-" + i);
+  const kept = M.rememberSeen(big, ["new"], big.concat(["new"]));
+  assert.equal(kept.length, M.SEEN_CAP);
+  assert.equal(kept[kept.length - 1], "new");
+  assert.deepEqual(M.rememberSeen(null, ["a", 5, "a"], null, 10), ["a"]);
+});
+
+test("STAGES, CONFIDENCES and MARKS: one table each, unique ids, a label and a plain meaning", () => {
+  assert.deepEqual(M.STAGES.map((s) => s.id),
+    ["topic", "not-started", "in-progress", "needs-decision", "decided", "chosen", "rejected", "parked"]);
+  const marks = M.MARKS.map((m) => m.id);
+  for (const needed of ["selected", "focus", "on-path", "incomplete", "review", "new", "changed", "chosen", "rejected",
+    "parked", "question", "orphan", "fold", "notes"]) {
+    assert.ok(marks.includes(needed), needed);
+  }
+  for (const [name, table, key] of [["STAGES", M.STAGES, "label"], ["CONFIDENCES", M.CONFIDENCES, "label"], ["MARKS", M.MARKS, "symbol"]]) {
+    assert.ok(Array.isArray(table) && Object.isFrozen(table), name);
+    assert.equal(new Set(table.map((e) => e.id)).size, table.length, name + " ids are unique");
+    for (const e of table) {
+      assert.ok(Object.isFrozen(e), name + " " + e.id);
+      assert.match(e.id, /^[a-z]+(-[a-z]+)*$/, name);
+      assert.ok(typeof e[key] === "string" && e[key].length >= 1 && e[key].length <= 40, name + " " + e.id + " " + key);
+      assert.ok(typeof e.meaning === "string" && e.meaning.length >= 12 && e.meaning.length <= 140, name + " " + e.id + " meaning");
+      assert.match(e.meaning, /^[A-Z].*[.]$/, name + " " + e.id + ": a sentence");
+    }
+  }
+});
+
+test("HELP: plain-language entries for every term the app shows, consistent with the skill", () => {
+  const byTitle = new Map(M.HELP.map((e) => [e.title, e.text]));
+  for (const title of ["Focus", "Work log", "History", "Stage", "Confidence", "NEW", "Review", "Proposed options"]) {
+    assert.ok(byTitle.has(title), title);
+    const text = byTitle.get(title);
+    const sentences = text.split(/(?<=[.!?])\s+/).filter(Boolean);
+    assert.ok(sentences.length >= 1 && sentences.length <= 3, title + ": 1-3 sentences");
+    assert.ok(text.length <= 320, title);
+  }
+  assert.match(byTitle.get("Focus"), /working on now/);
+  assert.match(byTitle.get("Focus"), /saved on your computer, not in the project/);
+  assert.match(byTitle.get("Work log"), /fresh chat/);
+  assert.match(byTitle.get("History"), /not (in|shared in) the exported page/);
+  assert.match(byTitle.get("Confidence"), /only you/i);
+  assert.match(byTitle.get("Confidence"), /Claude never sets it/);
+  assert.match(byTitle.get("Proposed options"), /Added to map:/);
+  assert.match(byTitle.get("NEW"), /not opened it yet/);
+  assert.equal(new Set(M.HELP.map((e) => e.title)).size, M.HELP.length);
+  assert.ok(Object.isFrozen(M.HELP));
+});
+
+test("card geometry: the constants ui.js draws with keep their spec values and their relations", () => {
+  // the design spec's numbers (docs/superpowers/specs/2026-11-28-ideamap-v3-design.md, "Card sizes")
+  assert.equal(M.CARD_TITLES.h, 44);
+  assert.equal(M.CARD_SUMMARY.h, 72);
+  assert.equal(M.NODE_SIZE[0], 82);
+  assert.equal(M.MIN_GAP, 10);
+  assert.equal(M.TITLE_LINES, 2);
+  assert.equal(M.PEEK.maxK, 1.3);
+  assert.equal(M.PEEK.maxShare, 0.6);
+  // the relations the drawing relies on, whatever the numbers become
+  assert.ok(M.CARD_TITLES.h < M.CARD_SUMMARY.h, "titles-level cards are shorter");
+  assert.ok(M.CARD_SUMMARY.h + M.MIN_GAP <= M.NODE_SIZE[0], "the tallest card leaves a gap between siblings");
+  assert.ok(M.TITLE_LINES >= 2, "titles wrap to two lines");
+  assert.equal(M.CARD_TITLES.summaryRows, 0);
+  assert.ok(M.CARD_SUMMARY.summaryRows >= 1);
+  assert.ok(M.CARD_TITLES.h >= M.TITLE_LINES * M.TITLE_STEP + 8, "two title lines fit the small card");
+  assert.ok(M.CARD_SUMMARY.h >= M.TITLE_LINES * M.TITLE_STEP + M.ROWS_GAP + M.CARD_SUMMARY.summaryRows * M.SUMMARY_STEP + 8,
+    "titles and summary fit the tall card");
+  assert.ok(M.NODE_SIZE[1] > M.CARD_W + 20, "depth step wider than a card plus its fold toggle");
+  assert.ok(M.PEEK.minK >= 0.5 && M.PEEK.minK <= 1 && M.PEEK.maxK >= 1 && M.PEEK.maxK <= 1.5, "peek size between 100% and 150%");
+  assert.ok(M.PEEK.maxShare > 0.2 && M.PEEK.maxShare <= 0.8, "peek takes a sane share of the map");
+  assert.ok(M.PEEK.minWidth > 0 && M.PEEK.minWidth <= M.PEEK.width && M.PEEK.width >= M.CARD_W);
+  assert.ok(M.PEEK.titleLines >= M.TITLE_LINES && M.PEEK.summaryLines >= M.CARD_SUMMARY.summaryRows);
+  for (const o of [M.NODE_SIZE, M.CARD_TITLES, M.CARD_SUMMARY, M.PEEK]) assert.ok(Object.isFrozen(o));
+});
