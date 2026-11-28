@@ -1889,6 +1889,27 @@ class V3TextTests(unittest.TestCase):
             if "State of play" in line:
                 self.assertRegex(line, r"(?i)older map|read as the Work log", line)
 
+    def test_the_readme_describes_the_editor_boxes_and_the_history_list(self):
+        """v3 Task 5: the summary grows, the details show labelled boxes with an always-present Work log, History is
+        listed read-only in the editor (server mode only). The sentences name what ui.js builds."""
+        for sentence in (
+            "The summary box grows with its text (Enter saves; it stays one line in the file).",
+            "The details show one labelled box per section, with a short hint under the template sections, and always "
+            "a **Work log** box: type into it and the idea gets a `### Work log` section at the end.",
+            "**Edit as one Markdown text** shows the details as one text instead.",
+        ):
+            self.assertIn(sentence, self.readme)
+        self.assertIn(
+            "The editor lists an idea's History read-only, newest first, under its boxes (**History (n)**, when the app "
+            "runs from `serve`).",
+            self.history_paragraph(),
+        )
+        ui = (REPO / "skills" / "ideamap" / "app" / "ui.js").read_text(encoding="utf-8")
+        for label in ('"Edit as one Markdown text"', "buildBox(Model.WORK_LOG", '"History ("'):
+            self.assertIn(label, ui)
+        model = (REPO / "skills" / "ideamap" / "app" / "model.js").read_text(encoding="utf-8")
+        self.assertIn('var WORK_LOG = "Work log";', model)
+
     def test_the_readme_says_what_the_new_text_rules_have_not_been_checked_with(self):
         not_verified = self.branches[self.branches.index("Not verified yet"):]
         self.assertIn(

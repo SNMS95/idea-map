@@ -12,10 +12,14 @@
  *   remove(id)           -> string[] (the deleted ids: the node and its descendants)
  *   isDirty()            -> whether there are changes not saved anywhere yet (sync; always false
  *                        for the server store, which writes every change to disk)
- * The server store also has (the memory store has neither: their absence hides the focus controls):
+ * The server store also has (the memory store has none of them: their absence hides the focus controls
+ * and History):
  *   list()               -> also {focus: id|null, project: path|null} (null from an older server)
  *   setFocus(id)         -> id     PUT /api/focus: the idea Claude should work on next
  *   clearFocus()         -> null   DELETE /api/focus
+ *   history(id)          -> {entries: [{time, commit, text}] newest first, total}   GET /api/history/<id>:
+ *                        the idea's read-only History (an older server has no such route: it rejects
+ *                        with 404 "not found", and the editor then hides History)
  *
  * Other failures reject with an Error whose `status` is the HTTP status (0 for network errors
  * and timeouts) and whose message is the server's `error` text when it sent one. The memory
@@ -35,6 +39,7 @@
 
   var NODES_PATH = "/api/nodes";
   var FOCUS_PATH = "/api/focus";
+  var HISTORY_PATH = "/api/history/";
   var FOCUS_ID_RE = /^[a-z0-9-]{1,64}$/;
   var TIMEOUT_MS = 10000; // a hung request must not stall polling forever
 
@@ -129,6 +134,20 @@
         var data = await request("DELETE", prefix + FOCUS_PATH);
         if (!data || data.focus !== null) throw requestError(0, "unexpected answer from the server");
         return null;
+      },
+
+      history: async function (id) {
+        if (typeof id !== "string" || !FOCUS_ID_RE.test(id)) throw requestError(400, "invalid id");
+        var data = await request("GET", prefix + HISTORY_PATH + encodeURIComponent(id));
+        if (!data || !Array.isArray(data.entries)) throw requestError(0, "unexpected answer from the server");
+        var entries = [];
+        data.entries.forEach(function (e) { // only text, and only the three documented keys, reach the page
+          if (!e || typeof e !== "object" || typeof e.time !== "string" || typeof e.text !== "string") return;
+          entries.push({ time: e.time, commit: typeof e.commit === "string" ? e.commit : "", text: e.text });
+        });
+        var total = typeof data.total === "number" && isFinite(data.total) && data.total >= entries.length
+          ? data.total : entries.length;
+        return { entries: entries, total: total };
       }
     };
     return store;

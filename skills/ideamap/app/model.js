@@ -11,7 +11,8 @@
  * ui.js's layout math. workLogOf mirrors card.py's split_work_log (both are held to
  * tests/fixtures/worklog_cases.json); stageOf, confidenceOf and the STAGES / CONFIDENCES / MARKS / HELP
  * tables are what the map's colours, its legend and its help panel show; unseenIds / parseSeen /
- * rememberSeen are the NEW badge's bookkeeping.
+ * rememberSeen are the NEW badge's bookkeeping. splitDetails / joinDetails (byte-exact: join(split(x)) === x),
+ * trimParts, workLogIndex, appendWorkLog and sectionHint are what the editor's section boxes are built on.
  *
  * Works as a plain <script src="model.js"> (window.IdeamapModel) and under Node
  * (module.exports). A node is {id, fields: {...}, details, notes, mtime?}.
@@ -549,6 +550,134 @@
     return "";
   }
 
+  /* -- the editor's section boxes: details cut into a preamble and "### " sections, and put back byte for byte -- */
+
+  var WORK_LOG = "Work log";
+  var LINE_RE = /[^\r\n]*(?:\r\n|\n|\r)?/y; // one line with its own ending (\r\n, \n or a lone \r, as sectionsOf)
+  var ENDS_LINE_RE = /(?:\r\n|\n|\r)$/;
+
+  /**
+   * `details` cut at its "### " headings -> {preamble, sections: [{heading, raw, body}]}, so that
+   * joinDetails(splitDetails(x)) === x for every string x. A heading is a line that starts with exactly "### "
+   * outside a fenced block (the rule sectionsOf uses); `raw` is that whole line with its own line ending,
+   * `heading` its text after "### " (ASCII-stripped, for the label), `body` everything up to the next heading.
+   * Text before the first heading is the preamble. Duplicate and unknown headings are sections like any other.
+   */
+  function splitDetails(details) {
+    var text = typeof details === "string" ? details : "";
+    var parts = { preamble: "", sections: [] };
+    var current = null;
+    var fenced = false;
+    var at = 0;
+    while (at < text.length) {
+      LINE_RE.lastIndex = at;
+      var line = LINE_RE.exec(text)[0];
+      at += line.length;
+      var content = line.replace(ENDS_LINE_RE, "");
+      if (content.replace(/^[ \t\n\r\f\v]+/, "").indexOf(FENCE) === 0) {
+        fenced = !fenced;
+      } else if (!fenced && content.indexOf("### ") === 0) {
+        current = { heading: asciiStrip(content.slice(4)), raw: line, body: "" };
+        parts.sections.push(current);
+        continue;
+      }
+      if (current) current.body += line;
+      else parts.preamble += line;
+    }
+    return parts;
+  }
+
+  /**
+   * The details text of `parts` (as splitDetails returns them, possibly with edited preamble/bodies): the
+   * preamble, then each section's `raw` heading line (or "### <heading>" for a section without one) and body.
+   * What splitDetails cut comes back unchanged; an edited part never fuses with a heading: a line ending is
+   * added before a heading that would not start a line, and after a heading line that has none when a body follows.
+   */
+  function joinDetails(parts) {
+    var preamble = parts && typeof parts.preamble === "string" ? parts.preamble : "";
+    var sections = parts && Array.isArray(parts.sections) ? parts.sections : [];
+    var out = preamble;
+    sections.forEach(function (s) {
+      var raw = s && typeof s.raw === "string" ? s.raw : "### " + (s && typeof s.heading === "string" ? s.heading : "") + "\n";
+      var body = s && typeof s.body === "string" ? s.body : "";
+      if (out !== "" && !ENDS_LINE_RE.test(out)) out += "\n";
+      out += raw;
+      if (body !== "" && !ENDS_LINE_RE.test(raw)) out += "\n";
+      out += body;
+    });
+    return out;
+  }
+
+  /**
+   * A section body as a box shows it -> {lead, text, trail} with lead + text + trail === body: `lead` is the
+   * whole blank lines it starts with, `trail` the blanks and line endings it ends with, `text` what is between.
+   */
+  function trimParts(body) {
+    var value = typeof body === "string" ? body : "";
+    var lead = /^(?:[ \t]*(?:\r\n|\n|\r))*/.exec(value)[0];
+    var end = value.length;
+    while (end > lead.length && " \t\r\n".indexOf(value.charAt(end - 1)) >= 0) end--; // a loop: no regex backtracking on 1 MB
+    return { lead: lead, text: value.slice(lead.length, end), trail: value.slice(end) };
+  }
+
+  /**
+   * Which of `sections` (splitDetails's) the Work log box shows: the first non-blank "Work log" or (its old
+   * name) "State of play" section, as workLogOf reads it; else the first such section; else -1.
+   */
+  function workLogIndex(sections) {
+    var first = -1;
+    var list = Array.isArray(sections) ? sections : [];
+    for (var i = 0; i < list.length; i++) {
+      if (!list[i] || typeof list[i].heading !== "string" || !WORK_LOG_KEYS.has(headingKey(list[i].heading))) continue;
+      if (asciiStrip(String(list[i].body)) !== "") return i;
+      if (first < 0) first = i;
+    }
+    return first;
+  }
+
+  /**
+   * `details` with a new "### Work log" section holding `text` at its end, for an idea that has none yet and
+   * whose (new) Work log box the user typed into; `details` unchanged when `text` is blank (an untouched box).
+   */
+  function appendWorkLog(details, text) {
+    var base = typeof details === "string" ? details : "";
+    var body = typeof text === "string" ? text : "";
+    if (asciiStrip(body) === "") return base;
+    var gap = "";
+    if (base !== "" && !endsWithBlankLine(base)) gap = ENDS_LINE_RE.test(base) ? "\n" : "\n\n";
+    return base + gap + "### " + WORK_LOG + "\n" + body;
+  }
+
+  /** Whether `text` ends with a blank line: a line ending, blanks, then a line ending. */
+  function endsWithBlankLine(text) {
+    var end = text.length;
+    if (!ENDS_LINE_RE.test(text)) return false;
+    end -= text.slice(-2) === "\r\n" ? 2 : 1;
+    while (end > 0 && (text.charAt(end - 1) === " " || text.charAt(end - 1) === "\t")) end--;
+    return end > 0 && (text.charAt(end - 1) === "\n" || text.charAt(end - 1) === "\r");
+  }
+
+  var WORK_LOG_HINT = "A short summary of what was tried, learned and what is next. Claude keeps it current.";
+  // The hint under a section box, by heading (as the skill's templates describe each section).
+  var SECTION_HINTS = freeze({
+    "problem": "What is being decided and why.",
+    "constraints": "The limits any answer must respect.",
+    "solved when": "How you will know it is solved.",
+    "hypothesis": "What you expect to be true if this works.",
+    "for / against": "The main reason for and the main reason against.",
+    "cheapest test": "The smallest check that would tell.",
+    "decision needed": "The choice to make, as one question.",
+    "criteria": "What decides the choice.",
+    "recommendation": "The current lean and why, or none yet."
+  });
+
+  /** The plain-language hint for a section box headed `heading` ("" for an unknown heading). */
+  function sectionHint(heading) {
+    var key = headingKey(typeof heading === "string" ? heading : "");
+    if (WORK_LOG_KEYS.has(key)) return WORK_LOG_HINT;
+    return hasOwn.call(SECTION_HINTS, key) ? SECTION_HINTS[key] : "";
+  }
+
   // One source for the legend, the help panel and the CSS tokens (tests/test_app_files.py reads the ids).
   var STAGES = freeze([
     { id: "topic", label: "Topic", meaning: "The problem the whole map is about (the root idea)." },
@@ -593,7 +722,8 @@
     { title: "Work log", text: "A short summary of what was tried, what was learned and what is next for an idea. " +
       "Claude keeps it current, and it is what lets a fresh chat pick up where you left off." },
     { title: "History", text: "A dated list of what was done on an idea, with the git commit when the project is a git repository. " +
-      "Claude writes it with its log command; it is not shared in the exported page." },
+      "Claude's log command writes it; it is shown under the idea's editor (History) when the app runs from a server, " +
+      "and it is not shared in the exported page." },
     { title: "Stage", text: "Where an idea stands, worked out from its status, its Work log and, for a question, its options. " +
       "Colour by Stage shows it; the legend lists the stages." },
     { title: "Confidence", text: "How sure you are of an idea: high, medium or low. Only you set it, in the editor; Claude never sets it. " +
@@ -858,6 +988,14 @@
     CARD_SUMMARY: CARD_SUMMARY,
     PEEK: PEEK,
     workLogOf: workLogOf,
+    WORK_LOG: WORK_LOG,
+    splitDetails: splitDetails,
+    joinDetails: joinDetails,
+    trimParts: trimParts,
+    workLogIndex: workLogIndex,
+    appendWorkLog: appendWorkLog,
+    SECTION_HINTS: SECTION_HINTS,
+    sectionHint: sectionHint,
     stageOf: stageOf,
     confidenceOf: confidenceOf,
     STAGES: STAGES,

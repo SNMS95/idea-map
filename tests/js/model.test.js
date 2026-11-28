@@ -1080,6 +1080,9 @@ test("HELP: plain-language entries for every term the app shows, consistent with
   assert.match(byTitle.get("Focus"), /saved on your computer, not in the project/);
   assert.match(byTitle.get("Work log"), /fresh chat/);
   assert.match(byTitle.get("History"), /not (in|shared in) the exported page/);
+  assert.match(byTitle.get("History"), /git commit/);
+  assert.match(byTitle.get("History"), /log command writes it/);
+  assert.match(byTitle.get("History"), /under the idea's editor \(History\) when the app runs from a server/);
   assert.match(byTitle.get("Confidence"), /only you/i);
   assert.match(byTitle.get("Confidence"), /Claude never sets it/);
   assert.match(byTitle.get("Proposed options"), /Added to map:/);
@@ -1227,4 +1230,220 @@ test("MARKS: the selected peek is described as it is drawn; the non-colour cues 
   assert.match(byId.get("selected").meaning, /up to three lines of title and five of summary/);
   assert.match(byId.get("confidence-level").meaning, /one filled bar is low, two medium, three high/i);
   assert.match(byId.get("in-progress").meaning, /in progress/i);
+});
+
+/* -- the editor's section boxes: splitDetails / joinDetails (byte-exact), trimParts, workLogIndex, appendWorkLog -- */
+
+// A seeded PRNG (mulberry32), so a fuzz failure is reproducible from its seed.
+function prng(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const SPLIT_CORPUS = [
+  "",
+  "just a preamble, no headings",
+  "preamble\nover two lines\n",
+  "### Hypothesis\n",
+  "### Hypothesis",
+  "### Hypothesis\nA.\n### For / Against\nB.\n### Cheapest test\nC.",
+  "### Hypothesis\r\nA.\r\n\r\n### For / Against\r\nB.\r\n",
+  "### A\nx\r\n### B\ry\r### C\r\nz\n",
+  "intro\n\n### A\nbody\n",
+  "### Same\none\n### Same\ntwo\n### Same\n",
+  "### Unknown heading\nx\n### Work log\nTried: y.\n",
+  "```\n### not a heading\n```\n### Real\nbody\n",
+  "### Real\n```js\n### fenced\n## Notes inside a fence\n#### four\n```\nafter\n",
+  "#### four hashes\n## two hashes\n###no space\n ### leading space\n\t### tab first\n",
+  "### Heading with trailing spaces   \nbody\t\twith tabs\n",
+  "### Tab\theading\n\tindented body\n",
+  "body\n### Last line heading without newline",
+  "### \n### \t\n###  double space\n",
+  "\n\n\n### A\n\n\n",
+  "\r\n### CRLF only\r\n",
+  "\r",
+  "\r### lone CR\r",
+  "  ```\n### fenced by an indented fence\n  ```\n### Out\n",
+  "```\n### never closed\n### still fenced\n",
+  "### State of play\nTried: old heading.\n",
+  "### Work log\n\n### Work log\nsecond\n",
+];
+
+function assertRoundTrip(x, label) {
+  const parts = M.splitDetails(x);
+  assert.equal(typeof parts.preamble, "string", label);
+  assert.ok(Array.isArray(parts.sections), label);
+  assert.equal(M.joinDetails(parts), x, label);
+  return parts;
+}
+
+test("splitDetails/joinDetails: exported", () => {
+  for (const name of ["splitDetails", "joinDetails", "trimParts", "workLogIndex", "appendWorkLog"]) {
+    assert.equal(typeof M[name], "function", name);
+  }
+});
+
+test("splitDetails/joinDetails: the fixed corpus round-trips byte for byte", () => {
+  SPLIT_CORPUS.forEach((x, i) => assertRoundTrip(x, "corpus " + i + " " + JSON.stringify(x)));
+  // and a 1 MB details text with sections, CRLF and fences
+  const unit = "### Section\r\nline one\nline two with ### inside\n```\n### fenced\n```\n\n";
+  const big = "preamble\n" + unit.repeat(Math.ceil((1 << 20) / unit.length));
+  assert.ok(big.length >= 1 << 20);
+  const parts = assertRoundTrip(big, "1 MB");
+  assert.equal(parts.sections.length, Math.ceil((1 << 20) / unit.length));
+});
+
+test("splitDetails: only '### ' lines outside fences are headings; text, order and line endings are kept", () => {
+  assert.deepEqual(M.splitDetails(""), { preamble: "", sections: [] });
+  assert.deepEqual(M.splitDetails(undefined), { preamble: "", sections: [] });
+  const p = M.splitDetails("intro\r\n### Hypothesis  \r\nA.\n\n### Same\nx\n### Same\n```\n### f\n```\n#### four\n## two\n### Last");
+  assert.equal(p.preamble, "intro\r\n");
+  assert.deepEqual(p.sections.map((s) => s.heading), ["Hypothesis", "Same", "Same", "Last"]);
+  assert.deepEqual(p.sections.map((s) => s.raw), ["### Hypothesis  \r\n", "### Same\n", "### Same\n", "### Last"]);
+  assert.deepEqual(p.sections.map((s) => s.body), ["A.\n\n", "x\n", "```\n### f\n```\n#### four\n## two\n", ""]);
+  // a lone CR ends a line, as it does for sectionsOf and the server
+  assert.deepEqual(M.splitDetails("a\r### B\rb").sections.map((s) => [s.raw, s.body]), [["### B\r", "b"]]);
+  // no section is ever a Notes heading: "## Notes" is body text (the store refuses it on save)
+  assert.deepEqual(M.splitDetails("### A\n## Notes\n").sections.map((s) => s.body), ["## Notes\n"]);
+});
+
+test("splitDetails agrees with sectionsOf (headings and stripped bodies) on the corpus and the fuzz", () => {
+  const check = (x, label) => {
+    const mine = M.splitDetails(x).sections.map((s) => ({
+      heading: s.heading,
+      body: s.body.replace(/\r\n?/g, "\n").replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, "")
+    }));
+    assert.deepEqual(mine, M.sectionsOf(x), label);
+  };
+  SPLIT_CORPUS.forEach((x, i) => check(x, "corpus " + i));
+  const rand = prng(7);
+  const alphabet = ["### ", "###", "#### ", "## ", "```", "\n", "\r\n", "\r", " ", "\t", "a", "Work log", "b c"];
+  for (let i = 0; i < 2000; i++) {
+    let x = "";
+    const n = Math.floor(rand() * 30);
+    for (let j = 0; j < n; j++) x += alphabet[Math.floor(rand() * alphabet.length)];
+    check(x, "fuzz " + i + " " + JSON.stringify(x));
+  }
+});
+
+test("splitDetails/joinDetails: a seeded fuzz of 5,000 strings round-trips byte for byte", () => {
+  const alphabet = ["### ", "###", "#### ", "## ", "## Notes", "```", "```js", "~~~", "\n", "\r\n", "\r", "\n\n",
+    " ", "  ", "\t", "a", "Work log", "State of play", "Hypothesis", "x y", "é", "\u{1F600}", "#"];
+  for (const seed of [1, 2, 3, 4, 5]) {
+    const rand = prng(seed);
+    for (let i = 0; i < 1000; i++) {
+      let x = "";
+      const n = Math.floor(rand() * 40);
+      for (let j = 0; j < n; j++) x += alphabet[Math.floor(rand() * alphabet.length)];
+      const parts = assertRoundTrip(x, "seed " + seed + " #" + i + " " + JSON.stringify(x));
+      // the parts are the text, cut: nothing added, nothing lost
+      assert.equal(parts.preamble + parts.sections.map((s) => s.raw + s.body).join(""), x);
+      for (const s of parts.sections) assert.ok(s.raw.startsWith("### "), JSON.stringify(x));
+    }
+  }
+});
+
+test("joinDetails: edited parts compose with the original headings; a new or edited part never fuses lines", () => {
+  const parts = M.splitDetails("intro\n### Hypothesis  \r\nold\n\n### Cheapest test\nC.");
+  parts.sections[0].body = "new text\n\n";
+  assert.equal(M.joinDetails(parts), "intro\n### Hypothesis  \r\nnew text\n\n### Cheapest test\nC.");
+  // an emptied box keeps its heading with an empty body
+  parts.sections[1].body = "";
+  assert.equal(M.joinDetails(parts), "intro\n### Hypothesis  \r\nnew text\n\n### Cheapest test\n");
+  // a heading that was the last line (no line ending) gets one when a body is typed under it
+  const last = M.splitDetails("x\n### Work log");
+  last.sections[0].body = "Tried: y.";
+  assert.equal(M.joinDetails(last), "x\n### Work log\nTried: y.");
+  // a preamble or body edited to end without a line ending is not glued to the next heading
+  const glued = M.splitDetails("pre\n### A\nbody\n### B\n");
+  glued.preamble = "pre edited";
+  glued.sections[0].body = "no newline";
+  assert.equal(M.joinDetails(glued), "pre edited\n### A\nno newline\n### B\n");
+  // a section without `raw` (made by the caller) is written as "### <heading>"
+  assert.equal(M.joinDetails({ preamble: "", sections: [{ heading: "Work log", body: "Tried: z." }] }), "### Work log\nTried: z.");
+  assert.equal(M.joinDetails({ preamble: "p", sections: [{ heading: "Work log", body: "" }] }), "p\n### Work log\n");
+  assert.equal(M.joinDetails(null), "");
+});
+
+test("trimParts: lead + text + trail is the body; only whole blank lines lead, and the box shows the text", () => {
+  const cases = [
+    ["", ["", "", ""]],
+    ["A.\n\n", ["", "A.", "\n\n"]],
+    ["\n\nA.\nB.  \n\n", ["\n\n", "A.\nB.", "  \n\n"]],
+    ["  indented code\n", ["", "  indented code", "\n"]],
+    [" \t\n  x", [" \t\n", "  x", ""]],
+    ["\r\n\r\nA\r\n", ["\r\n\r\n", "A", "\r\n"]],
+    ["\n \n", ["\n \n", "", ""]],
+    ["   ", ["", "", "   "]],
+  ];
+  for (const [body, [lead, text, trail]] of cases) {
+    assert.deepEqual(M.trimParts(body), { lead, text, trail }, JSON.stringify(body));
+  }
+  const rand = prng(11);
+  const alphabet = ["\n", "\r\n", "\r", " ", "\t", "a", "b c", "#"];
+  for (let i = 0; i < 2000; i++) {
+    let x = "";
+    const n = Math.floor(rand() * 20);
+    for (let j = 0; j < n; j++) x += alphabet[Math.floor(rand() * alphabet.length)];
+    const t = M.trimParts(x);
+    assert.equal(t.lead + t.text + t.trail, x, JSON.stringify(x));
+  }
+});
+
+test("workLogIndex: the first non-blank Work log or State of play section, else the first such section, else -1", () => {
+  const idx = (d) => M.workLogIndex(M.splitDetails(d).sections);
+  assert.equal(idx(""), -1);
+  assert.equal(idx("### Hypothesis\nx\n"), -1);
+  assert.equal(idx("### Hypothesis\nx\n### Work log\nTried.\n"), 1);
+  assert.equal(idx("### State of play\nTried.\n"), 0);
+  assert.equal(idx("### work LOG  \nTried.\n"), 0);
+  assert.equal(idx("### Work log\n\n### State of play\nTried.\n"), 1); // first non-blank wins, as workLogOf
+  assert.equal(idx("### Work log\n\n### Hypothesis\nx\n"), 0);       // a blank one is still the box
+  assert.equal(idx("```\n### Work log\n```\n"), -1);
+  // the box shows exactly what workLogOf reads, for the shared fixture
+  for (const c of WORKLOG_CASES) {
+    const sections = M.splitDetails(c.details).sections;
+    const at = M.workLogIndex(sections);
+    const shown = at < 0 ? "" : M.sectionsOf(c.details)[at].body;
+    assert.equal(shown, c.body || "", c.name);
+  }
+});
+
+test("appendWorkLog: an untouched or blank box adds nothing; typed text adds '### Work log' at the end", () => {
+  assert.equal(M.appendWorkLog("### Hypothesis\nA.", ""), "### Hypothesis\nA.");
+  assert.equal(M.appendWorkLog("### Hypothesis\nA.", "  \n\t"), "### Hypothesis\nA.");
+  assert.equal(M.appendWorkLog("", "Tried: x."), "### Work log\nTried: x.");
+  assert.equal(M.appendWorkLog("### Hypothesis\nA.", "Tried: x."), "### Hypothesis\nA.\n\n### Work log\nTried: x.");
+  assert.equal(M.appendWorkLog("### Hypothesis\nA.\n", "Tried: x."), "### Hypothesis\nA.\n\n### Work log\nTried: x.");
+  assert.equal(M.appendWorkLog("### Hypothesis\nA.\n\n", "Tried: x."), "### Hypothesis\nA.\n\n### Work log\nTried: x.");
+  assert.equal(M.appendWorkLog("### Hypothesis\r\nA.\r\n\r\n", "T"), "### Hypothesis\r\nA.\r\n\r\n### Work log\nT");
+  assert.equal(M.WORK_LOG, "Work log");
+  // the appended section is the Work log the map, the card and the box read
+  const out = M.appendWorkLog("free text\n### Cheapest test\nC.", "Tried: x.\nNext: y.");
+  assert.equal(M.workLogOf(out), "Tried: x.\nNext: y.");
+  const parts = M.splitDetails(out);
+  assert.equal(M.workLogIndex(parts.sections), parts.sections.length - 1);
+});
+
+test("SECTION_HINTS: one short plain sentence for every template heading, and the Work log hint", () => {
+  const headings = ["Hypothesis", "For / Against", "Cheapest test", "Decision needed", "Criteria", "Recommendation",
+    "Problem", "Constraints", "Solved when"];
+  assert.ok(Object.isFrozen(M.SECTION_HINTS));
+  for (const heading of headings) {
+    const hint = M.sectionHint(heading);
+    assert.ok(typeof hint === "string" && hint.length >= 8 && hint.length <= 80, heading);
+    assert.match(hint, /^[A-Z][^.]*\.$/, heading + ": one sentence");
+  }
+  assert.equal(M.sectionHint("  hypothesis "), M.sectionHint("Hypothesis")); // as headingKey matches
+  assert.equal(M.sectionHint("Work log"), "A short summary of what was tried, learned and what is next. Claude keeps it current.");
+  assert.equal(M.sectionHint("State of play"), M.sectionHint("Work log"));
+  assert.equal(M.sectionHint("Something else"), "");
+  assert.equal(M.sectionHint("constructor"), "");
+  assert.equal(M.sectionHint("__proto__"), "");
 });

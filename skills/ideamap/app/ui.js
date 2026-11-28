@@ -1063,8 +1063,8 @@
     var reviewBox = reviewRow.appendChild(h("div", { class: "review-box" }));
     edDom.reviewedState = reviewBox.appendChild(h("span", { id: "reviewed-state", class: "reviewed-state" }));
     edDom.reviewBtn = reviewBox.appendChild(h("button", { type: "button", id: "btn-reviewed" }, "Mark reviewed"));
-    edDom.summary = labelled(form, "Summary", h("input", {
-      type: "text", id: "f-summary", autocomplete: "off", placeholder: "One line, shown on the map"
+    edDom.summary = labelled(form, "Summary", h("textarea", {
+      id: "f-summary", rows: "2", autocomplete: "off", placeholder: "A sentence or two, shown on the map"
     }));
 
     var bodyHead = form.appendChild(h("div", { class: "editor-body-head" }));
@@ -1073,9 +1073,7 @@
       type: "button", id: "btn-preview", "aria-pressed": "false", title: "Show details and notes as formatted text"
     }, "Preview"));
     edDom.texts = form.appendChild(h("div", { class: "editor-texts" }));
-    edDom.details = labelled(edDom.texts, "Details", h("textarea", {
-      id: "f-details", rows: "8", placeholder: "The idea in full (Markdown)"
-    }));
+    buildDetails(edDom.texts); // the section boxes, their raw-Markdown twin (#f-details) and History
     edDom.notes = labelled(edDom.texts, "Notes", h("textarea", {
       id: "f-notes", rows: "5", placeholder: "Your own notes (Markdown). Claude reads them but never edits them."
     }));
@@ -1101,7 +1099,23 @@
     });
     form.addEventListener("change", function () { save(false); });
     form.addEventListener("focusout", function () { save(false); });
-    form.addEventListener("input", showSaveState);
+    form.addEventListener("input", function (event) {
+      autoGrow(event.target);
+      showSaveState();
+    });
+    edDom.summary.addEventListener("keydown", function (event) {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault(); // one line in the file: Enter saves (as in the one-line field it was), Shift+Enter does nothing
+      if (!event.shiftKey) save(true);
+    });
+    edDom.summary.addEventListener("input", function () {
+      var box = edDom.summary;
+      if (!/\n/.test(box.value)) return; // a pasted line break becomes a space: same length, so the caret stays
+      var from = box.selectionStart;
+      var to = box.selectionEnd;
+      box.value = box.value.replace(/\n/g, " ");
+      box.setSelectionRange(from, to);
+    });
     edDom.previewBtn.addEventListener("click", togglePreview);
     edDom.addQuestion.addEventListener("click", function () { addChild("question"); });
     edDom.addOption.addEventListener("click", function () { addChild("option"); });
@@ -1152,7 +1166,7 @@
       status: edDom.status.value,
       confidence: edDom.confidence.value,
       summary: Model.cleanValue(edDom.summary.value),
-      details: bodyText(edDom.details.value),
+      details: bodyText(composeDetails()),
       notes: bodyText(edDom.notes.value)
     };
   }
@@ -1230,8 +1244,10 @@
     (keys || VALUE_KEYS).forEach(function (key) {
       if (key === "status") setStatusOptions(raw.status);
       else if (key === "confidence") setSelectOptions(edDom.confidence, CONFIDENCES, raw.confidence, "(not set)");
+      else if (key === "details") fillDetails(raw.details);
       else setValue(edDom[key], raw[key]);
     });
+    autoGrow(edDom.summary);
     if (ed.preview) updatePreview();
   }
 
@@ -1265,6 +1281,7 @@
     edDom.empty.hidden = node !== null;
     edDom.form.hidden = node === null;
     updateFocusActions();
+    resetHistory(); // no history of the old idea is shown, and a fetch still running for it is ignored
     if (!node) return;
     var kind = str(node.fields && node.fields.kind);
     edDom.kind.textContent = hasOwn.call(KIND_LABELS, kind) ? KIND_LABELS[kind] : kind || "Idea";
@@ -1272,6 +1289,7 @@
     edDom.file.title = id + ".md";
     fillFields(node);
     ed.valuesFor = id; // the fields now hold this idea's text
+    loadHistory(id);
     if (id === ROOT_ID) edDom.deleteBtn.remove(); // the root cannot be deleted: no button at all
     else edDom.actions.appendChild(edDom.deleteBtn);
     showSaveState();
@@ -1497,7 +1515,9 @@
   }
 
   function setLocked(locked) {
-    [edDom.title, edDom.summary, edDom.details, edDom.notes].forEach(function (c) { c.readOnly = locked; });
+    // the section boxes too (and the ones built later take this state, see buildBox); the raw toggle stays
+    // usable: it only swaps the view of the same text, which helps copying text out of a deleted idea
+    [edDom.title, edDom.summary, edDom.details, edDom.notes].concat(boxControls()).forEach(function (c) { c.readOnly = locked; });
     edDom.status.disabled = locked;
     edDom.confidence.disabled = locked;
     setActionsDisabled(locked || ed.busy);
@@ -1545,13 +1565,268 @@
 
   /** The only HTML built from user text, and it goes only into the empty-sandbox iframe. */
   function updatePreview() {
-    edDom.preview.srcdoc = PREVIEW_HEAD + markdown(edDom.details.value) + "<hr>" + markdown(edDom.notes.value);
+    edDom.preview.srcdoc = PREVIEW_HEAD + markdown(composeDetails()) + "<hr>" + markdown(edDom.notes.value);
   }
 
   function markdown(text) {
     var marked = window.marked;
     if (marked && typeof marked.parse === "function") return marked.parse(text);
     return "<pre>" + text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + "</pre>";
+  }
+
+  // -- details: one labelled box per section, a Work log box, and the same text as one Markdown text --
+  //
+  // The boxes show the parts of Model.splitDetails(details); composeDetails() puts them back with
+  // Model.joinDetails, so boxes nobody touched give back the very same text (no spurious save, no
+  // reformatting) and editorValues() still holds ONE details string: isDirty, conflicts, polling and
+  // save() do not know the boxes exist. A box shows its section's text without the blank lines around
+  // it (Model.trimParts); those stay as they were. Each box is inside the form, so its change/focusout
+  // saves like any field, and save()'s ed.valuesFor guard covers it; fillDetails rebuilds the boxes only
+  // when the sections change (a poll that brings new text for the same sections just sets the values,
+  // keeping the caret), and with ed.valuesFor cleared while it does, so a blur fired by a removed box
+  // never saves half-built boxes.
+
+  var OTHER_TEXT = "Other text";
+  var FIELD_SIZING = !!(window.CSS && typeof window.CSS.supports === "function" && window.CSS.supports("field-sizing", "content"));
+
+  var bx = {
+    raw: false,      // "Edit as one Markdown text": #f-details replaces the boxes (not remembered; boxes by default)
+    parts: null,     // Model.splitDetails of the text the boxes were filled from
+    pre: null,       // the preamble's box {box, lead, trail}, or null when the preamble is blank
+    boxes: [],       // one {box, lead, trail} per section, in order
+    newLog: null,    // the Work log box of an idea that has none (typing into it appends one), else null
+    shape: null,     // what the boxes were built for: rebuilt only when this changes
+    seq: 0           // for unique box ids
+  };
+
+  function buildDetails(parent) {
+    var field = parent.appendChild(h("div", { class: "field details-field" }));
+    var head = field.appendChild(h("div", { class: "details-head" }));
+    head.appendChild(h("span", { id: "details-label", class: "field-label" }, "Details"));
+    edDom.rawBtn = head.appendChild(h("button", {
+      type: "button", id: "btn-raw", "aria-pressed": "false", title: "Show the details as one Markdown text, headings included"
+    }, "Edit as one Markdown text"));
+    edDom.boxes = field.appendChild(h("div", { id: "detail-boxes", class: "detail-boxes", role: "group", "aria-labelledby": "details-label" }));
+    edDom.details = field.appendChild(h("textarea", {
+      id: "f-details", rows: "8", hidden: "", "aria-labelledby": "details-label", placeholder: "The idea in full (Markdown)"
+    }));
+    buildHistory(field);
+    edDom.rawBtn.addEventListener("click", toggleRaw);
+  }
+
+  /** The details the editor holds now: the raw text, or the boxes put back together. */
+  function composeDetails() {
+    if (bx.raw) return edDom.details.value;
+    if (!bx.parts) return "";
+    var parts = {
+      preamble: bx.pre ? bx.pre.lead + bx.pre.box.value + bx.pre.trail : bx.parts.preamble,
+      sections: bx.parts.sections.map(function (s, i) {
+        var b = bx.boxes[i];
+        return { heading: s.heading, raw: s.raw, body: b.lead + b.box.value + b.trail };
+      })
+    };
+    var text = Model.joinDetails(parts);
+    return bx.newLog ? Model.appendWorkLog(text, bx.newLog.value) : text;
+  }
+
+  /** Every section box (for setLocked). */
+  function boxControls() {
+    var list = bx.boxes.map(function (b) { return b.box; });
+    if (bx.pre) list.unshift(bx.pre.box);
+    if (bx.newLog) list.push(bx.newLog);
+    return list;
+  }
+
+  /** Show `text` (an idea's details) in the raw text or the boxes. */
+  function fillDetails(text) {
+    if (bx.raw) {
+      setValue(edDom.details, text);
+      autoGrow(edDom.details);
+    } else {
+      fillBoxes(text);
+    }
+  }
+
+  function boxesShape(parts, showPre, log) {
+    return JSON.stringify([showPre, log, parts.sections.map(function (s) { return s.raw; })]);
+  }
+
+  function fillBoxes(text) {
+    var parts = Model.splitDetails(text);
+    var pre = Model.trimParts(parts.preamble);
+    var showPre = pre.text !== "";
+    var log = Model.workLogIndex(parts.sections);
+    var shape = boxesShape(parts, showPre, log);
+    if (shape === bx.shape && bx.parts) { // the same sections: new values only (an unchanged box keeps its caret)
+      bx.parts = parts;
+      if (bx.pre) setBox(bx.pre, pre);
+      parts.sections.forEach(function (s, i) { setBox(bx.boxes[i], Model.trimParts(s.body)); });
+      if (bx.newLog) setValue(bx.newLog, "");
+      return;
+    }
+    rebuildBoxes(parts, pre, showPre, log, shape);
+  }
+
+  function setBox(entry, trimmed) {
+    entry.lead = trimmed.lead;
+    entry.trail = trimmed.trail;
+    setValue(entry.box, trimmed.text);
+    autoGrow(entry.box);
+  }
+
+  function rebuildBoxes(parts, pre, showPre, log, shape) {
+    var active = document.activeElement;
+    var focusKey = active && edDom.boxes.contains(active) ? active.getAttribute("data-key") : null;
+    var selection = focusKey ? [active.selectionStart, active.selectionEnd, active.scrollTop] : null;
+    var valuesFor = ed.valuesFor;
+    ed.valuesFor = null; // removing a focused box can fire its blur (and a save): the boxes belong to no idea meanwhile
+    try {
+      edDom.boxes.textContent = "";
+      bx.parts = parts;
+      bx.shape = shape;
+      bx.pre = null;
+      bx.boxes = [];
+      bx.newLog = null;
+      if (showPre) {
+        bx.pre = { box: buildBox(OTHER_TEXT, "Text that is not under a ### heading.", "pre", ""), lead: pre.lead, trail: pre.trail };
+        bx.pre.box.value = pre.text;
+      }
+      var seen = new Map();
+      parts.sections.forEach(function (s, i) {
+        var n = (seen.get(s.raw) || 0) + 1;
+        seen.set(s.raw, n);
+        var isLog = i === log;
+        var box = buildBox(isLog ? Model.WORK_LOG : s.heading || "(untitled section)", Model.sectionHint(s.heading),
+          "s:" + n + ":" + s.raw, isLog ? " box-worklog" : "");
+        if (isLog && s.heading.toLowerCase() !== Model.WORK_LOG.toLowerCase()) { // the old name, "State of play"
+          box.parentNode.title = "This idea still uses the old heading “" + s.heading + "”: it is kept when you save, " +
+            "and Claude renames it when it next edits the idea.";
+        }
+        var trimmed = Model.trimParts(s.body);
+        box.value = trimmed.text;
+        bx.boxes.push({ box: box, lead: trimmed.lead, trail: trimmed.trail });
+      });
+      if (log < 0) bx.newLog = buildBox(Model.WORK_LOG, Model.sectionHint(Model.WORK_LOG), "log-new", " box-worklog");
+      boxControls().forEach(autoGrow);
+    } finally {
+      ed.valuesFor = valuesFor;
+    }
+    if (focusKey) { // a poll that changed the sections: the caret stays in the same box if it is still there
+      var again = edDom.boxes.querySelector("textarea[data-key=\"" + cssString(focusKey) + "\"]");
+      if (again) {
+        again.focus({ preventScroll: true });
+        again.setSelectionRange(selection[0], selection[1]);
+        again.scrollTop = selection[2];
+      }
+    }
+  }
+
+  /** `text` quoted for a CSS attribute selector's string (box keys hold heading text from the file). */
+  function cssString(text) {
+    return window.CSS && typeof window.CSS.escape === "function" ? window.CSS.escape(text) : text.replace(/["\\\n\r\f]/g, "");
+  }
+
+  /** A labelled box (label and hint as text) appended to the boxes -> its textarea. */
+  function buildBox(label, hint, key, extraClass) {
+    var id = "box-" + (++bx.seq);
+    var wrap = edDom.boxes.appendChild(h("div", { class: "field box" + extraClass }));
+    wrap.appendChild(h("label", { for: id }, label));
+    var box = h("textarea", { id: id, rows: "2", class: "detail-box", "data-key": key });
+    if (hint) {
+      wrap.appendChild(h("p", { id: id + "-hint", class: "box-hint" }, hint));
+      box.setAttribute("aria-describedby", id + "-hint");
+    }
+    box.readOnly = edDom.title.readOnly; // the editor's locked state (setLocked)
+    return wrap.appendChild(box);
+  }
+
+  /** Boxes <-> one Markdown text. The text goes across unchanged both ways (split, then join). */
+  function toggleRaw() {
+    var text = composeDetails(); // unsaved edits included
+    bx.raw = !bx.raw;
+    if (bx.raw) {
+      edDom.details.value = text;
+      edDom.details.readOnly = edDom.title.readOnly;
+    } else {
+      bx.shape = null; // always rebuilt: the text may have new sections now
+      fillBoxes(text);
+    }
+    edDom.boxes.hidden = bx.raw;
+    edDom.details.hidden = !bx.raw;
+    edDom.rawBtn.setAttribute("aria-pressed", bx.raw ? "true" : "false");
+    edDom.rawBtn.textContent = bx.raw ? "Edit in boxes" : "Edit as one Markdown text";
+    edDom.rawBtn.title = bx.raw ? "Back to one box per section" : "Show the details as one Markdown text, headings included";
+    if (bx.raw) autoGrow(edDom.details);
+    showSaveState();
+  }
+
+  /** Grow a textarea to its text where CSS field-sizing is not supported (capped by its max-height). */
+  function autoGrow(el) {
+    if (FIELD_SIZING || !el || el.tagName !== "TEXTAREA" || el.hidden) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) el.style.height = (el.scrollHeight + el.offsetHeight - el.clientHeight) + "px";
+  }
+
+  // -- history: the idea's dated History, read-only (server mode; `ideamap.py log` writes it) --
+  //
+  // Fetched when an idea is selected and again when the list is opened, never on a poll. A response for
+  // an idea the editor no longer shows is dropped (a generation counter, like state.writeGen). Any failure
+  // hides the list quietly; an older server, which has no history route (404 "not found"), is not asked
+  // again. The memory store (a shared file) has no history(): the list never shows there.
+
+  var HISTORY_EMPTY = "No history yet. Claude adds an entry after a substantive result.";
+  var hs = { gen: 0, unsupported: false };
+
+  function buildHistory(parent) {
+    edDom.history = parent.appendChild(h("details", { id: "history", class: "history", hidden: "" }));
+    edDom.historyTitle = edDom.history.appendChild(h("summary", {}, "History"));
+    edDom.historyEmpty = edDom.history.appendChild(h("p", { class: "history-empty", hidden: "" }, HISTORY_EMPTY));
+    edDom.historyList = edDom.history.appendChild(h("ol", { class: "history-list" }));
+    edDom.history.addEventListener("toggle", function () {
+      if (edDom.history.open && ed.id !== null) loadHistory(ed.id);
+    });
+  }
+
+  function historyAvailable() {
+    return typeof state.store.history === "function" && !hs.unsupported;
+  }
+
+  /** Hide and empty the list; a fetch still running is ignored when it answers. */
+  function resetHistory() {
+    hs.gen++;
+    edDom.history.hidden = true;
+    edDom.historyList.textContent = "";
+  }
+
+  function loadHistory(id) {
+    if (!historyAvailable()) return;
+    var gen = ++hs.gen;
+    state.store.history(id).then(function (result) {
+      if (gen === hs.gen && ed.id === id) showHistory(result);
+    }, function (err) {
+      if (err && err.status === 404 && err.message === "not found") hs.unsupported = true; // a server without the route
+      if (gen === hs.gen) {
+        edDom.history.hidden = true;
+        edDom.historyList.textContent = "";
+      }
+    });
+  }
+
+  function showHistory(result) {
+    var entries = result.entries;
+    var title = "History (" + entries.length + ")";
+    if (result.total > entries.length) title += " (latest " + entries.length + " of " + result.total + ")";
+    edDom.historyTitle.textContent = title;
+    edDom.historyEmpty.hidden = entries.length > 0;
+    edDom.historyList.textContent = "";
+    entries.forEach(function (e) {
+      var item = edDom.historyList.appendChild(h("li", { class: "history-entry" }));
+      var meta = item.appendChild(h("div", { class: "history-meta" }));
+      meta.appendChild(h("span", { class: "history-time" }, e.time));
+      if (e.commit) meta.appendChild(h("code", { class: "history-commit" }, e.commit));
+      item.appendChild(h("div", { class: "history-text" }, e.text));
+    });
+    edDom.history.hidden = false;
   }
 
   // -- add and delete --

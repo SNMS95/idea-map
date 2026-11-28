@@ -346,6 +346,32 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
   field-sizing: content; /* grows with its text where supported; scrolls past max-height */
 }
 #f-notes { min-height: 6em; }
+/* the summary: one line in the file, but it wraps and grows with its text here (then scrolls) */
+#editor #f-summary { min-height: calc(2 * 1.45em + 14px); max-height: 16em; }
+/* the details: one labelled box per section, a Work log box, or (#f-details) the same text as one Markdown text */
+.details-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.details-head .field-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+#editor #btn-raw { height: 26px; padding: 0 10px; font-size: 12px; }
+#editor #btn-raw[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.detail-boxes { display: flex; flex-direction: column; gap: 10px; }
+.detail-boxes[hidden], #f-details[hidden], .history[hidden], .history-empty[hidden] { display: none; }
+.box { gap: 3px; min-width: 0; }
+.box > label { color: var(--fg); overflow-wrap: anywhere; }
+.box-hint { margin: 0; font-size: 11.5px; line-height: 1.35; color: var(--muted); }
+#editor textarea.detail-box { min-height: calc(2 * 1.45em + 14px); }
+.box-worklog { padding: 8px 10px 10px; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent-soft); }
+.box-worklog > label { color: var(--accent); }
+#editor .box-worklog textarea.detail-box { min-height: calc(4 * 1.45em + 14px); }
+/* History: the idea's dated record, read-only (server mode) */
+.history { border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }
+.history > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
+.history > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.history-empty { margin: 8px 0 2px; font-size: 12px; color: var(--muted); }
+.history-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 40vh; overflow: auto; }
+.history-entry { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; overflow-wrap: anywhere; }
+.history-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; color: var(--muted); font-size: 11.5px; }
+.history-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.history-commit { font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
 #preview {
   display: block; width: 100%; height: 55vh; min-height: 260px; background: transparent;
   border: 1px solid var(--border); border-radius: 6px;
