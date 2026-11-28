@@ -414,12 +414,23 @@ def needs_review(node: Node, root: Optional[Node]) -> bool:
     return created_at is not None and created_at > base_at
 
 
+SETTLED_STATUSES = ("chosen", "rejected", "parked")  # a question with one of these is no longer waiting for a decision
+
+
+def is_pending_decision(node: Node, kids: List[Node]) -> bool:
+    """Whether `node` is a decision still to make: a question whose own status is open (a missing or unknown status
+    counts as open), with children, none of them chosen. The same rule as the app's pendingDecisions and its
+    "Needs a decision" stage (both are held to tests/fixtures/pending_cases.json)."""
+    return (node.kind == "question" and node.status not in SETTLED_STATUSES and bool(kids)
+            and not any(kid.status == "chosen" for kid in kids))
+
+
 def lint_lines(nodes: List[Node], focus_id: Optional[str] = None) -> List[str]:
     """What is incomplete in the brainstorm, one ``- <id>: <what>`` line each (nothing when all is well).
 
-    Missing template sections, questions that have options but no chosen one, for the focused idea only a
-    missing Work log (`split_work_log`: either heading), and ideas changed since the user reviewed them
-    (`needs_review`, with the file times the loader read). Within each kind of line the order is by id. Raises
+    Missing template sections, open questions that have options but no chosen one (`is_pending_decision`), for
+    the focused idea only a missing Work log (`split_work_log`: either heading), and ideas changed since the user
+    reviewed them (`needs_review`, with the file times the loader read). Within each kind of line the order is by id. Raises
     `NoRootError` when there is no root.
     """
     by_id = {n.id: n for n in nodes}
@@ -431,8 +442,7 @@ def lint_lines(nodes: List[Node], focus_id: Optional[str] = None) -> List[str]:
         if missing:
             lines.append("- %s: missing %s" % (safe_line(node_id, ID_LIMIT), ", ".join(missing)))
     for node_id in ids:
-        kids = tree.children[node_id]
-        if by_id[node_id].kind == "question" and kids and not any(by_id[k].status == "chosen" for k in kids):
+        if is_pending_decision(by_id[node_id], [by_id[k] for k in tree.children[node_id]]):
             lines.append("- %s: decision pending (no chosen option)" % safe_line(node_id, ID_LIMIT))
     if focus_id is not None and focus_id in by_id and not split_work_log(by_id[focus_id].details)[0]:
         lines.append("- %s: focus has no work log" % safe_line(focus_id, ID_LIMIT))

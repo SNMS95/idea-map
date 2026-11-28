@@ -1113,3 +1113,118 @@ test("card geometry: the constants ui.js draws with keep their spec values and t
   assert.ok(M.PEEK.titleLines >= M.TITLE_LINES && M.PEEK.summaryLines >= M.CARD_SUMMARY.summaryRows);
   for (const o of [M.NODE_SIZE, M.CARD_TITLES, M.CARD_SUMMARY, M.PEEK]) assert.ok(Object.isFrozen(o));
 });
+
+/* -- v3 fix round 1: one rule for pending decisions, words beside every colour, seen lists merged -- */
+
+const PENDING_CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "fixtures", "pending_cases.json"), "utf8"));
+
+function pendingNodes(c) {
+  return c.nodes.map((n) => ({ id: n.id, fields: { title: n.id, parent: n.parent, kind: n.kind, status: n.status, created: n.created }, details: "", notes: "" }));
+}
+
+test("pendingDecisions and stageOf agree with the shared pending cases (the file Python's lint passes)", () => {
+  assert.ok(PENDING_CASES.length >= 12);
+  for (const c of PENDING_CASES) {
+    const nodes = pendingNodes(c);
+    const tree = M.buildTree(nodes);
+    assert.deepEqual(M.pendingDecisions(tree, nodes).slice().sort(), c.pending, c.name);
+    const needs = nodes.filter((n) => M.stageOf(n, tree, nodes) === "needs-decision").map((n) => n.id).sort();
+    assert.deepEqual(needs, c.pending, c.name + " (stageOf)");
+    const queue = M.reviewQueue(nodes, tree, {});
+    assert.deepEqual(queue.pending.slice().sort(), c.pending, c.name + " (reviewQueue)");
+  }
+});
+
+// A small seeded generator (mulberry32), so a failure can be replayed.
+function rng(seed) {
+  return () => {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+test("differential: JS pendingDecisions == Python lint's decision pending == stageOf needs-decision (3,000 random trees)", (t) => {
+  const python = process.env.IDEAMAP_PYTHON || "python3";
+  try { execFileSync(python, ["-c", "pass"]); } catch (e) { t.skip("no python3"); return; }
+  const r = rng(20261128);
+  const pick = (xs) => xs[Math.floor(r() * xs.length)];
+  const ids = ["root", "a", "b", "c", "d", "e", "f", "g", "constructor", "__proto__", "toString"];
+  const trees = [];
+  for (let i = 0; i < 3000; i++) {
+    const size = 2 + Math.floor(r() * 9);
+    const chosen = ["root"].concat(ids.slice(1).sort(() => r() - 0.5).slice(0, size - 1));
+    const nodes = chosen.map((id) => ({
+      id, title: id, parent: id === "root" ? "" : pick(chosen.concat(["nowhere", ""])),
+      kind: id === "root" ? pick(["topic", "topic", "question"]) : pick(["question", "option", "option", ""]),
+      status: pick(["open", "open", "chosen", "rejected", "parked", "", "Chosen"]),
+      created: "2026-01-01T00:00:0" + Math.floor(r() * 3),
+    }));
+    trees.push(nodes);
+  }
+  const script = [
+    "import json, sys",
+    "sys.path.insert(0, sys.argv[1])",
+    "from ideamap_lib.card import lint_lines",
+    "from ideamap_lib.nodes import Node",
+    "out = []",
+    "for tree in json.load(sys.stdin):",
+    "    nodes = [Node(n['id'], {k: n[k] for k in ('title', 'parent', 'kind', 'status', 'created')}) for n in tree]",
+    "    out.append(sorted(l[2:].split(': ', 1)[0] for l in lint_lines(nodes) if l.endswith('decision pending (no chosen option)')))",
+    "print(json.dumps(out))",
+  ].join("\n");
+  const appDir = path.join(__dirname, "..", "..", "skills", "ideamap", "app");
+  const py = JSON.parse(execFileSync(python, ["-I", "-c", script, appDir], { input: JSON.stringify(trees), encoding: "utf8", maxBuffer: 1 << 26 }));
+  let nonEmpty = 0;
+  trees.forEach((tree, i) => {
+    const nodes = tree.map((n) => ({ id: n.id, fields: { title: n.title, parent: n.parent, kind: n.kind, status: n.status, created: n.created }, details: "", notes: "" }));
+    const built = M.buildTree(nodes);
+    const js = M.pendingDecisions(built, nodes).slice().sort();
+    const stage = nodes.filter((n) => {
+      const s = M.stageOf(n, built, nodes);
+      // the root is always the topic on the map, even when its file says question
+      return s === "needs-decision" || (n.id === "root" && js.includes("root"));
+    }).map((n) => n.id).sort();
+    assert.deepEqual(js, py[i], "tree " + i + " (JS vs Python)");
+    assert.deepEqual(stage, js, "tree " + i + " (stageOf vs pendingDecisions)");
+    if (js.length) nonEmpty++;
+  });
+  assert.ok(nonEmpty > 300, "the random trees exercise the rule: " + nonEmpty);
+});
+
+test("cardFacts and cardDescription: stage, confidence and NEW in words for the tooltip and the screen reader", () => {
+  assert.equal(M.cardFacts("in-progress", "low", false), "Stage: In progress · Confidence: Low");
+  assert.equal(M.cardFacts("needs-decision", "none", true), "Stage: Needs a decision · Confidence: Not set · NEW (not opened yet)");
+  assert.equal(M.cardFacts("bogus", "bogus", false), "Stage: Not started · Confidence: Not set");
+  assert.equal(M.cardFacts("topic", "high", false), "Stage: Topic"); // the topic is never coloured by confidence
+  const node = { id: "x-1", fields: { title: "  A \n title\twith  spaces " } };
+  assert.equal(M.cardDescription(node, "chosen", "high", true),
+    "A title with spaces. Stage: Chosen · Confidence: High · NEW (not opened yet)");
+  assert.equal(M.cardDescription({ id: "x-1", fields: {} }, "parked", "medium", false),
+    "x-1. Stage: Parked · Confidence: Medium");
+  assert.equal(M.cardDescription(null, "not-started", "none", false), "Stage: Not started · Confidence: Not set");
+  // a title that already ends a sentence gets no extra full stop
+  assert.equal(M.cardDescription({ id: "q", fields: { title: "Which one?" } }, "needs-decision", "none", false),
+    "Which one? Stage: Needs a decision · Confidence: Not set");
+  assert.equal(M.cardDescription({ id: "q", fields: { title: "Done." } }, "chosen", "low", false), "Done. Stage: Chosen · Confidence: Low");
+  assert.equal(M.cardDescription({ id: "q", fields: { title: "Long…" } }, "chosen", "low", false), "Long… Stage: Chosen · Confidence: Low");
+  assert.equal(M.cardDescription({ id: "constructor", fields: Object.create({ title: "inherited" }) }, "topic", "none", false),
+    "constructor. Stage: Topic");
+});
+
+test("mergeSeen: another tab's ids are kept, each once, capped like rememberSeen", () => {
+  assert.deepEqual(M.mergeSeen(["a", "b"], ["b", "c"], ["a", "b", "c"]), ["a", "b", "c"]);
+  assert.deepEqual(M.mergeSeen(null, ["a"], ["a"]), ["a"]);
+  assert.deepEqual(M.mergeSeen(["x"], null, ["x"]), ["x"]);
+  assert.deepEqual(M.mergeSeen(["gone", "a"], ["b", "c"], ["a", "b", "c"], 3), ["a", "b", "c"]);
+  const big = Array.from({ length: 2500 }, (_, i) => "id-" + i);
+  assert.equal(M.mergeSeen(big, ["z"], big.concat(["z"])).length, M.SEEN_CAP);
+});
+
+test("MARKS: the selected peek is described as it is drawn; the non-colour cues are explained", () => {
+  const byId = new Map(M.MARKS.map((m) => [m.id, m]));
+  assert.match(byId.get("selected").meaning, /up to three lines of title and five of summary/);
+  assert.match(byId.get("confidence-level").meaning, /one filled bar is low, two medium, three high/i);
+  assert.match(byId.get("in-progress").meaning, /in progress/i);
+});

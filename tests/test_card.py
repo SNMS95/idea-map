@@ -20,6 +20,7 @@ from tests.helpers import RESEARCH_DEMO, run_main, write_node
 CASES_FILE = Path(__file__).resolve().parent / "fixtures" / "sections_cases.json"
 WORKLOG_CASES_FILE = Path(__file__).resolve().parent / "fixtures" / "worklog_cases.json"
 REVIEW_CASES_FILE = Path(__file__).resolve().parent / "fixtures" / "review_cases.json"
+PENDING_CASES_FILE = Path(__file__).resolve().parent / "fixtures" / "pending_cases.json"
 FENCE = "`" * 3
 ESC = "\x1b"
 BIDI = "‮"
@@ -158,6 +159,17 @@ class BodySectionsTests(unittest.TestCase):
                 self.assertEqual(set(case), {"name", "kind", "details", "missing"})
                 node = make("n", kind=case["kind"], details=case["details"])
                 self.assertEqual(card.missing_sections(node), case["missing"])
+
+    def test_pending_decision_cases_from_the_shared_fixture(self):
+        """One rule with the app (model.js pendingDecisions / stageOf): an open question with options, none chosen."""
+        cases = json.loads(PENDING_CASES_FILE.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(cases), 12)
+        suffix = ": decision pending (no chosen option)"
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                nodes = [Node(n["id"], {k: n[k] for k in ("parent", "kind", "status", "created")}) for n in case["nodes"]]
+                pending = sorted(line[2:-len(suffix)] for line in card.lint_lines(nodes) if line.endswith(suffix))
+                self.assertEqual(pending, case["pending"])
 
     def test_work_log_cases_from_the_shared_fixture(self):
         self.assertEqual((card.WORK_LOG, card.LEGACY_WORK_LOG), ("Work log", "State of play"))

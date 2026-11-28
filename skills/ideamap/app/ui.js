@@ -308,13 +308,14 @@
     var gaps = templateGaps(node);
     var review = state.reviewSet.has(id);
     var stage = state.stages.get(id) || "not-started";
+    var confidence = Model.confidenceOf(node);
     var unseen = state.unseen.has(id);
 
     g.attr("data-id", id)
       .attr("data-kind", kind)
       .attr("data-status", status)
       .attr("data-stage", stage)
-      .attr("data-confidence", Model.confidenceOf(node))
+      .attr("data-confidence", confidence)
       .attr("data-new", unseen ? "true" : "false")
       .attr("data-folded", folded ? "true" : "false")
       .attr("data-orphan", orphan ? "true" : "false")
@@ -323,7 +324,7 @@
       .attr("data-review", review ? "true" : "false")
       .classed("needs-review", review)
       .attr("aria-level", d.depth + 1)
-      .attr("aria-label", title);
+      .attr("aria-label", Model.cardDescription(node || { id: id }, stage, confidence, unseen)); // never colour alone
     g.select("rect.halo").attr("x", -5).attr("y", -h / 2 - 5)
       .attr("width", CARD_W + 10).attr("height", h + 10).attr("rx", 12);
     g.select("rect.focus-ring").attr("x", -6).attr("y", -h / 2 - 6)
@@ -332,7 +333,8 @@
     var body = g.select("g.body");
     body.selectAll("*").remove();
     var showGaps = gaps.length > 0 && state.detail === "notes";
-    body.append("title").text(tooltipText(title, fields, orphan, showGaps ? gaps : [], review));
+    body.append("title").text(tooltipText(title, Model.cardFacts(stage, confidence, unseen), fields, orphan,
+      showGaps ? gaps : [], review));
     body.append("rect").attr("class", "halo-select").attr("x", -3).attr("y", -h / 2 - 3)
       .attr("width", CARD_W + 6).attr("height", h + 6).attr("rx", 10);
     body.append("rect").attr("class", "card").attr("x", 0).attr("y", -h / 2)
@@ -343,6 +345,8 @@
     if (showGaps) drawIncompleteMark(body, gaps, h);
     if (review) drawReviewBadge(body, h);
     if (unseen) drawNewBadge(body, h);
+    if (stage === "in-progress") drawProgressMark(body, h);
+    if (stage !== "topic" && confidence !== "none") drawConfidenceBars(body, h, confidence);
   }
 
   /** Whether a stage gets the "✓" mark: a chosen option or a decided question. */
@@ -350,8 +354,8 @@
     return stage === "chosen" || stage === "decided";
   }
 
-  function tooltipText(title, fields, orphan, gaps, review) {
-    var lines = [title];
+  function tooltipText(title, facts, fields, orphan, gaps, review) {
+    var lines = [title, facts];
     if (orphan) {
       var parent = oneLine(fields.parent);
       lines.push(parent ? "⚠ Parent “" + parent + "” not found; shown under the root."
@@ -410,6 +414,41 @@
     badge.append("rect").attr("width", NEW_BADGE.w).attr("height", NEW_BADGE.h).attr("rx", NEW_BADGE.h / 2);
     badge.append("text").attr("x", NEW_BADGE.w / 2).attr("y", NEW_BADGE.h / 2).attr("dy", "0.35em")
       .attr("text-anchor", "middle").text("NEW");
+  }
+
+  // The cues that tell stage and confidence without colour sit on the card's bottom edge (1 unit lower), left
+  // of the NEW pill's column: clear of the card's own text (it ends above h/2 - 4 at both heights), of the
+  // next card down (10 units below) and of its top-edge marks (NEW at CARD_W - 64.., the review dot at x 14,
+  // the incomplete mark at CARD_W - 16) and of the fold toggle. Each shows in one colouring only (CSS).
+  var EDGE_MARK = { x: CARD_W - 80, w: 26, h: 10, dy: 1 };
+  var LEVELS = { low: 1, medium: 2, high: 3 };
+
+  /** Three bars for `confidence` (filled: low 1, medium 2, high 3), on a small pill on the card's bottom edge. */
+  function drawConfidenceBars(body, h, confidence) {
+    var g = body.append("g").attr("class", "conf-level").attr("data-level", LEVELS[confidence] || 0)
+      .attr("transform", "translate(" + EDGE_MARK.x + "," + (h / 2 + EDGE_MARK.dy) + ")");
+    g.append("rect").attr("class", "edge-pill").attr("x", -EDGE_MARK.w / 2).attr("y", -EDGE_MARK.h / 2)
+      .attr("width", EDGE_MARK.w).attr("height", EDGE_MARK.h).attr("rx", EDGE_MARK.h / 2);
+    barSpecs(LEVELS[confidence] || 0).forEach(function (b) {
+      g.append("rect").attr("class", b.filled ? "bar bar-on" : "bar bar-off")
+        .attr("x", b.x).attr("y", b.y).attr("width", b.w).attr("height", b.h);
+    });
+  }
+
+  /** The bars of a confidence level, centred on (0, 0): width 4, heights 3/5/7, bottoms aligned. */
+  function barSpecs(level) {
+    return [0, 1, 2].map(function (i) {
+      var bh = 3 + 2 * i;
+      return { x: -8 + i * 6, y: 3.5 - bh, w: 4, h: bh, filled: i < level };
+    });
+  }
+
+  /** The in-progress cue: a half-filled circle on the card's bottom edge. */
+  function drawProgressMark(body, h) {
+    var g = body.append("g").attr("class", "progress-mark")
+      .attr("transform", "translate(" + EDGE_MARK.x + "," + (h / 2 + EDGE_MARK.dy) + ")");
+    g.append("circle").attr("class", "progress-ring").attr("r", 5);
+    g.append("path").attr("class", "progress-half").attr("d", "M0,-5 A5,5 0 0 0 0,5 Z");
   }
 
   /**
@@ -2151,6 +2190,7 @@
       if (event.key !== "Escape") return;
       if (lg.highlight !== null) {
         setHighlight(null); // the focus stays on the row
+        event.preventDefault();
       } else if (lg.open) {
         setLegendOpen(false, true);
         lgDom.toggle.focus();
@@ -2158,6 +2198,22 @@
     });
     setLegendOpen(lg.open, false);
     buildLegendEntries();
+    document.addEventListener("keydown", onHighlightEscape, true); // capture: it sees the panels before they close
+  }
+
+  /**
+   * Escape anywhere clears the legend's highlight, unless something else uses this Escape. In order: the legend
+   * itself (its own handler), an open help panel or review queue (they close first), the delete confirmation,
+   * and a field or control of the editor. Only an Escape that cleared the highlight is consumed.
+   */
+  function onHighlightEscape(event) {
+    if (event.key !== "Escape" || event.defaultPrevented || lg.highlight === null) return;
+    var target = event.target;
+    if (target && target.nodeType === 1 && lgDom.box.contains(target)) return;
+    if (lg.help || rv.open || edDom.confirm) return;
+    if (typingInto(target) || (target && target.nodeType === 1 && dom.editor.node().contains(target))) return;
+    setHighlight(null);
+    event.preventDefault();
   }
 
   function setLegendOpen(open, remember) {
@@ -2180,11 +2236,14 @@
       }));
       var swatch = button.appendChild(h("span", { class: "legend-swatch", "aria-hidden": "true" }, settledStage(entry.id) ? "✓" : ""));
       swatch.setAttribute(attr, entry.id);
+      if (state.colorBy === "confidence" && hasOwn.call(LEVELS, entry.id)) swatch.appendChild(miniIcon("confidence-level", LEVELS[entry.id]));
+      if (state.colorBy === "stage" && entry.id === "in-progress") swatch.appendChild(miniIcon("in-progress"));
       var text = button.appendChild(h("span", { class: "legend-text" }));
       var head = text.appendChild(h("span", { class: "legend-row" }));
       head.appendChild(h("span", { class: "legend-name" }, entry.label));
       var count = head.appendChild(h("span", { class: "legend-count" }, "")); // set (with the label) just below
-      text.appendChild(h("span", { class: "legend-meaning" }, entry.meaning));
+      text.appendChild(h("span", { class: "legend-meaning", id: "legend-meaning-" + entry.id }, entry.meaning));
+      button.setAttribute("aria-describedby", "legend-meaning-" + entry.id); // the label is short: the meaning is read too
       button.addEventListener("click", function () { setHighlight(lg.highlight === entry.id ? null : entry.id); });
       lg.entries.set(entry.id, { button: button, count: count, label: entry.label });
     });
@@ -2267,11 +2326,40 @@
     orphan: [["text", { class: "ic-warn", x: 17, y: 11, dy: "0.35em", "text-anchor": "middle" }, "⚠"]],
     fold: [["circle", { class: "ic-fold", cx: 17, cy: 11, r: 7 }],
       ["text", { class: "ic-fold-text", x: 17, y: 11, dy: "0.35em", "text-anchor": "middle" }, "−"]],
-    notes: [["text", { class: "ic-notes", x: 17, y: 11, dy: "0.35em", "text-anchor": "middle" }, "notes: 2"]]
+    notes: [["text", { class: "ic-notes", x: 17, y: 11, dy: "0.35em", "text-anchor": "middle" }, "notes: 2"]],
+    "in-progress": [["rect", { class: "ic-card ic-progress-card", x: 4, y: 4, width: 26, height: 14, rx: 3 }]],
+    "confidence-level": []
   };
 
+  var SVG_NS = "http://www.w3.org/2000/svg";
+
+  function svgPart(parent, tag, attrs) {
+    var el = parent.appendChild(document.createElementNS(SVG_NS, tag));
+    Object.keys(attrs).forEach(function (key) { el.setAttribute(key, attrs[key]); });
+    return el;
+  }
+
+  /** The bars or the half circle alone (centred in a 20 x 12 box), for a legend swatch or mark icon. */
+  function miniIcon(kind, level) {
+    var svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "mini-icon");
+    svg.setAttribute("viewBox", "-11 -6 22 12");
+    svg.setAttribute("width", "20");
+    svg.setAttribute("height", "12");
+    svg.setAttribute("aria-hidden", "true");
+    if (kind === "in-progress") {
+      svgPart(svg, "circle", { class: "progress-ring", r: 4.5 });
+      svgPart(svg, "path", { class: "progress-half", d: "M0,-4.5 A4.5,4.5 0 0 0 0,4.5 Z" });
+    } else {
+      barSpecs(level).forEach(function (b) {
+        svgPart(svg, "rect", { class: b.filled ? "bar bar-on" : "bar bar-off", x: b.x, y: b.y, width: b.w, height: b.h });
+      });
+    }
+    return svg;
+  }
+
   function markIcon(id) {
-    var ns = "http://www.w3.org/2000/svg";
+    var ns = SVG_NS;
     var svg = document.createElementNS(ns, "svg");
     svg.setAttribute("class", "legend-icon");
     svg.setAttribute("viewBox", "0 0 34 22");
@@ -2279,10 +2367,21 @@
     svg.setAttribute("height", "22");
     svg.setAttribute("aria-hidden", "true");
     (hasOwn.call(MARK_ICONS, id) ? MARK_ICONS[id] : []).forEach(function (part) {
-      var el = svg.appendChild(document.createElementNS(ns, part[0]));
-      Object.keys(part[1]).forEach(function (key) { el.setAttribute(key, part[1][key]); });
+      var el = svgPart(svg, part[0], part[1]);
       if (part[2] !== undefined) el.textContent = part[2];
     });
+    if (id === "in-progress" || id === "confidence-level") { // the same drawing as on the cards
+      var g = svgPart(svg, "g", { transform: "translate(" + (id === "in-progress" ? 25 : 17) + "," + (id === "in-progress" ? 18 : 11) + ")" });
+      if (id === "in-progress") {
+        svgPart(g, "circle", { class: "progress-ring", r: 4.5 });
+        svgPart(g, "path", { class: "progress-half", d: "M0,-4.5 A4.5,4.5 0 0 0 0,4.5 Z" });
+      } else {
+        svgPart(g, "rect", { class: "edge-pill", x: -13, y: -5, width: 26, height: 10, rx: 5 });
+        barSpecs(2).forEach(function (b) {
+          svgPart(g, "rect", { class: b.filled ? "bar bar-on" : "bar bar-off", x: b.x, y: b.y, width: b.w, height: b.h });
+        });
+      }
+    }
     return svg;
   }
 
@@ -2366,12 +2465,15 @@
     var known = new Set(nw.seen);
     var add = ids.filter(function (id) { return typeof id === "string" && !known.has(id); });
     if (!add.length) return;
-    nw.seen = Model.rememberSeen(nw.seen, add, Array.from(state.byId.keys()).concat(add));
+    var live = Array.from(state.byId.keys()).concat(add);
+    // another tab may have added ids since this page read the list: merge, never overwrite them
+    var stored = Model.parseSeen(storageGet(nw.key));
+    nw.seen = Model.rememberSeen(stored ? Model.mergeSeen(stored, nw.seen, live) : nw.seen, add, live);
     storageSet(nw.key, JSON.stringify(nw.seen)); // full storage: still cleared for this page
     var gone = new Set(add.filter(function (id) { return state.unseen.delete(id); }));
     if (!gone.size) return;
-    dom.nodes.selectAll("g.node").filter(function (d) { return gone.has(d.data); })
-      .attr("data-new", "false").select("g.body").selectAll("g.new-badge").remove();
+    // only those cards: badge, tooltip and aria-label lose their NEW
+    dom.nodes.selectAll("g.node").filter(function (d) { return gone.has(d.data); }).each(drawNode);
     updateLegendCounts();
   }
 

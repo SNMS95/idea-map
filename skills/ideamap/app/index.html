@@ -267,6 +267,12 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 .legend-icon .ic-warn { fill: var(--warn); font-size: 14px; }
 .legend-icon .ic-fold { fill: var(--surface); stroke: var(--open-border); stroke-width: 1.2; }
 .legend-icon .ic-fold-text { fill: var(--muted); font-size: 11px; }
+.legend-icon .ic-progress-card { fill: var(--stage-in-progress-bg); stroke: var(--stage-in-progress-border); }
+.legend-icon .progress-ring { stroke: var(--stage-in-progress-text); }
+.legend-icon .progress-half { fill: var(--stage-in-progress-text); }
+.legend-icon .bar-off { stroke: var(--fg); }
+.legend-icon .bar-on { fill: var(--fg); }
+.legend-icon .edge-pill { stroke: var(--stage-not-started-border); }
 .legend-icon .ic-notes { fill: var(--muted); font-size: 7.5px; font-weight: 600; }
 /* standalone mode (a shared file): the unsaved-changes indicator and Save */
 #dirty { font-size: 12px; color: var(--muted); white-space: nowrap; }
@@ -452,6 +458,16 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 /* an idea added since the user last looked and not opened yet: a "NEW" pill on the card's top edge */
 #map .new-badge rect { fill: var(--accent); stroke: var(--surface); stroke-width: 1.5; }
 #map .new-badge text { fill: var(--on-accent); font-size: 8.5px; font-weight: 700; letter-spacing: 0.04em; }
+
+/* cues that do not rely on colour, on the card's bottom edge: confidence bars (Colour by Confidence) and the
+   in-progress half circle (Colour by Stage); each is hidden in the other colouring */
+#map:not([data-color-by="confidence"]) .conf-level, #map:not([data-color-by="stage"]) .progress-mark { display: none; }
+.edge-pill { fill: var(--surface); stroke: var(--card-border); stroke-width: 1.2; }
+.bar-on { fill: var(--card-text); }
+.bar-off { fill: none; stroke: var(--card-text); stroke-width: 0.9; }
+.progress-ring { fill: var(--surface); stroke: var(--card-text); stroke-width: 1.4; }
+.progress-half { fill: var(--card-text); }
+.legend-swatch .mini-icon { display: block; margin: 0 auto; }
 
 /* the legend's highlight: the other ideas and their links fade back */
 #map .node.dim:not(.selected) { opacity: 0.25; }

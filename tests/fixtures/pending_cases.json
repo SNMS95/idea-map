@@ -1,0 +1,467 @@
+[
+  {
+    "name": "an open question with undecided options is pending",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "a",
+        "parent": "q",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      },
+      {
+        "id": "b",
+        "parent": "q",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": [
+      "q"
+    ]
+  },
+  {
+    "name": "an open question whose options are all rejected is pending",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "a",
+        "parent": "q",
+        "kind": "option",
+        "status": "rejected",
+        "created": "2026-01-01T00:00:01"
+      },
+      {
+        "id": "b",
+        "parent": "q",
+        "kind": "option",
+        "status": "rejected",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": [
+      "q"
+    ]
+  },
+  {
+    "name": "an open question with a chosen option is not pending",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "a",
+        "parent": "q",
+        "kind": "option",
+        "status": "chosen",
+        "created": "2026-01-01T00:00:01"
+      },
+      {
+        "id": "b",
+        "parent": "q",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": []
+  },
+  {
+    "name": "a question marked chosen itself, no chosen option, is not pending",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "chosen",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "a",
+        "parent": "q",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": []
+  },
+  {
+    "name": "a rejected question with open options is not pending",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "rejected",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "a",
+        "parent": "q",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": []
+  },
+  {
+    "name": "a parked question with open options is not pending",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "parked",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "a",
+        "parent": "q",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": []
+  },
+  {
+    "name": "a question without children is not pending",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      }
+    ],
+    "pending": []
+  },
+  {
+    "name": "a question with no status line counts as open",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "a",
+        "parent": "q",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": [
+      "q"
+    ]
+  },
+  {
+    "name": "a question with an unknown status counts as open",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "maybe",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "a",
+        "parent": "q",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": [
+      "q"
+    ]
+  },
+  {
+    "name": "a question whose only child is a question is pending",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "sub",
+        "parent": "q",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      }
+    ],
+    "pending": [
+      "q"
+    ]
+  },
+  {
+    "name": "an option with children is never a decision",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "o",
+        "parent": "root",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      },
+      {
+        "id": "c",
+        "parent": "o",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": []
+  },
+  {
+    "name": "an orphan question with options is pending",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "lost",
+        "parent": "nowhere",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "a",
+        "parent": "lost",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": [
+      "lost"
+    ]
+  },
+  {
+    "name": "a cycle: the breaker question keeps its option and is pending",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "cyc-a",
+        "parent": "cyc-b",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "cyc-b",
+        "parent": "cyc-a",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": [
+      "cyc-a"
+    ]
+  },
+  {
+    "name": "ids named like Object members",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "constructor",
+        "parent": "root",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "__proto__",
+        "parent": "constructor",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      },
+      {
+        "id": "toString",
+        "parent": "root",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "hasOwnProperty",
+        "parent": "toString",
+        "kind": "option",
+        "status": "chosen",
+        "created": "2026-01-01T00:00:01"
+      },
+      {
+        "id": "valueOf",
+        "parent": "root",
+        "kind": "question",
+        "status": "chosen",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "x",
+        "parent": "valueOf",
+        "kind": "option",
+        "status": "open",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": [
+      "constructor"
+    ]
+  },
+  {
+    "name": "statuses are compared exactly: Chosen is not chosen",
+    "nodes": [
+      {
+        "id": "root",
+        "parent": "",
+        "kind": "topic",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "q",
+        "parent": "root",
+        "kind": "question",
+        "status": "open",
+        "created": "2026-01-01T00:00:00"
+      },
+      {
+        "id": "a",
+        "parent": "q",
+        "kind": "option",
+        "status": "Chosen",
+        "created": "2026-01-01T00:00:01"
+      }
+    ],
+    "pending": [
+      "q"
+    ]
+  }
+]

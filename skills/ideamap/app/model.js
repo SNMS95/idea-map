@@ -569,9 +569,11 @@
   ]);
 
   var MARKS = freeze([
-    { id: "selected", symbol: "Blue outline and soft glow", meaning: "The idea open in the editor, raised with its whole title and summary." },
+    { id: "selected", symbol: "Blue outline and soft glow", meaning: "The idea open in the editor, raised with up to three lines of title and five of summary." },
     { id: "focus", symbol: "Solid purple ring", meaning: "The focus: the idea you are working on now." },
     { id: "on-path", symbol: "Dashed purple ring, purple links", meaning: "The ideas on the path from the root to the focus." },
+    { id: "in-progress", symbol: "Half-filled circle, bottom edge", meaning: "Colour by Stage: in progress (it has a Work log), so it shows without colour too." },
+    { id: "confidence-level", symbol: "Three small bars, bottom edge", meaning: "Colour by Confidence: one filled bar is low, two medium, three high; no bars means not set." },
     { id: "new", symbol: "NEW", meaning: "Added since you last looked, and not opened yet. Selecting it clears the badge." },
     { id: "review", symbol: "Filled dot, top left", meaning: "New or changed since you last marked it reviewed." },
     { id: "incomplete", symbol: "Dotted circle, top right", meaning: "A template section is still empty (shown when zoomed in close)." },
@@ -603,6 +605,31 @@
     { title: "Proposed options", text: "Every alternative Claude proposes in the chat is added to the map as an open option. " +
       "Claude says so in one line that starts with \"Added to map:\"." }
   ]);
+
+  function labelOf(table, id, fallback) {
+    for (var i = 0; i < table.length; i++) if (table[i].id === id) return table[i].label;
+    return fallback;
+  }
+
+  /**
+   * A card's stage, confidence and NEW in words, for its tooltip (and, after its title, its aria-label), so
+   * none of them is told by colour alone: "Stage: In progress · Confidence: Low · NEW (not opened yet)".
+   * The topic is never coloured by confidence, so it has no confidence part.
+   */
+  function cardFacts(stage, confidence, isNew) {
+    var parts = ["Stage: " + labelOf(STAGES, stage, "Not started")];
+    if (stage !== "topic") parts.push("Confidence: " + labelOf(CONFIDENCES, confidence, "Not set"));
+    if (isNew) parts.push("NEW (not opened yet)");
+    return parts.join(" · ");
+  }
+
+  /** "<title>. <cardFacts>" (the title with its whitespace collapsed, else the id): a card's aria-label. */
+  function cardDescription(node, stage, confidence, isNew) {
+    var title = ownField(node, "title").replace(/\s+/g, " ").trim();
+    if (!title && node && typeof node.id === "string") title = node.id;
+    var stop = /[.?!…:]$/.test(title) ? " " : ". "; // "Which one? Stage: …", not "Which one?. Stage: …"
+    return (title ? title + stop : "") + cardFacts(stage, confidence, isNew);
+  }
 
   var nodeMaps = new WeakMap(); // nodes array -> nodeMap(nodes): stageOf is called once per idea
 
@@ -664,6 +691,14 @@
     return Array.from(out);
   }
 
+  /**
+   * The seen list to write when this page holds `current` and storage holds `stored` (another tab may have
+   * added ids since this page read it): both, each id once, capped as rememberSeen caps.
+   */
+  function mergeSeen(stored, current, liveIds, cap) {
+    return rememberSeen(stored, current, liveIds, cap);
+  }
+
   /** The stored seen list (JSON text) -> its string ids (at most SEEN_CAP, the newest), or null when unusable. */
   function parseSeen(text) {
     if (typeof text !== "string") return null;
@@ -680,7 +715,8 @@
 
   /**
    * `seenIds` plus `addIds` (each id once, the added ones last), at most `cap` (default SEEN_CAP): over it,
-   * the ids no longer in `liveIds` go first, then the oldest.
+   * the ids no longer in `liveIds` go first, then the oldest. So with more than SEEN_CAP ideas on the map the
+   * oldest seen ones are dropped from the list and show as NEW again (a deliberate bound on storage).
    */
   function rememberSeen(seenIds, addIds, liveIds, cap) {
     var limit = cap === undefined ? SEEN_CAP : cap;
@@ -701,11 +737,17 @@
     return list.length > limit ? list.slice(list.length - limit) : list;
   }
 
-  /** The questions that have options (children) but no `chosen` one, in map order (as lint's "decision pending"). */
+  /**
+   * The decisions still to make, in map order: questions whose own status is open (a missing or unknown status
+   * counts as open) that have children, none of them `chosen`. One rule with stageOf's "needs-decision" and
+   * card.py's lint "decision pending" (all held to tests/fixtures/pending_cases.json).
+   */
   function pendingDecisions(tree, nodes) {
     var byId = nodeMap(nodes);
     return mapOrder(tree).filter(function (id) {
       if (!byId.has(id) || ownField(byId.get(id), "kind") !== "question") return false;
+      var status = ownField(byId.get(id), "status");
+      if (status === "chosen" || status === "rejected" || status === "parked") return false;
       var kids = kidsOf(tree, id).filter(function (kid) { return byId.has(kid); });
       return kids.length > 0 && !kids.some(function (kid) { return ownField(byId.get(kid), "status") === "chosen"; });
     });
@@ -826,6 +868,9 @@
     unseenIds: unseenIds,
     parseSeen: parseSeen,
     rememberSeen: rememberSeen,
+    mergeSeen: mergeSeen,
+    cardFacts: cardFacts,
+    cardDescription: cardDescription,
     slugifyUnique: slugifyUnique,
     cleanValue: cleanValue,
     nowIso: nowIso,
