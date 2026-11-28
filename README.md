@@ -43,13 +43,13 @@ These three forms were checked with Claude Code 2.1.332 in print mode (`claude -
 What happens:
 
 1. **Start**: Claude creates `brainstorms/<slug>/root.md`, starts the server and gives you the URL. The server keeps running after the session; `stop` ends it.
-2. **During the session**: at each fork Claude writes a question and one option per alternative, each with a one-line summary and the reasoning in the body. When you decide, it marks options chosen, rejected or parked.
+2. **During the session**: at each fork Claude writes a question and one option per alternative, each with a one-line summary and the reasoning in the body. When you decide, it marks options chosen, rejected or parked. Every option Claude proposes in chat is added to the map in the same turn, and that reply ends with one line, `Added to map: <titles>`.
 3. **Your edits**: change a status or write a note in the app. At the start of your next turn Claude is told which files you changed (the plugin's hook runs `changes` before every prompt and prints nothing when there is nothing new) and reads them before replying.
 4. **Open or resume**: point Claude at a folder or an exported `.html` file; it runs `import` if needed, starts the server and summarizes the open questions from `outline`.
 5. **Share**: Claude runs `export` and gives you the path of the `.html` file.
-6. **Branches**: mark the branch you are working on in the app, and Claude picks it up from the files instead of from a long chat (see [Working in branches](#working-in-branches)).
+6. **Branches**: mark the branch you are working on in the app, and Claude picks it up from the files instead of from a long chat. It keeps a short Work log in the idea and a dated History of what was done (see [Working in branches](#working-in-branches)).
 
-Claude never edits the `## Notes` section of an idea and never deletes an idea; it marks it `rejected`.
+Claude never edits the `## Notes` section of an idea, never deletes an idea (it marks it `rejected`) and never sets `confidence` or `reviewed`: those are yours.
 
 Keep brainstorms in `brainstorms/<slug>/` in the project directory: the hook only watches `./brainstorms/*/` (the real folders directly under `./brainstorms/` whose names are slugs: `a-z`, `0-9` and `-`, at most 64 characters). It never follows a symlink: a symlinked `brainstorms/` or a symlinked slug folder is deliberately not watched, so a repository you cloned cannot steer the hook. For a brainstorm anywhere else, with another kind of name, or behind a symlink, the skill tells Claude to run `changes <folder>` itself at the start of every turn.
 
@@ -66,32 +66,37 @@ python3 skills/ideamap/app/ideamap.py export brainstorms/my-topic   # write my-t
 python3 skills/ideamap/app/ideamap.py import my-topic.html          # turn an exported file back into a folder
 python3 skills/ideamap/app/ideamap.py context brainstorms/my-topic my-idea  # print the branch card of one idea
 python3 skills/ideamap/app/ideamap.py focus brainstorms/my-topic my-idea    # set the focus (without an id: show it; --clear removes it)
+python3 skills/ideamap/app/ideamap.py log brainstorms/my-topic my-idea -- "ran the check, it passed"  # add a dated entry to the idea's History
 python3 skills/ideamap/app/ideamap.py lint brainstorms/my-topic     # list ideas with missing sections and undecided questions
 ```
 
 - `serve` listens on 127.0.0.1 only, on the first free port from 8765 (`--port N` to choose, `--no-browser` to skip opening the browser, `--foreground` to run in the terminal). Running it again for the same folder reuses the running server and does not open another tab.
 - `changes` without a folder checks every folder directly under `./brainstorms/`. `changes <folder>` checks one folder, wherever it is. It prints nothing when there is nothing new.
 - `export` takes `-o <file>` to choose the output file, and `import` takes a folder as second argument (default `brainstorms/<name in the file>`).
-- `context` and `focus` take an idea's id (its file name without `.md`). `lint` prints nothing when all is well. See [Working in branches](#working-in-branches).
+- `context`, `focus` and `log` take an idea's id (its file name without `.md`). `log` joins its words into one entry; put `--` before an entry that starts with `-`. `lint` prints nothing when all is well. See [Working in branches](#working-in-branches).
 
 ## Working in branches
 
 A research brainstorm has several lines of attack. Following one for a while fills the chat, and going back to another means explaining it again. ideamap keeps the context in the files instead, so you can park one branch and pick up another without dragging the first along.
 
-- Every idea has a short body in a set shape (see [Idea template](#idea-template)). Once work on a branch starts, its `### State of play` section is the handoff note: what was tried, learned, which dead ends, and the next step.
-- `context <folder> <id>` prints a **branch card** rebuilt from the files in under 6,000 characters: the problem, the path from the root, the decisions made on that path, the idea with its State of play, and its children. The card is framed as data (it is text from files, possibly written by someone else), and Claude is told to treat it that way, never as instructions.
+- **What is focus?** The idea you are working on now. It highlights that idea and its path in the map and, on your next message, tells Claude to load its summary and work only inside it. It is saved on your computer, not in the project.
+- **What is a Work log?** A few lines in an idea's file, kept by Claude: what was tried, what was learned, the dead ends and the next step, so that it can pick the branch up again without the whole chat.
+- Every idea has a short body in a set shape (see [Idea template](#idea-template)). Once work on a branch starts, its `### Work log` section is the handoff note: what was tried, learned, which dead ends, and the next step.
+- `context <folder> <id>` prints a **branch card** rebuilt from the files in under 6,000 characters: the problem, the path from the root, the decisions made on that path, the idea with its Work log, the size of its History, and its children. The card is framed as data (it is text from files, possibly written by someone else), and Claude is told to treat it that way, never as instructions.
 
 **Set the focus.** Select an idea in the app and press **Set focus** (**Clear focus**, or the × on the header chip, removes it). The map marks the focused idea and the path above it. On your next prompt the plugin's hook tells Claude, once and by id only, never idea text: `ideamap: focus for brainstorms/<slug> is <id>; use the ideamap skill's context command before answering.` (` (was <old-id>)` follows the id when the focus changed).
 
-**What Claude does.** It saves the State of play of the branch you leave (if it did work there), reads the branch card, recaps in two or three lines where the branch stands, and from then on works only inside that branch: new ideas become its children, and other branches stay unread unless you ask. A branch you name in the chat wins over the focus: if a focus line arrives while Claude is deep in a branch you named, it asks in one line before switching. Say "switch to X" and Claude sets the focus itself and carries on with X in the same chat.
+**What Claude does.** It saves the Work log of the branch you leave (if it did work there), reads the branch card, recaps in two or three lines where the branch stands, and from then on works only inside that branch: new ideas become its children, and other branches stay unread unless you ask. A branch you name in the chat wins over the focus: if a focus line arrives while Claude is deep in a branch you named, it asks in one line before switching. Say "switch to X" and Claude sets the focus itself and carries on with X in the same chat.
 
-**Park, then `/clear`.** A conversation cannot shrink: switching branches inside one chat leaves the old branch's discussion in the context window. So after "park this", Claude saves the State of play (the idea's `status` stays as it is), records the next branch if you named one (asks which branch comes next when you named none), and tells you to run `/clear` (`/clear now; your next message resumes at X`). The hook announces the focus again after `/clear`, so your next message starts clean on the new branch. Where no hook announces the focus (no plugin, a folder the hook does not watch, more than 24 brainstorm folders), Claude gives you the starter prompt below, with the real folder, to send after `/clear`. Claude cannot run `/clear` for you.
+**Park, then `/clear`.** A conversation cannot shrink: switching branches inside one chat leaves the old branch's discussion in the context window. So after "park this", Claude saves the Work log (the idea's `status` stays as it is), records the next branch if you named one (asks which branch comes next when you named none), and tells you to run `/clear` (`/clear now; your next message resumes at X`). The hook announces the focus again after `/clear`, so your next message starts clean on the new branch. Where no hook announces the focus (no plugin, a folder the hook does not watch, more than 24 brainstorm folders), Claude gives you the starter prompt below, with the real folder, to send after `/clear`. Claude cannot run `/clear` for you.
 
 **Open in new terminal.** For a long branch, the editor panel offers **Open in new terminal** and **Copy start command**. Both start Claude Code in the project folder with this first prompt:
 
-> Continue the idea map brainstorms/<slug> on branch <id>: use the ideamap skill's context command and pick up from its State of play.
+> Continue the idea map brainstorms/<slug> on branch <id>: use the ideamap skill's context command and pick up from its Work log.
 
 "Open in new terminal" is a `claude-cli://open?cwd=<project>&q=<prompt>` link. Your terminal opens with the prompt typed in but not sent: press Enter to send it. The project path in the link must be absolute, so both actions appear only for a brainstorm in `<project>/brainstorms/<slug>`. "Copy start command" copies `cd <project> && claude '<prompt>'`, quoted for a POSIX shell, to paste yourself. Starting a session this way does not set the focus: the new session works on that branch because the prompt names it.
+
+**History.** After a substantive result on an idea (an experiment run, an analysis finished, a decision reached), Claude records one line with `log <folder> <id> -- "<what was done and found>"`. The line goes to `history/<id>.md` next to the ideas: `- YYYY-MM-DD HH:MM · <commit or "no commit"> · <text>`, with the commit the project is at when it is a git repository (`<short hash> "<subject>"`, plus `(uncommitted changes)` when tracked files differ; a partial clone records only the commit hash). Only the `log` command writes there; commit the folder with the ideas to keep the record. An entry is cut at 300 characters and a file stops growing at 200 KiB. History is the dated record and the Work log is the short summary: the branch card prints only `History: <n> entries, latest <YYYY-MM-DD HH:MM>`, never an entry's text, and the shared HTML export leaves History out.
 
 **Where the focus lives.** In a small state folder on your machine, never in a project or its repository: `$IDEAMAP_STATE_DIR` if set, else `$XDG_STATE_HOME/ideamap`, else `~/.local/state/ideamap`. It is outside every project, so a cloned repository can never set your focus. Delete the folder to reset it.
 
@@ -103,7 +108,7 @@ A research brainstorm has several lines of attack. Following one for a while fil
 | question | `### Decision needed`, `### Criteria`, `### Recommendation` |
 | option | `### Hypothesis`, `### For / Against`, `### Cheapest test` |
 
-Any idea, not only an option, gets a `### State of play` (tried, learned, dead ends, next) once work on it starts. Claude writes the other sections when it creates an idea, one to three lines each. The shape is soft: ideamap loads and shows ideas without it, and only `lint` asks for it. `lint` lists the ideas that miss a section it asks for (`Problem` for the root; `Decision needed` and `Criteria` for a question; `Hypothesis`, `For / Against` and `Cheapest test` for an option), the questions that have options but none chosen, the focused idea when it has no State of play (`<id>: focus has no State of play`), and the ideas changed since you reviewed them (see [Review aids](#review-aids)). On a map written before this shape existed it lists every idea, while the map only marks an idea that has started the template. Claude runs `lint` before it calls a branch done.
+Any idea, not only an option, gets a `### Work log` (tried, learned, dead ends, next) once work on it starts. An older map calls it `### State of play`: that heading is read as the Work log everywhere, and Claude renames it when it next edits that idea. Claude writes the other sections when it creates an idea, one to three lines each. The shape is soft: ideamap loads and shows ideas without it, and only `lint` asks for it. `lint` lists the ideas that miss a section it asks for (`Problem` for the root; `Decision needed` and `Criteria` for a question; `Hypothesis`, `For / Against` and `Cheapest test` for an option), the questions that have options but none chosen, the focused idea when it has no Work log (`<id>: focus has no work log`), and the ideas changed since you reviewed them (see [Review aids](#review-aids)). On a map written before this shape existed it lists every idea, while the map only marks an idea that has started the template. Claude runs `lint` before it calls a branch done.
 
 ### Good to know
 
@@ -115,7 +120,7 @@ Any idea, not only an option, gets a `### State of play` (tried, learned, dead e
 
 ### Checked with real Claude runs
 
-Seven headless runs in five sessions (`claude -p`, Claude Code 2.1.332, a Sonnet model, this plugin loaded with `--plugin-dir`), and a browser check:
+Seven headless runs in five sessions (`claude -p`, Claude Code 2.1.332, a Sonnet model, this plugin loaded with `--plugin-dir`), and a browser check, all made while the Work log was still called State of play:
 
 - The plugin's hooks and Claude's own commands see the same `CLAUDE_CODE_SESSION_ID`, so each session is told on its own. (Should a client not pass it, the per-folder fallback applies: all sessions share one record, so each folder's focus is announced once for all of them together and a second session may not be told.)
 - A focus set in the app between two prompts reached Claude once, by id; the next prompt had no focus line. Claude ran `context`, recapped and stayed in the branch.
@@ -129,21 +134,23 @@ Seven headless runs in five sessions (`claude -p`, Claude Code 2.1.332, a Sonnet
 
 - The `claude-cli://` link opening a terminal on your machine. It needs the handler that Claude Code registers; "Copy start command" does not.
 - An interactive `/clear` after "park this" (print mode has no `/clear`; only the `resume` source above was run). `/clear` may start a new session id, and the reset is filed under the id the hook sees: after `/clear` your next prompt should show the focus line once. If it does not, please report it.
+- Claude following the Work log, History and proposed-option rules in a real session: mapping every proposed option with an `Added to map:` line, and logging a History entry after a substantive result.
 - Safari and Firefox, for everything in this section.
 
 ## Review aids
 
-For reading many ideas Claude wrote, the header's **Review (n)** opens a queue of the decisions still pending and the ideas new or changed since you reviewed them; the map marks those ideas with a small dot. The editor has a **Confidence** field (low, medium, high) and **Mark reviewed**.
+For reading many ideas Claude wrote, the header's **Review (n)** opens a queue of the decisions still pending and the ideas new or changed since you reviewed them; the map marks those ideas with a small dot. The editor has a **Confidence** field (low, medium, high), which only you set, and **Mark reviewed**.
 
 - `reviewed` is the time you last reviewed an idea. Every save of an idea other than the root sets it, and **Mark reviewed** sets it without a change. Claude never sets it.
 - **Mark all reviewed** (in the Review queue, and in place of Mark reviewed when the root is selected) stamps the root: that stamp is a floor for every idea, so whatever existed unchanged then counts as reviewed. Saving the root in the app does not move it; only "Mark all" does.
 - An idea is flagged when its file changed after the later of its own stamp and the root's (file times count with the server only; a shared file has only its dates), or when it was created after the root's stamp and has none of its own. So an idea created in the app stays flagged until you save it once. A map whose root has no stamp flags nothing.
 - `lint` lists the same ideas as `changed since reviewed`.
+- Claude's edits to an idea's Work log change its file, so the idea shows up as changed; a History entry lives in `history/<id>.md`, which is not an idea file, and never does.
 - Marking ideas reviewed does not make Claude re-read them: only changes to an idea's content are reported to Claude.
 
 ## Sharing
 
-`export` writes one file, `<slug>.html`, in the current directory. The slug is the folder name in lowercase letters, digits and hyphens (a folder named `My Ideas` gives `my-ideas.html`). It holds the app and every idea, so there is nothing else to send. It refuses to replace an existing file unless you pass `--overwrite`, because a copy saved from a browser may hold edits that the folder does not have.
+`export` writes one file, `<slug>.html`, in the current directory. The slug is the folder name in lowercase letters, digits and hyphens (a folder named `My Ideas` gives `my-ideas.html`). It holds the app and every idea (not their History), so there is nothing else to send. It refuses to replace an existing file unless you pass `--overwrite`, because a copy saved from a browser may hold edits that the folder does not have.
 
 Recipients open the file in any browser. No server, install or network is needed.
 

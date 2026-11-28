@@ -385,7 +385,7 @@
     var ok = [slug, id].every(function (s) { return typeof s === "string" && s.length <= NAME_MAX && ID_RE.test(s); });
     if (!ok) return null;
     return "Continue the idea map brainstorms/" + slug + " on branch " + id +
-      ": use the ideamap skill's context command and pick up from its State of play.";
+      ": use the ideamap skill's context command and pick up from its Work log.";
   }
 
   /** `s` as one POSIX shell word in single quotes ("'" as '\''); null for non-text or control characters. */

@@ -408,7 +408,13 @@ test("pathTo returns root..id, [] for unknown, and survives ids like constructor
 });
 
 const PROMPT_FOR = (slug, id) => "Continue the idea map brainstorms/" + slug + " on branch " + id +
-  ": use the ideamap skill's context command and pick up from its State of play.";
+  ": use the ideamap skill's context command and pick up from its Work log.";
+
+test("starterPrompt ends by pointing at the Work log, not at the old State of play", () => {
+  const prompt = M.starterPrompt("research-demo", "calibration");
+  assert.ok(prompt.endsWith("pick up from its Work log."), prompt);
+  assert.ok(!prompt.includes("State of play"), prompt);
+});
 
 test("starterPrompt only for slug-shaped input and never includes a title", () => {
   assert.equal(M.starterPrompt("research-demo", "calibration"), PROMPT_FOR("research-demo", "calibration"));
@@ -456,7 +462,7 @@ test("startCommand and launchLink encode a project path with spaces and quotes a
   assert.equal(cmd, "cd " + M.shellQuote(project) + " && claude " + M.shellQuote(prompt));
   assert.equal(cmd, "cd '/Users/me/My Project'\\''s \"best\" $(x) `y`' && claude 'Continue the idea map " +
     "brainstorms/research-demo on branch calibration: use the ideamap skill'\\''s context command and pick up " +
-    "from its State of play.'");
+    "from its Work log.'");
   // what a shell makes of the command's two arguments
   const parts = execFileSync("sh", ["-c", "printf '%s\\n' " + M.shellQuote(project) + " " + M.shellQuote(prompt)],
     { encoding: "utf8" });

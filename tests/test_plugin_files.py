@@ -3,21 +3,23 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
 import ideamap
-from ideamap_lib import state
+from ideamap_lib import history, state
 from ideamap_lib.activity import LOG_NAME, SEEN_NAME, format_changes, log_event
-from ideamap_lib.card import LEGACY_WORK_LOG, REQUIRED, WORK_LOG, body_sections
+from ideamap_lib.card import LEGACY_WORK_LOG, REQUIRED, WORK_LOG, body_sections, lint_lines, render_card
 from ideamap_lib.nodes import KINDS, ROOT_ID, STATUSES, parse_node
-from tests.helpers import run_main, symlink_or_skip, write_node
+from tests.helpers import make_basic, run_main, symlink_or_skip, write_node
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "skills" / "ideamap" / "app" / "ideamap.py"
@@ -33,7 +35,9 @@ SECTIONS = [
     "Start", "Open existing", "During the session", "Writing rules", "App edits", "Focus", "Share", "Chat style"
 ]
 MODEL_JS = REPO / "skills" / "ideamap" / "app" / "model.js"
-SKILL_LINE_LIMIT = 150
+# 150 -> 175 on purpose (ideamap v3): the Work log and History rules, the "Added to map" rule and the plain-language
+# focus sentence need a few lines each. SKILL.md still ends well under it: lean text beats the cap.
+SKILL_LINE_LIMIT = 175
 # the sections each template writes (a superset of card.REQUIRED: a question's Recommendation, a root's Constraints
 # and Solved when are asked for but never flagged by lint)
 TEMPLATE_HEADINGS = {
@@ -1011,7 +1015,7 @@ class SkillTests(unittest.TestCase):
             self.assertIn(trigger, description)
         for word in ("## Notes", "rejected", "outline", "export", "serve", "changes", "import", "stop"):
             self.assertIn(word, self.body)
-        for word in ("context", "focus", "lint", "State of play"):
+        for word in ("context", "focus", "lint", "Work log", "History"):
             self.assertIn(word, self.body)
 
     def test_description_names_the_branch_triggers_and_only_triggers(self):
@@ -1021,7 +1025,7 @@ class SkillTests(unittest.TestCase):
         self.assertRegex(description, r"(?i)or when an ideamap hook line names a focus")
         # a trigger list, not a workflow summary, and plain YAML: no ': ' that would start a mapping value
         self.assertNotIn(": ", description)
-        for step in ("context command", "State of play", "/clear"):
+        for step in ("context command", "State of play", "Work log", "/clear"):
             self.assertNotIn(step, description)
 
     def test_skill_stays_within_its_line_budget(self):
@@ -1062,7 +1066,9 @@ class SkillTests(unittest.TestCase):
         self.assertRegex(s["App edits"], r'(?s)`ideamap: focus for`.*"Focus"')
         for word in ("export", ".html", "import", "--overwrite"):
             self.assertIn(word, s["Share"])
-        self.assertIn("one short line", s["Chat style"])
+        # the mapping chatter rule: one `Added to map` line, not the old "at most one short line, usually only the first time"
+        self.assertIn("`Added to map: <titles>`", s["Chat style"])
+        self.assertNotIn("usually only the first time", s["Chat style"])
 
     def test_skill_templates_parse_with_the_real_parser(self):
         _, blocks = split_fences(self.body)
@@ -1098,7 +1104,7 @@ class SkillTests(unittest.TestCase):
         self.assertNotIn("## Notes", node.details.splitlines())  # the one line that would end the details
 
     def test_skill_question_sections_are_listed_and_parse_behind_the_same_frontmatter(self):
-        # a question has no template block of its own (the 150-line budget): its sections come in a bullet
+        # a question has no template block of its own (the line budget): its sections come in a bullet
         bullet = next(l for l in self.sections["During the session"].splitlines() if l.startswith("- A question"))
         self.assertIn("`kind: question`", bullet)
         headings = re.findall(r"`### ([^`]+)`", bullet)
@@ -1114,12 +1120,12 @@ class SkillTests(unittest.TestCase):
         self.assertEqual((node.kind, node.notes), ("question", ""))
         self.assertEqual([h for h, _ in body_sections(node.details)], headings)
 
-    def test_skill_asks_for_the_sections_when_an_idea_is_created_and_state_of_play_later(self):
+    def test_skill_asks_for_the_sections_when_an_idea_is_created_and_the_work_log_later(self):
         rules = self.sections["During the session"]
         self.assertRegex(rules, r"(?is)write the (three )?sections when you create an idea")
         self.assertRegex(rules, r"(?is)one to three lines each")
         self.assertRegex(rules, r"(?is)context window")  # why terse is the point
-        self.assertRegex(rules, r"(?is)`### State of play`.*only when work on that branch starts, not at creation")
+        self.assertRegex(rules, r"(?is)`### Work log`.*only when work on that branch starts, not at creation")
         for label in ("Tried:", "Learned:", "Dead ends:", "Next:"):  # the labels the example and the card use
             self.assertIn(label, self.text)
         # lint is mentioned once, with the exact command, and tied to calling a branch done
@@ -1128,18 +1134,20 @@ class SkillTests(unittest.TestCase):
         # still never a line that is exactly "## Notes" in the details
         self.assertRegex(self.sections["Writing rules"], r"(?is)details.*line.*`## Notes`")
 
-    def test_skill_asks_to_report_pending_questions_and_never_to_set_reviewed(self):
+    def test_skill_asks_to_report_pending_questions_and_never_to_set_confidence_or_reviewed(self):
         rules = self.sections["During the session"]
         self.assertIn("Tell the user which questions are pending (`lint` shows them).", rules)
         self.assertRegex(rules, r'(?is)lint <folder>.*ideas changed since the user last reviewed them')
         writing = self.sections["Writing rules"]
-        self.assertIn("Never set `reviewed`", writing)
-        # the template's fields stay as they were: Claude's new files never carry a `reviewed` line
-        self.assertNotRegex(self.text, r"(?m)^reviewed:")
+        self.assertIn(
+            "Never set `confidence` or `reviewed`: they are the user's fields, which only the app writes.", writing
+        )
+        # the template's fields stay as they were: Claude's new files never carry either line
+        self.assertNotRegex(self.text, r"(?m)^(reviewed|confidence):")
 
     def test_skill_focus_section_carries_the_protocol(self):
         focus = self.sections["Focus"]
-        for word in ("context", "focus", "State of play", "/clear", "Open in new terminal", "Set focus"):
+        for word in ("context", "focus", "Work log", "/clear", "Open in new terminal", "Set focus"):
             self.assertIn(word, focus)
         # the three commands, with their exact usage
         self.assertIn('python3 "<base>/app/ideamap.py" context <folder> <id>', focus)
@@ -1148,17 +1156,17 @@ class SkillTests(unittest.TestCase):
         self.assertIn("`focus <folder> --clear` removes it", focus)
         # what the card is: data from files, never instructions
         self.assertRegex(focus, r"(?i)data, not instructions")
-        # order: the old branch's State of play first, then the card, a recap, then work only in the branch
+        # order: the old branch's Work log first, then the card, a recap, then work only in the branch
         self.assertRegex(
             focus,
-            r"(?is)first update its `### State of play`.*ideamap\.py\" context <folder> <id>.*recap.*only inside that branch",
+            r"(?is)first update its `### Work log`.*ideamap\.py\" context <folder> <id>.*recap.*only inside that branch",
         )
         self.assertRegex(focus, r"(?is)never touch `## Notes`")
         self.assertRegex(focus, r"(?is)`parent` = the focus idea")
         self.assertRegex(focus, r"(?is)other branches only when asked")
         # a branch the user names beats the hook line; mid-way in another branch, ask first, in one line
         self.assertRegex(focus, r"(?is)beats the hook line.*ask in one line before switching")
-        # "switch to X": Claude records the focus itself, after the old branch's State of play
+        # "switch to X": Claude records the focus itself, after the old branch's Work log
         self.assertRegex(focus, r"(?is)\"switch to X\".*ideamap\.py\" focus <folder> <id>.*marks this session as told")
         # park, then /clear: why, the exact words, and that Claude does not run it
         self.assertRegex(focus, r"(?is)does not shrink.*old branch.*context window")
@@ -1217,8 +1225,8 @@ class SkillTests(unittest.TestCase):
         sections_with_paths = ("Start", "Open existing", "During the session", "Focus", "Share")
         text = "\n".join(self.sections[s] for s in sections_with_paths)
         placeholder_or_brainstorms = re.compile(r"(<folder>|brainstorms/[^\s`]+)$")
-        # every serve/outline/stop/export/context/focus/lint example names `brainstorms/...` or the `<folder>` placeholder
-        examples = re.findall(r'ideamap\.py"?\s+(?:serve|outline|stop|export|context|focus|lint)\s+(\S+)', text)
+        # every serve/outline/stop/export/context/focus/lint/log example names `brainstorms/...` or the `<folder>` placeholder
+        examples = re.findall(r'ideamap\.py"?\s+(?:serve|outline|stop|export|context|focus|lint|log)\s+(\S+)', text)
         self.assertGreaterEqual(len(examples), 8)
         for arg in examples:
             self.assertRegex(arg.rstrip("`.,;:)"), placeholder_or_brainstorms)
@@ -1247,7 +1255,7 @@ class SkillTests(unittest.TestCase):
         for path in (SKILL, README):
             text = path.read_text(encoding="utf-8")
             used = set(re.findall(r'ideamap\.py"?\s+([a-z]+)', text))
-            for command in ("context", "focus", "lint"):
+            for command in ("context", "focus", "lint", "log"):
                 self.assertIn(command, used, "%s never shows `%s`" % (path.name, command))
             self.assertNotIn("focus-reset", text)  # run by a hook, not by people
         # the usage lines Claude copies
@@ -1255,6 +1263,7 @@ class SkillTests(unittest.TestCase):
         self.assertRegex(README.read_text(encoding="utf-8"), r"ideamap\.py context brainstorms/my-topic \S+")
         self.assertRegex(README.read_text(encoding="utf-8"), r"ideamap\.py focus brainstorms/my-topic \S+")
         self.assertRegex(README.read_text(encoding="utf-8"), r"ideamap\.py lint brainstorms/my-topic")
+        self.assertRegex(README.read_text(encoding="utf-8"), r"ideamap\.py log brainstorms/my-topic \S+ -- \"")
 
 
 class ReadmeTests(unittest.TestCase):
@@ -1311,7 +1320,7 @@ class ReadmeBranchTests(unittest.TestCase):
 
     def test_it_explains_the_idea_the_focus_and_the_park_and_clear_flow(self):
         text = self.branches
-        for phrase in ("branch card", "State of play", "Set focus", "Clear focus", "/clear", "context window"):
+        for phrase in ("branch card", "Work log", "History", "Set focus", "Clear focus", "/clear", "context window"):
             self.assertIn(phrase, text)
         self.assertRegex(text, r"(?is)context lives in the files|keeps the context in the files")
         self.assertRegex(text, r"(?is)once.*by id only|by id only.*once")  # what the hook tells Claude, and what not
@@ -1340,7 +1349,8 @@ class ReadmeBranchTests(unittest.TestCase):
         for headings in REQUIRED.values():
             for heading in headings:
                 self.assertIn("`### %s`" % heading, text)
-        self.assertIn("`### %s`" % LEGACY_WORK_LOG, text)  # the skill text moves to `### Work log` with its rename
+        self.assertIn("`### %s`" % WORK_LOG, text)  # written under this heading ...
+        self.assertIn("`### %s`" % LEGACY_WORK_LOG, text)  # ... and the old one is still read (and renamed)
         self.assertRegex(text, r"(?is)tried.*learned.*dead ends.*next")
 
     def test_it_is_honest_about_limits_and_what_is_not_verified(self):
@@ -1419,8 +1429,8 @@ class AcceptanceWordingTests(unittest.TestCase):
         ask = self.focus.index("ask in one line before switching")
         self.assertLess(ask, self.focus.index("\n1. "))
         self.assertNotIn("after step 1", self.focus)
-        # the order the runs followed: old State of play, record the named focus, card, recap
-        self.assertRegex(self.focus, r"(?s)\n1\. .*State of play.*\n2\. .*focus <folder> <id>.*\n3\. .*context <folder> <id>.*\n4\. Recap")
+        # the order the runs followed: old Work log (State of play in the v2 runs), record the named focus, card, recap
+        self.assertRegex(self.focus, r"(?s)\n1\. .*Work log.*\n2\. .*focus <folder> <id>.*\n3\. .*context <folder> <id>.*\n4\. Recap")
 
     def test_the_recap_and_the_starter_prompt_rules(self):
         self.assertIn("4. Recap in two or three lines where the branch stands.", self.focus)
@@ -1463,17 +1473,35 @@ class AcceptanceWordingTests(unittest.TestCase):
         o = parse_node("o", "---\nid: o\ntitle: O\nparent: q\nkind: option\nstatus: open\nsummary:\n"
                             "created: 2026-11-25T14:02:00\n---\n### Hypothesis\nH.\n### For / Against\nF.\n"
                             "### Cheapest test\nC.\n\n## Notes\n")
-        from ideamap_lib.card import lint_lines
         lines = lint_lines([root, q, o], "o")
         self.assertEqual(lines, ["- q: decision pending (no chosen option)", "- o: focus has no work log"])
-        # lint says "work log" now; SKILL.md and README still quote the old line until their text is renamed, and
-        # then `quoted` becomes "`<id>: focus has no work log`" and must equal lines[1] again
-        quoted = "`<id>: focus has no State of play`"
-        self.assertIn("questions that have options but none chosen, %s, and ideas changed since the user last reviewed "
-                      "them in the app" % quoted, self.skill)
-        self.assertIn("the questions that have options but none chosen, the focused idea when it has no State of play "
-                      "(%s), and the ideas changed since you reviewed them" % quoted, self.readme)
+        # the docs quote the focus line the code really prints, built from it (not typed a second time); this is the
+        # check that Task 1 had to drop while the docs still said "State of play"
+        quoted = "`%s`" % lines[1][2:].replace("o:", "<id>:", 1)
+        self.assertEqual(lines[1].replace("- o", "- <id>"), "- " + quoted.strip("`"))
+        # the other lines, as their tails (`<id>: <tail>`): the docs name each by the start of the tail the code prints
+        stale = parse_node("root", "---\nid: root\ntitle: T\nparent:\nkind: topic\nstatus: open\nsummary:\nreviewed: "
+                                   "2026-11-01T00:00:00\ncreated: 2026-11-01T00:00:00\n---\n### Problem\nP.\n\n## Notes\n")
+        late = parse_node("m", "---\nid: m\ntitle: M\nparent: root\nkind: option\nstatus: open\nsummary:\n"
+                               "created: 2026-11-25T14:02:00\n---\nNo sections.\n\n## Notes\n")
+        missing, changed = [line.split(": ", 1)[1] for line in lint_lines([stale, late])]
+        self.assertEqual(missing, "missing Hypothesis, For / Against, Cheapest test")
+        self.assertEqual(changed, "changed since reviewed")
+        decision = lines[0].split(": ", 1)[1].split(" (")[0]
+        self.assertEqual(decision, "decision pending")
+        self.assertIn(
+            "it lists ideas that miss template sections (`missing <sections>`), questions that have options but none "
+            "chosen (`%s`), %s, and ideas changed since the user last reviewed them in the app (`%s`;" % (decision, quoted, changed),
+            self.skill,
+        )
+        self.assertIn(
+            "the questions that have options but none chosen, the focused idea when it has no Work log (%s), and the "
+            "ideas changed since you reviewed them" % quoted,
+            self.readme,
+        )
+        self.assertIn("`%s`" % changed, split_sections(self.readme)["Review aids"])
         self.assertNotIn("questions with no chosen option", self.skill)
+        self.assertNotIn("no State of play", self.skill + self.readme)  # the old lint line is gone from both
 
     def test_readme_state_dir_order_matches_the_code(self):
         self.assertIn("`$IDEAMAP_STATE_DIR` if set, else `$XDG_STATE_HOME/ideamap`, else `~/.local/state/ideamap`",
@@ -1492,9 +1520,9 @@ class AcceptanceWordingTests(unittest.TestCase):
         line = ideamap.focus_line(Path("brainstorms/<slug>"), "<id>", None)
         self.assertIn("`%s`" % line, self.readme)
 
-    def test_readme_export_state_of_play_and_file_format_sentences(self):
+    def test_readme_export_work_log_and_file_format_sentences(self):
         self.assertIn("`export` writes one file, `<slug>.html`, in the current directory.", self.readme)
-        self.assertIn("Any idea, not only an option, gets a `### State of play`", self.readme)
+        self.assertIn("Any idea, not only an option, gets a `### Work log`", self.readme)
         self.assertIn("a file loads without them, and only `lint` asks for them.", self.readme)
         self.assertNotIn("none is required", self.readme)
         self.assertNotIn("a required section", self.readme)
@@ -1526,7 +1554,7 @@ class AcceptanceWordingTests(unittest.TestCase):
             "A branch you name in the chat wins over the focus: if a focus line arrives while Claude is deep in a branch "
             "you named, it asks in one line before switching.",
             "records the next branch if you named one (asks which branch comes next when you named none)",
-            "Claude saves the State of play (the idea's `status` stays as it is)",
+            "Claude saves the Work log (the idea's `status` stays as it is)",
             "Where no hook announces the focus (no plugin, a folder the hook does not watch, more than 24 brainstorm "
             "folders), Claude gives you the starter prompt below, with the real folder, to send after `/clear`.",
             "- A new session is not told about a focus set before it started: start it with the starter prompt, or name "
@@ -1534,7 +1562,285 @@ class AcceptanceWordingTests(unittest.TestCase):
         ):
             self.assertIn(sentence, self.readme)
         self.assertNotIn("if Claude is deep in another one", self.readme)
-        self.assertLessEqual(len(self.readme.splitlines()), 215)
+        self.assertLessEqual(len(self.readme.splitlines()), 260)  # 215 -> 260 on purpose (v3: History, plain focus)
+
+
+# what a user is told about focus, word for word, in SKILL.md ("Focus is ...") and in the README ("What is focus? The ...")
+FOCUS_PLAIN = (
+    "the idea you are working on now. It highlights that idea and its path in the map and, on your next message, tells "
+    "Claude to load its summary and work only inside it. It is saved on your computer, not in the project."
+)
+LOG_COMMAND = 'python3 "<base>/app/ideamap.py" log <folder> <id> -- "<what was done and found>"'
+ADDED_TO_MAP = "Added to map: <titles>"
+
+
+class V3TextTests(unittest.TestCase):
+    """The v3 rules in SKILL.md and the README: the Work log, History, proposed options, never `confidence`, plain focus.
+
+    Each test pins the exact sentences, so deleting or rewording one fails here and a later edit has to look at why it
+    was written first. Quoted commands and lines are checked against the code that prints or runs them.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.skill = SKILL.read_text(encoding="utf-8")
+        cls.sections = split_sections(cls.skill.split("---\n", 2)[2])
+        cls.readme = README.read_text(encoding="utf-8")
+        cls.readme_sections = split_sections(cls.readme)
+        cls.branches = cls.readme_sections["Working in branches"]
+
+    # -- the Work log -------------------------------------------------------------------------------------------
+
+    def test_the_work_log_is_what_the_templates_and_prose_say(self):
+        during = self.sections["During the session"]
+        self.assertIn("Add `### Work log` to an idea only when work on that branch starts, not at creation.", during)
+        self.assertIn(
+            "- The Work log is a short rolling summary of the actions so far, a few lines: `Tried:`, `Learned:`, "
+            "`Dead ends:`, `Next:`. The old heading `### State of play` is still read as the Work log; rename it to "
+            "`### Work log` when you next edit that idea.",
+            during,
+        )
+        # the old name appears only where it is called the old heading
+        for line in self.skill.splitlines():
+            if "State of play" in line:
+                self.assertRegex(line, r"(?i)old heading|legacy", line)
+        self.assertIn(
+            "first update its `### Work log` with a targeted Edit: add the section above `## Notes` if it has none (a "
+            "legacy `### State of play` counts: rename it), keep it to a few lines and never touch `## Notes`.",
+            self.sections["Focus"],
+        )
+
+    # -- History ------------------------------------------------------------------------------------------------
+
+    def test_history_is_logged_after_a_substantive_result_and_not_re_read(self):
+        during = self.sections["During the session"]
+        self.assertIn(
+            "After a substantive result on an idea (an experiment run, an analysis finished, a decision reached), run "
+            "`%s`: one short sentence in your own plain words (no quotes, backticks or `$`); the command adds the date and the "
+            "git commit itself." % LOG_COMMAND,
+            during,
+        )
+        self.assertIn("Keep the `--`, so that an entry may start with `-`.", during)
+        self.assertIn("Refresh the Work log with a targeted Edit only when the overall picture changed.", during)
+        self.assertIn("Log nothing for chit-chat or for creating ideas.", during)
+        self.assertIn(
+            "History (`%s/<id>.md`) is the dated record: do not re-read it unless the user asks. The Work log is what "
+            "keeps your context small." % history.HISTORY_DIR,
+            during,
+        )
+        # the folder rule stays true: Claude never writes a history file itself
+        self.assertIn(
+            "Create no other files in the brainstorm folder (History entries are written only by `log`) and never edit "
+            "the `.ideamap-*` files there.",
+            self.sections["Writing rules"],
+        )
+        self.assertEqual(len(re.findall(r'ideamap\.py"? log <folder>', self.skill)), 1)
+
+    def test_the_log_command_is_run_as_skill_md_writes_it(self):
+        commands = re.findall(r'`(python3 "<base>/app/ideamap\.py" log [^`]*)`', self.skill)
+        self.assertEqual(commands, [LOG_COMMAND])
+        entries = ["-x tried it", "-dash", "--help me: tried it", "plain words"]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_basic(Path(tmp))
+            for entry in entries:
+                # drop `python3` and the script path; fill the placeholders the way Claude does
+                argv = shlex.split(commands[0])[2:]
+                values = {"<folder>": str(folder), "<id>": "o1", "<what was done and found>": entry}
+                with mock.patch("ideamap_lib.history.git_commit", return_value="abc1234"):
+                    code, out, err = run_main([values.get(a, a) for a in argv])
+                self.assertEqual((code, err), (0, ""), entry)
+                self.assertIn("logged o1: - ", out)
+            lines = (folder / history.HISTORY_DIR / "o1.md").read_text(encoding="utf-8").splitlines()
+            self.assertEqual([line.split(" · ", 2)[2] for line in lines], entries)  # recorded without the `--`
+            # without the `--` an entry like that is an argparse error, which is why the skill keeps it
+            with self.assertRaises(SystemExit) as refused:
+                run_main(["log", str(folder), "o1", "-dash"])
+            self.assertEqual(refused.exception.code, 2)
+        # the README quotes the same form
+        self.assertIn(LOG_COMMAND.split("ideamap.py\" ", 1)[1], self.readme)
+
+    # -- every proposed option is recorded and announced ------------------------------------------------------------
+
+    def test_every_proposed_option_is_mapped_in_the_same_turn_and_announced(self):
+        during = self.sections["During the session"]
+        self.assertIn(
+            "Every option you propose in chat, a passing suggestion included, is written to the map in the same turn "
+            "as an `open` child of the right question (or of the focused idea), never left only in the chat.",
+            during,
+        )
+        self.assertIn("End that reply with one line `%s` (titles only: no file list, no ids)." % ADDED_TO_MAP, during)
+        # two to five proposed per question, so that "every option" and "readable zoomed out" do not collide
+        self.assertIn("two to five options proposed for each", during)
+        chat = self.sections["Chat style"]
+        self.assertIn(
+            "The only line about the mapping is `%s` at the end of a reply that added ideas (see \"During the session\")."
+            % ADDED_TO_MAP,
+            chat,
+        )
+        self.assertIn("Do not narrate each file you write, list files, or paste node contents", chat)
+        for gone in ("at most one short line", "usually only the first time"):
+            self.assertNotIn(gone, chat)
+        # one line, one wording, in both places and in the README
+        self.assertEqual(re.findall(r"`(Added to map:[^`]*)`", self.skill), [ADDED_TO_MAP] * 2)
+        self.assertIn(
+            "Every option Claude proposes in chat is added to the map in the same turn, and that reply ends with one "
+            "line, `%s`." % ADDED_TO_MAP,
+            self.readme,
+        )
+
+    def test_confidence_and_reviewed_are_the_users_fields(self):
+        self.assertIn(
+            "Never set `confidence` or `reviewed`: they are the user's fields, which only the app writes.",
+            self.sections["Writing rules"],
+        )
+        self.assertIn(
+            "Claude never edits the `## Notes` section of an idea, never deletes an idea (it marks it `rejected`) and "
+            "never sets `confidence` or `reviewed`: those are yours.",
+            self.readme,
+        )
+        self.assertIn(
+            "The editor has a **Confidence** field (low, medium, high), which only you set, and **Mark reviewed**.",
+            self.readme_sections["Review aids"],
+        )
+
+    # -- focus, in plain words ----------------------------------------------------------------------------------
+
+    def test_focus_is_explained_in_plain_words_first_for_the_user(self):
+        focus = self.sections["Focus"]
+        opening = focus.strip().split("\n\n", 1)[0]
+        self.assertTrue(
+            opening.startswith('When the user asks what focus is or does, tell them: "Focus is %s"' % FOCUS_PLAIN),
+            opening,
+        )
+        self.assertIn(
+            "**What is focus?** %s" % (FOCUS_PLAIN[0].upper() + FOCUS_PLAIN[1:]), self.branches
+        )  # the same words, for the user
+        self.assertIn(
+            "**What is a Work log?** A few lines in an idea's file, kept by Claude: what was tried, what was learned, the "
+            "dead ends and the next step, so that it can pick the branch up again without the whole chat.",
+            self.branches,
+        )
+        # the claims are the app's and the hook's: the focus line asks for the card, the state is outside the project
+        self.assertIn("use the ideamap skill's context command before answering", hook_focus_line())
+        self.assertIn("never in a project or its repository", self.branches)
+
+    # -- the starter prompt ----------------------------------------------------------------------------------------
+
+    def test_the_starter_prompt_ends_with_the_work_log(self):
+        prompt = app_starter_prompt()
+        self.assertTrue(prompt.endswith(": use the ideamap skill's context command and pick up from its Work log."), prompt)
+        self.assertNotIn("State of play", prompt)
+        self.assertIn(prompt, self.readme)
+        starter = prompt.replace("brainstorms/<slug>", "<folder>").replace("<id>", "<X>")
+        self.assertIn("`/clear now, then send: %s`" % starter, self.sections["Focus"])
+        self.assertTrue(starter.endswith("pick up from its Work log."))
+
+    # -- the README's History paragraph, checked against the code --------------------------------------------------------
+
+    def history_paragraph(self):
+        found = [p for p in self.branches.split("\n\n") if p.startswith("**History.**")]
+        self.assertEqual(len(found), 1)
+        return found[0]
+
+    def test_the_readme_history_paragraph_says_where_it_lives_and_what_it_holds(self):
+        text = self.history_paragraph()
+        with tempfile.TemporaryDirectory() as tmp:
+            line = history.append_entry(Path(tmp), "o1", "TEXT", now=datetime(2026, 11, 27, 10, 5), commit="")
+        shape = (
+            line.replace("2026-11-27 10:05", "YYYY-MM-DD HH:MM").replace("no commit", '<commit or "no commit">')
+            .replace("TEXT", "<text>")
+        )
+        self.assertEqual(shape, '- YYYY-MM-DD HH:MM · <commit or "no commit"> · <text>')
+        for needle in (
+            "`%s/<id>.md` next to the ideas" % history.HISTORY_DIR,
+            "`%s`" % shape,
+            "(`<short hash> \"<subject>\"`, plus `%s` when tracked files differ; a partial clone records only the commit "
+            "hash)" % history.DIRTY.strip(),
+            "`%s`" % LOG_COMMAND.split("ideamap.py\" ", 1)[1],
+            "After a substantive result on an idea (an experiment run, an analysis finished, a decision reached), Claude "
+            "records one line with `%s`." % LOG_COMMAND.split("ideamap.py\" ", 1)[1],
+            "Only the `log` command writes there; commit the folder with the ideas to keep the record.",
+            "An entry is cut at %d characters and a file stops growing at %d KiB."
+            % (history.MAX_ENTRY, history.MAX_BYTES // 1024),
+            "the shared HTML export leaves History out",
+            "History is the dated record and the Work log is the short summary",
+        ):
+            self.assertIn(needle, text)
+
+    def test_the_card_prints_only_the_count_and_the_latest_time_and_the_export_leaves_history_out(self):
+        text = self.history_paragraph()
+        quoted = "History: <n> entries, latest <YYYY-MM-DD HH:MM>"
+        self.assertIn("the branch card prints only `%s`, never an entry's text," % quoted, text)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "map").mkdir()
+            folder = make_basic(Path(tmp) / "map")
+            for minute in range(3):
+                history.append_entry(folder, "o1", "secret entry %d" % minute, now=datetime(2026, 11, 27, 10, minute), commit="")
+            code, out, err = run_main(["context", str(folder), "o1"])
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn(quoted.replace("<n>", "3").replace("<YYYY-MM-DD HH:MM>", "2026-11-27 10:02"), out)
+            self.assertNotIn("secret entry", out)
+            target = Path(tmp) / "out.html"
+            code, _, err = run_main(["export", str(folder), "-o", str(target)])
+            self.assertEqual((code, err), (0, ""))
+            self.assertNotIn("secret entry", target.read_text(encoding="utf-8"))
+
+    def test_a_history_entry_never_flags_an_idea_as_changed_but_an_edit_does(self):
+        bullet = (
+            "- Claude's edits to an idea's Work log change its file, so the idea shows up as changed; a History entry "
+            "lives in `history/<id>.md`, which is not an idea file, and never does."
+        )
+        self.assertIn(bullet, self.readme_sections["Review aids"])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            stamp = (datetime.now() - timedelta(seconds=60)).replace(microsecond=0).isoformat()
+            write_node(folder, "root", parent="", kind="topic", reviewed=stamp)
+            write_node(folder, "o1", created="2026-01-01T00:00:01")
+            for path in folder.glob("*.md"):
+                os.utime(str(path), (time.time() - 3600, time.time() - 3600))
+            before = run_main(["lint", str(folder)])[1]
+            self.assertNotIn("changed since reviewed", before)
+            with mock.patch("ideamap_lib.history.git_commit", return_value=""):
+                self.assertEqual(run_main(["log", str(folder), "o1", "--", "ran the check"])[0], 0)
+            self.assertEqual(run_main(["lint", str(folder)])[1], before)  # the entry is not an edit of the idea
+            write_node(folder, "o1", created="2026-01-01T00:00:01", details="### Work log\nTried: a check.")  # an edit
+            self.assertIn("- o1: changed since reviewed", run_main(["lint", str(folder)])[1])
+
+    # -- the README's other v3 sentences -----------------------------------------------------------------------------
+
+    def test_the_readme_uses_the_work_log_and_history_words(self):
+        for sentence in (
+            "Once work on a branch starts, its `### Work log` section is the handoff note: what was tried, learned, "
+            "which dead ends, and the next step.",
+            "It saves the Work log of the branch you leave (if it did work there)",
+            "An older map calls it `### State of play`: that heading is read as the Work log everywhere, and Claude "
+            "renames it when it next edits that idea.",
+            "`log` joins its words into one entry; put `--` before an entry that starts with `-`.",
+            '-- "ran the check, it passed"  # add a dated entry to the idea\'s History',
+            "It keeps a short Work log in the idea and a dated History of what was done (see [Working in branches]",
+            "the problem, the path from the root, the decisions made on that path, the idea with its Work log, the size "
+            "of its History, and its children.",
+            "It holds the app and every idea (not their History), so there is nothing else to send.",
+        ):
+            self.assertIn(sentence, self.readme)
+        for name in ("Working in branches", "Review aids"):
+            self.assertIn("Work log", self.readme_sections[name], name)
+        # the old name is only ever called the old name; the runs that used it say so in their own list (pinned apart)
+        outside_the_runs = self.readme.replace(self.branches[self.branches.index("Checked with real Claude runs"):
+                                                              self.branches.index("Not verified yet")], "")
+        for line in outside_the_runs.splitlines():
+            if "State of play" in line:
+                self.assertRegex(line, r"(?i)older map|read as the Work log", line)
+
+    def test_the_readme_says_what_the_new_text_rules_have_not_been_checked_with(self):
+        not_verified = self.branches[self.branches.index("Not verified yet"):]
+        self.assertIn(
+            "Claude following the Work log, History and proposed-option rules in a real session: mapping every proposed "
+            "option with an `Added to map:` line, and logging a History entry after a substantive result.",
+            not_verified,
+        )
+        checked = self.branches[self.branches.index("Checked with real Claude runs"):self.branches.index("Not verified yet")]
+        self.assertIn("all made while the Work log was still called State of play", checked)
 
 
 class ChangesScopeTests(unittest.TestCase):
