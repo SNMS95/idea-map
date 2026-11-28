@@ -1158,24 +1158,60 @@
   }
 
   /**
-   * `cd <project> && claude --plugin-dir <dir> -n <name> <prompt>`, every part quoted for a POSIX shell;
-   * `--plugin-dir` only with `opts.pluginDir` (an absolute path like the project's), `-n` only with a
-   * non-empty `opts.name` (the session's display name: the sanitised title). Null if any part cannot be.
+   * `s` as one POSIX shell word made of plain ASCII: runs of ASCII as shellQuote does, runs of anything
+   * else as ANSI-C `$'\xHH...'` bytes of their UTF-8 (bash, zsh and ksh read both; the value is the same).
+   * A line pasted into an older bash (3.2, no bracketed paste) with a non-UTF-8 locale is read as key
+   * presses, and every byte above 127 is then a Meta key: 0x85 is shell-expand-line (it runs `$(...)`
+   * even inside single quotes), 0xA3 is insert-comment (it accepts the line, and the rest of the paste
+   * runs as a new command). An ASCII-only line has no such bytes. Null for non-text, control characters
+   * or a lone surrogate.
+   */
+  function shellWord(s) {
+    if (typeof s !== "string" || CONTROL_RE.test(s)) return null;
+    try {
+      encodeURIComponent(s); // throws on a lone surrogate
+    } catch (e) {
+      return null;
+    }
+    var out = "";
+    s.replace(/[\x00-\x7f]+|[^\x00-\x7f]+/g, function (run) {
+      out += run.charCodeAt(0) < 0x80 ? shellQuote(run) : "$'" + encodeURIComponent(run).replace(/%([0-9A-F]{2})/g,
+        function (_m, hex) { return "\\x" + hex.toLowerCase(); }) + "'";
+      return run;
+    });
+    return out || "''";
+  }
+
+  // In the copied command, the characters a shell may still expand while the line is pasted (history
+  // expansion, readline's shell-expand-line) become look-alikes: only text from a title can hold them.
+  var PASTE_LOOKALIKES = { "$": "\uff04", "`": "\uff40", "!": "\uff01" };
+
+  /** `text` with `$`, backtick and `!` as the fullwidth look-alikes ＄ ｀ ！ (for the copied command only). */
+  function pasteSafe(text) {
+    return String(text).replace(/[$`!]/g, function (c) { return PASTE_LOOKALIKES[c]; });
+  }
+
+  /**
+   * `cd <project> && claude --plugin-dir <dir> -n <name> <prompt>`, every part one plain-ASCII shell word
+   * (shellWord); `--plugin-dir` only with `opts.pluginDir` (an absolute path like the project's), `-n` only
+   * with a non-empty `opts.name` (the session's display name: the sanitised title). The name and the prompt
+   * go through pasteSafe (the paths stay exact). Null if any part cannot be: the name and the prompt may
+   * hold no control, C1, bidi or other format character.
    */
   function startCommand(project, prompt, opts) {
-    if (!startableProject(project) || !plainText(prompt)) return null;
+    if (!startableProject(project) || !plainText(prompt) || HIDDEN_CHARS_RE.test(prompt)) return null;
     var pluginDir = opts && typeof opts === "object" ? opts.pluginDir : null;
     var name = opts && typeof opts === "object" ? opts.name : null;
-    var parts = ["cd", shellQuote(project), "&&", "claude"];
+    var parts = ["cd", shellWord(project), "&&", "claude"];
     if (pluginDir !== undefined && pluginDir !== null && pluginDir !== "") {
       if (!startableProject(pluginDir)) return null;
-      parts.push("--plugin-dir", shellQuote(pluginDir));
+      parts.push("--plugin-dir", shellWord(pluginDir));
     }
     if (name !== undefined && name !== null && name !== "") {
       if (!plainText(name) || HIDDEN_CHARS_RE.test(name)) return null;
-      parts.push("-n", shellQuote(name));
+      parts.push("-n", shellWord(pasteSafe(name)));
     }
-    parts.push(shellQuote(prompt));
+    parts.push(shellWord(pasteSafe(prompt)));
     return parts.join(" ");
   }
 
@@ -1187,7 +1223,7 @@
   /** The command that installs the plugin at `pluginDir` for good; null unless it is a path the app may show. */
   function installCommand(pluginDir) {
     if (!startableProject(pluginDir)) return null;
-    return INSTALL_ADD + shellQuote(pluginDir) + " && " + INSTALL_PLUGIN;
+    return INSTALL_ADD + shellWord(pluginDir) + " && " + INSTALL_PLUGIN;
   }
 
   /** The claude-cli:// deep link that opens a new terminal in `project` with `prompt` typed (not sent). */
@@ -1263,6 +1299,8 @@
     TITLE_MAX: TITLE_MAX,
     sanitizeTitle: sanitizeTitle,
     shellQuote: shellQuote,
+    shellWord: shellWord,
+    pasteSafe: pasteSafe,
     startCommand: startCommand,
     installCommand: installCommand,
     launchLink: launchLink

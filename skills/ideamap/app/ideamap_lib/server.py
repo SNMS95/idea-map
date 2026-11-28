@@ -112,21 +112,33 @@ def plugin_dir(app_dir: Optional[Path] = None) -> Optional[str]:
     """The root of the Claude Code plugin this app belongs to, or None.
 
     The app lives at ``<root>/skills/<skill>/app``; `<root>` counts as a plugin only when
-    ``<root>/.claude-plugin/plugin.json`` is a regular file (not a symlink) and `<root>` passes the checks
-    `project_dir` makes. A copied plain skill has none. The browser offers ``claude --plugin-dir <root>``
-    and the install command for it. `app_dir` defaults to this app (`APP_DIR`, already resolved).
+    ``<root>/.claude-plugin`` is a real folder and ``plugin.json`` in it a regular file (neither a symlink)
+    and `<root>` passes the checks `project_dir` makes. A copied plain skill has none. An installed copy
+    (under ``plugins/cache/`` or ``plugins/marketplaces/`` of a Claude Code configuration) gives None too:
+    the plugin is installed, and the install command would re-point the user's marketplace at that copy.
+    The browser offers ``claude --plugin-dir <root>`` and the install command for it. `app_dir` defaults to
+    this app (`APP_DIR`, already resolved, so symlinks are followed before the path is looked at).
     """
     app = Path(APP_DIR if app_dir is None else app_dir)
     if len(app.parents) < 3 or app.parents[1].name != "skills":
         return None
     root = str(app.parents[2])
-    if not _plain_path(root):
+    if not _plain_path(root) or _installed_copy(Path(root)):
         return None
+    meta = os.path.join(root, ".claude-plugin")
     try:
-        info = os.lstat(os.path.join(root, ".claude-plugin", "plugin.json"))
+        meta_info = os.lstat(meta)
+        info = os.lstat(os.path.join(meta, "plugin.json"))
     except (OSError, ValueError):
         return None
-    return root if stat.S_ISREG(info.st_mode) else None
+    return root if stat.S_ISDIR(meta_info.st_mode) and stat.S_ISREG(info.st_mode) else None
+
+
+def _installed_copy(root: Path) -> bool:
+    """`root` lies under ``plugins/cache`` or ``plugins/marketplaces`` (two consecutive folders, any case: macOS
+    names are case-insensitive), where Claude Code keeps the plugins it installed."""
+    names = [part.lower() for part in root.parts]
+    return any(a == "plugins" and b in ("cache", "marketplaces") for a, b in zip(names, names[1:]))
 
 
 def only_reviewed_differs(old: Node, new: Node) -> bool:

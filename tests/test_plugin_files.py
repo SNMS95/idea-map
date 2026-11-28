@@ -141,7 +141,7 @@ def app_install_command(folder):
     source = MODEL_JS.read_text(encoding="utf-8")
     add = re.search(r'var INSTALL_ADD = "([^"]+)";', source)
     install = re.search(r'var INSTALL_PLUGIN = "([^"]+)";', source)
-    join = re.search(r'return INSTALL_ADD \+ shellQuote\(pluginDir\) \+ "([^"]+)" \+ INSTALL_PLUGIN;', source)
+    join = re.search(r'return INSTALL_ADD \+ shellWord\(pluginDir\) \+ "([^"]+)" \+ INSTALL_PLUGIN;', source)
     assert add and install and join, "model.js no longer builds the install command the way this test reads it"
     return add.group(1) + folder, install.group(1), join.group(1)
 
@@ -1163,8 +1163,10 @@ class SkillTests(unittest.TestCase):
 
     def test_skill_focus_section_carries_the_protocol(self):
         focus = self.sections["Focus"]
-        for word in ("context", "focus", "Work log", "/clear", "Open in new terminal", "Set focus"):
+        for word in ("context", "focus", "Work log", "/clear", "Set focus"):
             self.assertIn(word, focus)
+        # the browser's button as it is labelled now (it names the idea)
+        self.assertIn('for a long branch, offer the browser\'s button `Open "<title>" in a new terminal`.', focus)
         # the three commands, with their exact usage
         self.assertIn('python3 "<base>/app/ideamap.py" context <folder> <id>', focus)
         self.assertIn('python3 "<base>/app/ideamap.py" focus <folder> <id>', focus)
@@ -1392,6 +1394,26 @@ class ReadmeBranchTests(unittest.TestCase):
         self.assertIn("Copy install command", text)
         not_verified = text[text.index("Not verified yet"):]
         self.assertIn("A real interactive session started from the copied command", not_verified)
+        # what the copied command does to the title, and why (Ruling 14, fix round 1)
+        self.assertIn(
+            "In the copied command only (not in the link, the label or the prompt Claude gets from the link), a title's "
+            "`$`, backtick and `!` appear as the look-alikes `\uff04`, `\uff40` and `\uff01`, and every character outside ASCII is "
+            "written as `$'\\xHH'` bytes, so the pasted line is plain ASCII: an older bash (3.2) in a non-UTF-8 locale "
+            "reads each byte above 127 as a key press while you paste, and some of those keys expand `$(...)` even "
+            "inside quotes or run the rest of the line as a new command.",
+            text,
+        )
+        # an app that runs from an installed copy: no install note, no --plugin-dir
+        self.assertIn(
+            "An app running from an installed copy (a folder under `plugins/cache/` or `plugins/marketplaces/` of the "
+            "Claude Code configuration) shows no install note and leaves `--plugin-dir` out: the plugin is installed.",
+            text,
+        )
+        self.assertIn(
+            "Whether an installed plugin from a local marketplace runs the app from the checkout or from its copy under "
+            "`plugins/cache/`",
+            not_verified,
+        )
 
     def test_it_says_where_the_focus_lives_and_how_to_reset_it(self):
         text = self.branches

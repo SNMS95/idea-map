@@ -598,6 +598,43 @@ class PluginDirTests(unittest.TestCase):
         with mock.patch("os.lstat", return_value=os.lstat(str(REPO_ROOT / ".claude-plugin" / "plugin.json"))):
             self.assertIsNone(plugin_dir(Path(os.sep.join(["", "skills", "ideamap", "app"]))))
 
+    def test_a_manifest_two_levels_up_without_a_skills_folder_gives_none(self):
+        # <root>/.claude-plugin/plugin.json is there, but the app is at <root>/notskills/ideamap/app
+        root = self.root / "r"
+        app = root / "notskills" / "ideamap" / "app"
+        app.mkdir(parents=True)
+        (root / ".claude-plugin").mkdir()
+        (root / ".claude-plugin" / "plugin.json").write_text('{"name": "ideamap"}', encoding="utf-8")
+        self.assertIsNone(plugin_dir(app))
+        self.assertEqual(plugin_dir(self.app_copy(self.root / "ok")), str(self.root / "ok"))  # the same with skills/
+
+    def test_a_symlinked_claude_plugin_folder_gives_none(self):
+        root = self.root / "p"
+        app = root / "skills" / "ideamap" / "app"
+        app.mkdir(parents=True)
+        real = self.root / "real-meta"
+        real.mkdir()
+        (real / "plugin.json").write_text('{"name": "ideamap"}', encoding="utf-8")
+        symlink_or_skip(real, root / ".claude-plugin")
+        self.assertIsNone(plugin_dir(app))
+
+    def test_an_installed_copy_gives_none(self):
+        # Claude Code runs an installed plugin from <config>/plugins/cache/<marketplace>/<plugin>/<version> (and keeps
+        # marketplaces under <config>/plugins/marketplaces/): the plugin is installed, so no --plugin-dir and no
+        # install note, whose command would re-point the user's marketplace at that copy
+        for parts in ((".claude", "plugins", "cache", "ideamap", "ideamap", "0.1.0"),
+                      (".claude", "plugins", "marketplaces", "x"),
+                      ("cfg", "Plugins", "Cache", "ideamap", "ideamap", "1.2.3"),  # macOS: case-insensitive names
+                      ("a", "plugins", "cache")):
+            with self.subTest(parts=parts):
+                self.assertIsNone(plugin_dir(self.app_copy(self.root.joinpath(*parts))))
+        # the words alone, elsewhere in a path, are fine
+        for parts in (("cache", "repo"), ("plugins", "repo"), ("marketplaces", "plugins", "x"), ("my plugins cache", "r"),
+                      ("plugins", "caches", "r")):
+            with self.subTest(parts=parts):
+                root = self.root.joinpath(*parts)
+                self.assertEqual(plugin_dir(self.app_copy(root)), str(root))
+
     def test_an_lstat_failure_gives_none(self):
         app = self.app_copy(self.root / "p")
         for error in (OSError("boom"), ValueError("embedded null byte")):
