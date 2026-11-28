@@ -1478,7 +1478,6 @@ class AcceptanceWordingTests(unittest.TestCase):
         # the docs quote the focus line the code really prints, built from it (not typed a second time); this is the
         # check that Task 1 had to drop while the docs still said "State of play"
         quoted = "`%s`" % lines[1][2:].replace("o:", "<id>:", 1)
-        self.assertEqual(lines[1].replace("- o", "- <id>"), "- " + quoted.strip("`"))
         # the other lines, as their tails (`<id>: <tail>`): the docs name each by the start of the tail the code prints
         stale = parse_node("root", "---\nid: root\ntitle: T\nparent:\nkind: topic\nstatus: open\nsummary:\nreviewed: "
                                    "2026-11-01T00:00:00\ncreated: 2026-11-01T00:00:00\n---\n### Problem\nP.\n\n## Notes\n")
@@ -1490,8 +1489,10 @@ class AcceptanceWordingTests(unittest.TestCase):
         decision = lines[0].split(": ", 1)[1].split(" (")[0]
         self.assertEqual(decision, "decision pending")
         self.assertIn(
-            "it lists ideas that miss template sections (`missing <sections>`), questions that have options but none "
-            "chosen (`%s`), %s, and ideas changed since the user last reviewed them in the app (`%s`;" % (decision, quoted, changed),
+            "it lists ideas that miss template sections (`missing <sections>`; an older map without sections lists every "
+            "idea, so ignore those you have not touched), questions that have options but none chosen (`%s`), %s, and "
+            "ideas changed since the user last reviewed them in the app (`%s`; none show until the user has reviewed "
+            "something there)." % (decision, quoted, changed),
             self.skill,
         )
         self.assertIn(
@@ -1572,6 +1573,8 @@ FOCUS_PLAIN = (
 )
 LOG_COMMAND = 'python3 "<base>/app/ideamap.py" log <folder> <id> -- "<what was done and found>"'
 ADDED_TO_MAP = "Added to map: <titles>"
+# the one scope of the `Added to map` line, worded the same in "During the session", "Chat style" and the README
+ADDED_SCOPE = "reply that added ideas to the map (ideas mapped at Start included)"
 
 
 class V3TextTests(unittest.TestCase):
@@ -1616,12 +1619,16 @@ class V3TextTests(unittest.TestCase):
         during = self.sections["During the session"]
         self.assertIn(
             "After a substantive result on an idea (an experiment run, an analysis finished, a decision reached), run "
-            "`%s`: one short sentence in your own plain words (no quotes, backticks or `$`); the command adds the date and the "
-            "git commit itself." % LOG_COMMAND,
+            "`%s`: one short sentence in your own plain words (no double quotes, backticks or `$`); the command adds the "
+            "date and the git commit itself." % LOG_COMMAND,
             during,
         )
         self.assertIn("Keep the `--`, so that an entry may start with `-`.", during)
-        self.assertIn("Refresh the Work log with a targeted Edit only when the overall picture changed.", during)
+        self.assertIn(
+            "Refresh the Work log with a targeted Edit only when the overall picture changed; if the idea has no Work log "
+            "yet, add one above `## Notes` with this result.",
+            during,
+        )
         self.assertIn("Log nothing for chit-chat or for creating ideas.", during)
         self.assertIn(
             "History (`%s/<id>.md`) is the dated record: do not re-read it unless the user asks. The Work log is what "
@@ -1659,34 +1666,84 @@ class V3TextTests(unittest.TestCase):
         # the README quotes the same form
         self.assertIn(LOG_COMMAND.split("ideamap.py\" ", 1)[1], self.readme)
 
+    def test_an_entry_with_an_apostrophe_survives_a_real_shell_as_skill_md_writes_it(self):
+        """The rule bans double quotes, backticks and `$` only: an apostrophe is fine inside the double quotes."""
+        command = re.findall(r'`(python3 "<base>/app/ideamap\.py" log [^`]*)`', self.skill)[0]
+        entry = "the dataset's smaller split still beats the baseline"
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "map").mkdir()
+            folder = make_basic(Path(tmp) / "map")
+            shell_command = (
+                command.replace('python3 "<base>/app/ideamap.py"', '"%s" "%s"' % (sys.executable, SCRIPT))
+                .replace("<folder>", shlex.quote(str(folder))).replace("<id>", "o1")
+                .replace("<what was done and found>", entry)
+            )
+            result = subprocess.run(shell_command, shell=True, cwd=tmp, capture_output=True, text=True, timeout=60,
+                                    stdin=subprocess.DEVNULL)
+            self.assertEqual((result.returncode, result.stderr), (0, ""), shell_command)
+            written = (folder / history.HISTORY_DIR / "o1.md").read_text(encoding="utf-8").splitlines()
+            self.assertEqual([line.split(" · ", 2)[2] for line in written], [entry])
+        self.assertIn("no double quotes, backticks or `$`", self.sections["During the session"])
+
     # -- every proposed option is recorded and announced ------------------------------------------------------------
 
     def test_every_proposed_option_is_mapped_in_the_same_turn_and_announced(self):
         during = self.sections["During the session"]
         self.assertIn(
-            "Every option you propose in chat, a passing suggestion included, is written to the map in the same turn "
-            "as an `open` child of the right question (or of the focused idea), never left only in the chat.",
+            "At each fork (a real choice between alternatives), write one `question` node and one `option` node per "
+            "alternative (children of the question) before you discuss them with the user.",
             during,
         )
-        self.assertIn("End that reply with one line `%s` (titles only: no file list, no ids)." % ADDED_TO_MAP, during)
+        self.assertIn(
+            "Every option you propose in chat (an alternative for a decision) is written to the map in the same turn, "
+            "unless it is already there, as an `open` child of the right question (under the focused idea, or under a new "
+            "question there if the focus is an option); never leave it only in the chat.",
+            during,
+        )
+        # the scope: a next step or an aside is not an option (no small-talk nodes), a next step has a home
+        self.assertIn(
+            "A next step, or an aside that is not an alternative for a decision, is not an option: a next step goes in "
+            "the Work log's `Next:`.",
+            during,
+        )
+        self.assertIn(
+            "A %s ends with one line `%s` (titles only: no file list, no ids)." % (ADDED_SCOPE, ADDED_TO_MAP), during
+        )
         # two to five proposed per question, so that "every option" and "readable zoomed out" do not collide
         self.assertIn("two to five options proposed for each", during)
+        self.assertIn("no nodes for small talk", during)
         chat = self.sections["Chat style"]
         self.assertIn(
-            "The only line about the mapping is `%s` at the end of a reply that added ideas (see \"During the session\")."
-            % ADDED_TO_MAP,
+            "The only line about the mapping is `%s`, for a %s; see \"During the session\"." % (ADDED_TO_MAP, ADDED_SCOPE),
             chat,
         )
         self.assertIn("Do not narrate each file you write, list files, or paste node contents", chat)
-        for gone in ("at most one short line", "usually only the first time"):
+        for gone in ("at most one short line", "usually only the first time", "a reply that added ideas (see"):
             self.assertNotIn(gone, chat)
         # one line, one wording, in both places and in the README
         self.assertEqual(re.findall(r"`(Added to map:[^`]*)`", self.skill), [ADDED_TO_MAP] * 2)
         self.assertIn(
-            "Every option Claude proposes in chat is added to the map in the same turn, and that reply ends with one "
-            "line, `%s`." % ADDED_TO_MAP,
+            "Every alternative Claude proposes for a decision is added to the map in the same turn (unless it is already "
+            "there), and a %s ends with one line, `%s`." % (ADDED_SCOPE, ADDED_TO_MAP),
             self.readme,
         )
+
+    def test_a_proposed_option_never_goes_straight_under_an_option(self):
+        """The parent rules say an option's parent is a question: no sentence may send a proposal under an option."""
+        during = self.sections["During the session"]
+        focus = self.sections["Focus"]
+        self.assertIn(
+            "A question's parent is `root` or the option it grows out of; an option's parent is its question.", during
+        )
+        self.assertIn("(an option takes a question, a question takes options)", focus)
+        # the proposal rule names the new question for the case that matters: the focus is an option
+        self.assertIn("under a new question there if the focus is an option", during)
+        # and the old parenthetical that put options under the focused idea, whatever it is, never comes back
+        for old in ("(or of the focused idea)", "child of the focused idea", "of the focused idea)"):
+            self.assertNotIn(old, self.skill)
+        for line in self.skill.splitlines():
+            if "focused idea" in line and "child" in line:
+                self.assertIn("question", line, line)
 
     def test_confidence_and_reviewed_are_the_users_fields(self):
         self.assertIn(
@@ -1754,13 +1811,13 @@ class V3TextTests(unittest.TestCase):
         for needle in (
             "`%s/<id>.md` next to the ideas" % history.HISTORY_DIR,
             "`%s`" % shape,
-            "(`<short hash> \"<subject>\"`, plus `%s` when tracked files differ; a partial clone records only the commit "
-            "hash)" % history.DIRTY.strip(),
+            "(`<short hash> \"<subject>\"`, usually plus `%s` when tracked files differ; a partial clone records only the "
+            "commit hash)" % history.DIRTY.strip(),
             "`%s`" % LOG_COMMAND.split("ideamap.py\" ", 1)[1],
             "After a substantive result on an idea (an experiment run, an analysis finished, a decision reached), Claude "
             "records one line with `%s`." % LOG_COMMAND.split("ideamap.py\" ", 1)[1],
             "Only the `log` command writes there; commit the folder with the ideas to keep the record.",
-            "An entry is cut at %d characters and a file stops growing at %d KiB."
+            "An entry is cut at %d characters, and an entry that would take the file past %d KiB is refused with an error."
             % (history.MAX_ENTRY, history.MAX_BYTES // 1024),
             "the shared HTML export leaves History out",
             "History is the dated record and the Work log is the short summary",
