@@ -1397,10 +1397,20 @@ class ReadmeBranchTests(unittest.TestCase):
         # what the copied command does to the title, and why (Ruling 14, fix round 1)
         self.assertIn(
             "In the copied command only (not in the link, the label or the prompt Claude gets from the link), a title's "
-            "`$`, backtick and `!` appear as the look-alikes `\uff04`, `\uff40` and `\uff01`, and every character outside ASCII is "
+            "`$`, backtick, `!` and `\\` appear as the look-alikes `\uff04`, `\uff40`, `\uff01` and `\uff3c`, and every character outside ASCII is "
             "written as `$'\\xHH'` bytes, so the pasted line is plain ASCII: an older bash (3.2) in a non-UTF-8 locale "
             "reads each byte above 127 as a key press while you paste, and some of those keys expand `$(...)` even "
             "inside quotes or run the rest of the line as a new command.",
+            text,
+        )
+        # what the $'\xHH' escapes need, shell by shell (checked: bash 3.2, zsh, ksh pass the bytes; fish 4 and tcsh
+        # refuse the line; dash passes the text through)
+        self.assertIn(
+            "The copied command and the install command are plain ASCII. When a title or path has characters outside "
+            "ASCII (or a title has a `\\`, `$`, backtick or `!`, which are written as look-alikes), the command uses "
+            "`$'\\xHH'` escapes, which need bash, zsh or ksh: fish and tcsh refuse such a line (nothing runs), and dash "
+            "passes the text `$\\xHH` through unchanged. So for such a title use bash or zsh, or the \"Open in new "
+            "terminal\" link.",
             text,
         )
         # an app that runs from an installed copy: no install note, no --plugin-dir

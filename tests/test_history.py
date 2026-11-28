@@ -18,7 +18,7 @@ from tests.helpers import make_basic, run_main, symlink_or_skip
 
 NOW = datetime(2026, 11, 28, 9, 5)
 SEP = " · "
-HOSTILE = "a\nb\x1b[31mred‮evil\x85nel ls" + SEP + "c​d\r\n\tend"
+HOSTILE = "a\nb\x1b[31mred\u202eevil\x85nel\u2028ls" + SEP + "c\u200bd\r\n\tend"
 HAS_GIT = shutil.which("git") is not None
 
 
@@ -114,7 +114,7 @@ class AppendTests(HistoryCase):
                 self.assertEqual(entries[0]["text"], parts[2])
         line = history.append_entry(self.folder, "o1", HOSTILE, now=NOW, commit="")
         text = line.split(SEP)[2]
-        for raw in ("\n", "\x1b", "‮", "\x85", " ", "​", "\r", "\t"):
+        for raw in ("\n", "\x1b", "\u202e", "\x85", "\u2028", "\u200b", "\r", "\t"):
             self.assertNotIn(raw, text)
         for escaped in ("\\n", "\\x1b", "\\u202e", "\\x85", "\\u2028", "\\u200b", "\\r", "\\t"):
             self.assertIn(escaped, text)
@@ -300,7 +300,7 @@ class ReadTests(HistoryCase):
         self.assertEqual(entries, [{"time": "2026-11-28 10:00", "commit": "", "text": "good"}])
 
     def test_hand_written_control_characters_are_escaped_on_reading(self):
-        self.write_lines([entry_line("2026-11-28 10:00", "c\x1bd", "t\x1b[2Jx‮y")])
+        self.write_lines([entry_line("2026-11-28 10:00", "c\x1bd", "t\x1b[2Jx\u202ey")])
         entries, _ = history.read_entries(self.folder, "o1")
         self.assertEqual(entries[0]["commit"], "c\\x1bd")
         self.assertEqual(entries[0]["text"], "t\\x1b[2Jx\\u202ey")
@@ -490,7 +490,7 @@ class GitCommitTests(unittest.TestCase):
         self.assertTrue(any(c[:3] == ["status", "--porcelain", "--untracked-files=no"] for c in commands), commands)
 
     def test_a_hostile_subject_is_sanitised_and_capped(self):
-        self.commit("evil\x1b[31m red‮ rtl" + SEP + "sep\x85nel ls​ " + "w" * 300 + "\n\nbody\nmore")
+        self.commit("evil\x1b[31m red\u202e rtl" + SEP + "sep\x85nel\u2028ls\u200b " + "w" * 300 + "\n\nbody\nmore")
         found = history.git_commit(self.folder)
         self.assertTrue(found.startswith(self.head() + ' "'), found)
         subject = found[len(self.head()) + 2:-1]

@@ -949,7 +949,7 @@ class ImportTests(ImportCase):
     def test_whatever_import_accepts_reads_back_as_the_same_nodes(self):
         rng = random.Random(20261125)
         pieces = ["a", "B", " ", "\n", "\r", "\r\n", ":", "---", "## Notes", "## Notes ", "#", "id: root", "\t", "é", "日",
-                  "<", "</script>", "\\", "'", '"', "\x00", "\x0b", " ", "\x85", "-", "x: y"]
+                  "<", "</script>", "\\", "'", '"', "\x00", "\x0b", "\u2028", "\x85", "-", "x: y"]
 
         def text(max_parts: int) -> str:
             return "".join(rng.choice(pieces) for _ in range(rng.randint(0, max_parts)))

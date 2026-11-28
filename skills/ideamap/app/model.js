@@ -1159,7 +1159,9 @@
 
   /**
    * `s` as one POSIX shell word made of plain ASCII: runs of ASCII as shellQuote does, runs of anything
-   * else as ANSI-C `$'\xHH...'` bytes of their UTF-8 (bash, zsh and ksh read both; the value is the same).
+   * else, and backslashes, as ANSI-C `$'\xHH...'` bytes of their UTF-8 (bash, zsh and ksh read both; the
+   * value is the same; fish and tcsh refuse the line, so nothing runs: fish would read a backslash inside
+   * single quotes as an escape).
    * A line pasted into an older bash (3.2, no bracketed paste) with a non-UTF-8 locale is read as key
    * presses, and every byte above 127 is then a Meta key: 0x85 is shell-expand-line (it runs `$(...)`
    * even inside single quotes), 0xA3 is insert-comment (it accepts the line, and the rest of the paste
@@ -1174,21 +1176,25 @@
       return null;
     }
     var out = "";
-    s.replace(/[\x00-\x7f]+|[^\x00-\x7f]+/g, function (run) {
-      out += run.charCodeAt(0) < 0x80 ? shellQuote(run) : "$'" + encodeURIComponent(run).replace(/%([0-9A-F]{2})/g,
+    s.replace(/[\x00-\x5b\x5d-\x7f]+|[^\x00-\x5b\x5d-\x7f]+/g, function (run) {
+      var plain = run.charCodeAt(0) < 0x80 && run.charAt(0) !== "\\";
+      out += plain ? shellQuote(run) : "$'" + encodeURIComponent(run).replace(/%([0-9A-F]{2})/g,
         function (_m, hex) { return "\\x" + hex.toLowerCase(); }) + "'";
       return run;
     });
     return out || "''";
   }
 
-  // In the copied command, the characters a shell may still expand while the line is pasted (history
-  // expansion, readline's shell-expand-line) become look-alikes: only text from a title can hold them.
-  var PASTE_LOOKALIKES = { "$": "\uff04", "`": "\uff40", "!": "\uff01" };
+  // In the copied command, the characters a shell may still expand or unquote while the line is pasted (history
+  // expansion, readline's shell-expand-line, fish's backslash escapes) become look-alikes; only a title is mapped.
+  var PASTE_LOOKALIKES = { "$": "\uff04", "`": "\uff40", "!": "\uff01", "\\": "\uff3c" };
 
-  /** `text` with `$`, backtick and `!` as the fullwidth look-alikes ＄ ｀ ！ (for the copied command only). */
+  /**
+   * `text` with `$`, backtick, `!` and `\` as the fullwidth look-alikes ＄ ｀ ！ ＼ (for the copied command
+   * only). fish reads `\'` and `\\` as escapes even inside single quotes: a backslash could let a title out.
+   */
   function pasteSafe(text) {
-    return String(text).replace(/[$`!]/g, function (c) { return PASTE_LOOKALIKES[c]; });
+    return String(text).replace(/[$`!\\]/g, function (c) { return PASTE_LOOKALIKES[c]; });
   }
 
   /**

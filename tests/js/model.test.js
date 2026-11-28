@@ -753,7 +753,7 @@ test("wrapText: CJK and emoji wrap at code points and never split a surrogate pa
 });
 
 test("wrapText: ZWJ sequences may split between lines but never into lone surrogates", () => {
-  const family = "👩‍👩‍👧‍👦";
+  const family = "👩\u200d👩\u200d👧\u200d👦";
   for (const width of [1, 2, 3, 5]) {
     const lines = M.wrapText(family.repeat(6) + " " + family, width, mono, 4);
     assert.ok(lines.length > 0 && lines.length <= 4);
@@ -848,7 +848,7 @@ test("wrapText property: random mixed text never yields a lone surrogate or too 
   const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
   const pieces = [
     () => "word".slice(0, 1 + rnd(4)), () => "x".repeat(1 + rnd(300)), () => " ".repeat(1 + rnd(400)),
-    () => "\t", () => "\n", () => "😀", () => "🇯🇵", () => "👩‍👩‍👧‍👦", () => "数据漂移", () => "é",
+    () => "\t", () => "\n", () => "😀", () => "🇯🇵", () => "👩\u200d👩\u200d👧\u200d👦", () => "数据漂移", () => "é",
   ];
   const units = (s) => s.length;
   for (let i = 0; i < 3000; i++) {
@@ -1002,7 +1002,7 @@ test("confidenceOf: only high, medium and low; trimmed, any case; anything else 
   assert.equal(c("low"), "low");
   assert.equal(c("  High \t"), "high");
   assert.equal(c("MEDIUM"), "medium");
-  for (const bad of ["", "very high", "hi", "med", "none", "0.9", "constructor", "__proto__", "l ow", "high x", 3, null, undefined, {}, ["high"]]) {
+  for (const bad of ["", "very high", "hi", "med", "none", "0.9", "constructor", "__proto__", "l ow", "high\u00a0x", 3, null, undefined, {}, ["high"]]) {
     assert.equal(c(bad), "none", String(bad));
   }
   assert.equal(M.confidenceOf(null), "none");
@@ -2021,7 +2021,7 @@ function runEverywhere(shim, cmd) {
 const HOSTILE_TITLES = [
   "Plain", "it's \"quoted\"", "$(touch /tmp/ideamap-pwned) `id` ${HOME}", "back\\slash \\\\ \\'", "!! !$ !event ^a^b",
   "a;b && c || d | e > f < g & h", "* ? [ab] {1,2} ~ ~/x #c", "日本語 café \u{1F600}", "-n --plugin-dir", "''", "'", "'\u0445'", "''\u65e5''",
-  "x".repeat(200), "\u202eevil\u200b\nnext\tline",
+  "x".repeat(200), "\u202eevil\u200b\nnext\tline", "x\\'; touch PWN; #", "$\\lambda$", "a\\\\b",
 ];
 
 test("startCommand: the exact command, with --plugin-dir and -n only when given", () => {
@@ -2049,11 +2049,88 @@ test("startCommand: the exact command, with --plugin-dir and -n only when given"
   }
 });
 
-test("pasteSafe: $, backtick and ! become fullwidth look-alikes; nothing else changes", () => {
+test("pasteSafe: $, backtick, ! and backslash become fullwidth look-alikes; nothing else changes", () => {
   assert.equal(M.pasteSafe("a $(x) `y` !! ${H} b"), "a \uff04(x) \uff40y\uff40 \uff01\uff01 \uff04{H} b");
-  for (const same of ["", "plain", "~ * ? \\ {a,b} ' \" ; & | < > # ^a^b", "Ελληνικά Кириллица х 日本語 café \u{1F600}"]) {
+  assert.equal(M.pasteSafe("x\\'; \\\\ $\\lambda$"), "x\uff3c'; \uff3c\uff3c \uff04\uff3clambda\uff04");
+  for (const same of ["", "plain", "~ * ? {a,b} ' \" ; & | < > # ^a^b", "Ελληνικά Кириллица х 日本語 café \u{1F600}"]) {
     assert.equal(M.pasteSafe(same), same, same);
   }
+});
+
+// fish reads \' and \\ as escapes even inside single quotes, so a backslash would let a title step out of its
+// quotes there. The copied command therefore holds an ASCII backslash only in two places: inside a $'\xHH'
+// escape (bash, zsh and ksh read it; fish and tcsh refuse the whole line, so nothing runs) and in the '\''
+// stitching that writes a single quote (outside quotes, where fish reads \' as a quote too).
+function strayBackslashes(cmd) {
+  return cmd.replace(/\$'(\\x[0-9a-f]{2})+'/g, "").replace(/'\\''/g, "").split("\\").length - 1;
+}
+
+test("the copied command has no ASCII backslash but in $'\\xHH' escapes and '\\'' stitching; the link keeps it", () => {
+  const titles = ["\\", "x\\'", "a\\\\b", "x\\'; touch PWN; #", "$\\lambda$ vs \\(x\\)", "it's \\ fine \\'"];
+  for (const title of titles) {
+    const name = M.sanitizeTitle(title);
+    const prompt = M.starterPrompt("demo", "x", title);
+    for (const project of ["/p", "/p\\", "/p\\'q", "/a\\\\b"]) {
+      const cmd = M.startCommand(project, prompt, { pluginDir: "/d\\", name });
+      assert.equal(strayBackslashes(cmd), 0, cmd);
+    }
+    assert.equal(strayBackslashes(M.installCommand("/r\\'x\\")), 0);
+    // the deep link and the prompt keep the backslash as it is
+    assert.ok(prompt.includes(name.replace(/@/g, "\uff20")), prompt);
+    assert.equal(new URL(M.launchLink("/p", prompt)).searchParams.get("q"), prompt);
+    assert.ok(new URL(M.launchLink("/p", prompt)).searchParams.get("q").includes("\\"), prompt);
+  }
+  // a path's backslash stays exact for bash and zsh: written as a $'\x5c' escape
+  assert.equal(M.shellWord("/p\\"), "'/p'$'\\x5c'");
+});
+
+// fish, when there is one (on PATH, or IDEAMAP_TEST_FISH names it): a command with a $'..' escape is refused at
+// parse time (nothing runs); one without runs and gives the exact arguments. The quote stitching '\'' is checked
+// here too: a title with ' and no backslash.
+function findFish() {
+  const given = process.env.IDEAMAP_TEST_FISH;
+  if (given && fs.existsSync(given)) return given;
+  try { return execFileSync("sh", ["-c", "command -v fish"], { encoding: "utf8" }).trim() || null; } catch (e) { return null; }
+}
+
+test("fish: refuses a command with $'..' escapes (nothing runs), runs one without exactly", { skip: !findFish() && "no fish" }, (t) => {
+  const fish = findFish();
+  const shim = makeShim(t);
+  const marker = path.join(shim.dir, "PWN");
+  const plain = path.join(shim.dir, "proj it's");
+  const slashed = path.join(shim.dir, "proj\\");
+  fs.mkdirSync(plain);
+  fs.mkdirSync(slashed);
+  for (const title of ["it's 'quoted' plan", "x\\'; touch PWN; #", "\\", "a\\\\b", "$\\lambda$", "$(touch PWN)", "!!", "Plan \u0445"]) {
+    for (const project of [plain, slashed]) {
+      const name = M.sanitizeTitle(title);
+      const prompt = M.starterPrompt("demo", "x", title);
+      const cmd = M.startCommand(project, prompt, { name });
+      fs.rmSync(shim.out, { force: true });
+      fs.rmSync(marker, { force: true });
+      let status = 0;
+      try {
+        execFileSync(fish, ["--no-config", "-c", cmd], {
+          cwd: shim.dir, stdio: "ignore", env: { PATH: shim.bin + ":/usr/bin:/bin", HOME: shim.dir, IDEAMAP_ARGS: shim.out },
+        });
+      } catch (e) {
+        status = e.status;
+      }
+      const label = JSON.stringify([title, project]);
+      assert.ok(!fs.existsSync(marker), "a command ran in fish: " + label);
+      const raw = fs.existsSync(shim.out) ? fs.readFileSync(shim.out, "utf8") : null;
+      if (cmd.includes("$'")) {
+        assert.notEqual(status, 0, label);
+        assert.equal(raw, null, label); // refused before anything ran
+      } else {
+        assert.deepEqual(raw.split("\0").slice(0, -1), [project, "-n", M.pasteSafe(name), M.pasteSafe(prompt)], label);
+      }
+    }
+  }
+  // the reviewer's case under the round-1 quoting, to show what the look-alike prevents: fish runs `touch PWN`
+  const old = "printf %s " + M.shellQuote("x\\'; touch PWN; #");
+  try { execFileSync(fish, ["--no-config", "-c", old], { cwd: shim.dir, stdio: "ignore", env: { PATH: "/usr/bin:/bin", HOME: shim.dir } }); } catch (e) { /* exit status irrelevant */ }
+  assert.ok(fs.existsSync(marker), "plain single quotes are unsafe in fish for a title with \\'");
 });
 
 test("startCommand: the title's $, backtick and ! reach the shell only as look-alikes, in the name and the prompt", () => {
@@ -2150,7 +2227,8 @@ test("startCommand pasted into an interactive bash 3.2 / zsh in a C locale runs 
   fs.mkdirSync(plugin);
   const marker = path.join(shim.dir, "PWN");
   const titles = ["$(touch PWN) х", "`touch PWN` х", "!! х", "!rm х", "${HOME} х", "х $(touch PWN)", "£touch PWN #",
-    "ãx;touch PWN;#", "日本語 Ελληνικά Кириллица ã £ х", "x ~ * ? \\ {a,b} $((1+1)) ^a^b х"];
+    "ãx;touch PWN;#", "日本語 Ελληνικά Кириллица ã £ х", "x ~ * ? \\ {a,b} $((1+1)) ^a^b х", "x\\'; touch PWN; #",
+    "a\\\\b \\ х", "$\\lambda$ х"];
   const shells = [["/bin/bash", "--norc", "--noprofile", "-i"]].concat(haveShell("zsh") ? [["/bin/zsh", "-f", "-i"]] : []);
   for (const title of titles) {
     const name = M.sanitizeTitle(title);
