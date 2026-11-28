@@ -1102,6 +1102,7 @@
     form.addEventListener("focusout", function () { save(false); });
     form.addEventListener("input", function (event) {
       autoGrow(event.target);
+      if (ed.conflict) showConflictBanner();
       showSaveState();
     });
     edDom.summary.addEventListener("keydown", function (event) {
@@ -1421,6 +1422,7 @@
     ed.base = node; // text typed while the save ran stays in the fields, still unsaved
     ed.failed = null;
     setBanner("editor", null);
+    setBanner("merged", null); // a Keep mine notice lasts until the next save (Keep mine shows it after its own)
     // the boxes now show the saved text's sections (a Work log typed into the new box is a section now, so
     // emptying it keeps its heading); only when nothing was typed while the save ran
     if (!bx.raw && editorValues().details === nodeValues(node).details) fillDetails(str(node.details));
@@ -1466,16 +1468,30 @@
 
   // -- conflicts --
 
+  var KEEP_MINE_RULE = "Keep mine saves your changes; sections you did not edit take the file’s version. Where you and " +
+    "the file both changed a section, your version is kept and the notice tells you which.";
+  var KEEP_MINE_AMBIGUOUS = "This idea repeats a heading, so your changes and the file’s changes to the details cannot be " +
+    "combined automatically: Keep mine replaces the file’s details with yours; Reload drops yours.";
+
   function setConflict(current) {
     ed.conflict = current;
-    var both = Model.mergeDetailsReport(nodeValues(ed.base).details, editorValues().details, nodeValues(current).details).overwritten;
-    setBanner("conflict", "“" + shownTitle() + "” changed on disk while you were editing it." +
-      (both.length ? " You and the file both changed: " + both.join(", ") + "." : ""),
-      "Reload shows the file and drops your edits. Keep mine saves your changes; sections you did not edit take the file’s version.", [
+    setBanner("merged", null); // an older Keep mine notice is about another version of the file
+    showConflictBanner();
+    showSaveState();
+  }
+
+  /** The conflict banner: what Keep mine will do, in plain words (again while the user types: the headings may change). */
+  function showConflictBanner() {
+    var current = ed.conflict;
+    if (!current) return;
+    var ambiguous = Model.mergeDetailsReport(nodeValues(ed.base).details, editorValues().details, nodeValues(current).details).ambiguous;
+    var text = "“" + shownTitle() + "” changed on disk while you were editing it. " + (ambiguous ? KEEP_MINE_AMBIGUOUS : KEEP_MINE_RULE);
+    if (banners.conflict && banners.conflict.text === text && banners.conflict.version === current) return; // unchanged: not rebuilt
+    setBanner("conflict", text, "Reload shows the file and drops your edits.", [
         { id: "conflict-reload", label: "Reload", title: "Drop your edits and show the file as it is now", onClick: conflictReload },
         { id: "conflict-keep", label: "Keep mine", title: "Save your changes; keep the file’s other changes", onClick: conflictKeep }
       ]);
-    showSaveState();
+    banners.conflict.version = current;
   }
 
   function conflictReload() {
@@ -1502,19 +1518,32 @@
     var theirs = nodeValues(current);
     var untouched = VALUE_KEYS.filter(function (key) { return mine[key] === old[key] && theirs[key] !== old[key]; });
     // the details, section by section: the sections the user did not edit take the file's version
+    // (a repeated heading: ambiguous, and merged.text is the user's details, whole)
     var merged = Model.mergeDetailsReport(old.details, mine.details, theirs.details);
+    var id = ed.id;
     ed.conflict = null;
     ed.failed = null;
     ed.base = current;
     setBanner("conflict", null);
     fillFields(current, untouched);
     if (untouched.indexOf("details") < 0 && merged.text !== mine.details) fillDetails(merged.text);
-    if (merged.overwritten.length) {
-      setBanner("merged", "Kept your version of " + merged.overwritten.join(", ") + ": the file’s changes there were replaced.", "", [
-        { id: "merged-dismiss", label: "OK", title: "Hide this message", onClick: function () { setBanner("merged", null); } }
-      ]);
-    }
-    save(true);
+    var notice = mergeNotice(merged);
+    save(true).then(function (clean) { // shown once this save is done; the next successful save clears it (saved())
+      if (notice && clean && ed.id === id) {
+        setBanner("merged", notice, "", [
+          { id: "merged-dismiss", label: "OK", title: "Hide this message", onClick: function () { setBanner("merged", null); } }
+        ]);
+      }
+    });
+  }
+
+  /** What Keep mine did to the file's details, when it replaced or dropped something there; else "". */
+  function mergeNotice(merged) {
+    if (merged.ambiguous) return "Kept your details; the file’s details were replaced.";
+    var parts = [];
+    if (merged.overwritten.length) parts.push("Kept your version of " + merged.overwritten.join(", ") + ": the file’s changes there were replaced.");
+    if (merged.deleted.length) parts.push("Sections you deleted stay deleted, although the file changed them: " + merged.deleted.join(", ") + ".");
+    return parts.join(" ");
   }
 
   /** The idea was deleted on disk while the editor held unsaved text: keep showing it, read-only. */
@@ -1788,19 +1817,29 @@
 
   /** Boxes <-> one Markdown text. The text goes across unchanged both ways (split, then join). */
   function toggleRaw() {
+    // Hiding a focused box or text fires its blur (and a save) at once: let it go first, while the state still
+    // matches the view, and let no save run while the view swaps (as loadEditor does).
+    var active = document.activeElement;
+    if (active && (edDom.boxes.contains(active) || active === edDom.details)) active.blur(); // (the button keeps its focus)
     var text = composeDetails(); // unsaved edits included
-    bx.raw = !bx.raw;
-    // shown first, so that the boxes (or the text) are measured visible when they grow to their text
-    edDom.boxes.hidden = bx.raw;
-    edDom.details.hidden = !bx.raw;
-    if (bx.raw) {
-      edDom.details.value = text;
-      edDom.details.readOnly = edDom.title.readOnly;
-      autoGrow(edDom.details);
-    } else {
-      bx.shape = null; // always rebuilt: the text may have new sections now
-      fillBoxes(text);
-      boxControls().forEach(autoGrow);
+    var valuesFor = ed.valuesFor;
+    ed.valuesFor = null;
+    try {
+      bx.raw = !bx.raw;
+      // shown first, so that the boxes (or the text) are measured visible when they grow to their text
+      edDom.boxes.hidden = bx.raw;
+      edDom.details.hidden = !bx.raw;
+      if (bx.raw) {
+        edDom.details.value = text;
+        edDom.details.readOnly = edDom.title.readOnly;
+        autoGrow(edDom.details);
+      } else {
+        bx.shape = null; // always rebuilt: the text may have new sections now
+        fillBoxes(text);
+        boxControls().forEach(autoGrow);
+      }
+    } finally {
+      ed.valuesFor = valuesFor;
     }
     // the label says what a click does next (no aria-pressed as well: a toggle says one or the other)
     edDom.rawBtn.textContent = bx.raw ? "Edit in boxes" : "Edit as one Markdown text";

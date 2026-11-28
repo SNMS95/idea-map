@@ -1496,12 +1496,14 @@ test("mergeDetails: the file's added and deleted sections, the user's added and 
   const theirs = sec("Hypothesis", "H.") + sec("Cheapest test", "C.") + sec("Work log", "Tried: disk.");
   const mine = sec("Hypothesis", "mine") + sec("For / Against", "F.") + sec("Cheapest test", "C.");
   assert.equal(M.mergeDetails(base, mine, theirs), sec("Hypothesis", "mine") + sec("Cheapest test", "C.") + sec("Work log", "Tried: disk."));
-  // the user deleted a section the disk left alone: deleted; the disk changed one the user deleted: mine (deleted), reported
+  // the user deleted a section the disk left alone: deleted; the disk changed one the user deleted: it stays deleted,
+  // and is reported as such (fix round 2: `deleted`, not `overwritten`)
   const mineDel = sec("Hypothesis", "H.") + sec("Cheapest test", "C.");
   assert.equal(M.mergeDetails(base, mineDel, base.replace("H.", "H2.")), sec("Hypothesis", "H2.") + sec("Cheapest test", "C."));
   const r = M.mergeDetailsReport(base, mineDel, base.replace("F.", "F2."));
   assert.equal(r.text, sec("Hypothesis", "H.") + sec("Cheapest test", "C."));
-  assert.deepEqual(r.overwritten, ["For / Against"]);
+  assert.deepEqual(r.overwritten, []);
+  assert.deepEqual(r.deleted, ["For / Against"]);
   // the disk deleted a section the user edited: the user's edit is kept, after its predecessor, reported
   const r2 = M.mergeDetailsReport(base, base.replace("F.", "mine F."), sec("Hypothesis", "H.") + sec("Cheapest test", "C2."));
   assert.equal(r2.text, sec("Hypothesis", "H.") + sec("For / Against", "mine F.") + sec("Cheapest test", "C2."));
@@ -1514,10 +1516,11 @@ test("mergeDetails: the file's added and deleted sections, the user's added and 
   // a Work log the user typed into the new box (appended) survives a disk edit elsewhere
   const appended = M.appendWorkLog(base, "Tried: mine.");
   assert.equal(M.mergeDetails(base, appended, base.replace("C.", "C2.")), M.appendWorkLog(base.replace("C.", "C2."), "Tried: mine."));
-  // duplicate headings are matched by their order among equals
+  // a repeated heading makes the merge ambiguous (fix round 2, Ruling 12): Keep mine takes the user's details whole
   const dup = sec("Same", "one") + sec("Same", "two");
-  assert.equal(M.mergeDetails(dup, sec("Same", "one") + sec("Same", "mine two"), sec("Same", "disk one") + sec("Same", "two")),
-    sec("Same", "disk one") + sec("Same", "mine two"));
+  const amb = M.mergeDetailsReport(dup, sec("Same", "one") + sec("Same", "mine two"), sec("Same", "disk one") + sec("Same", "two"));
+  assert.equal(amb.ambiguous, true);
+  assert.equal(amb.text, sec("Same", "one") + sec("Same", "mine two"));
 });
 
 test("mergeDetails: 3,000 seeded random section sets: disjoint edits keep both, the same part keeps mine", () => {
@@ -1529,7 +1532,7 @@ test("mergeDetails: 3,000 seeded random section sets: disjoint edits keep both, 
   const keyOf = (parts) => { // [key, body] in order, as mergeDetails keys them
     const seen = new Map();
     return parts.sections.map((s) => {
-      const k = s.heading.toLowerCase(); const n = (seen.get(k) || 0) + 1; seen.set(k, n);
+      let k = s.heading.toLowerCase(); if (k === "state of play") k = "work log"; const n = (seen.get(k) || 0) + 1; seen.set(k, n);
       return [k + "#" + n, s.body];
     });
   };
@@ -1552,6 +1555,12 @@ test("mergeDetails: 3,000 seeded random section sets: disjoint edits keep both, 
     const theirs = join(theirBodies, prOwner === "theirs" ? "pre theirs\n" : pre);
     const merged = M.mergeDetails(base, mine, theirs);
     const label = "#" + i + " " + JSON.stringify([base, mine, theirs]);
+    const unified = heads.map((h) => (h === "State of play" ? "Work log" : h));
+    if (new Set(unified).size < unified.length && mine !== base && theirs !== base && mine !== theirs) { // a repeated heading
+      assert.equal(M.mergeDetailsReport(base, mine, theirs).ambiguous, true, label);
+      assert.equal(merged, mine, label);
+      continue;
+    }
     const got = keyOf(M.splitDetails(merged)).map((kb) => kb[1]);
     const want = owner.map((o, j) => (o === "theirs" ? theirBodies[j] : mineBodies[j]));
     assert.deepEqual(got, want, label);
@@ -1594,4 +1603,268 @@ test("a saved new Work log is a section: emptying its box keeps the heading", ()
   assert.equal(at, parts.sections.length - 1);
   parts.sections[at].body = "";
   assert.equal(M.joinDetails(parts), "### Hypothesis\nH.\n\n### Work log\n");
+});
+
+/* -- fix round 2: trailing blanks are no change, one key for the Work log, repeated headings are ambiguous -- */
+
+test("mergeDetails: trailing line endings are not a user change (the new Work log box appends after the last part)", () => {
+  // the reviewer's probes: inputs arrive without trailing newlines (bodyText), appendWorkLog adds "\n\n" to the last part
+  const b1 = "### Hypothesis\nH.";
+  const r1 = M.mergeDetailsReport(b1, M.appendWorkLog(b1, "Tried: x."), "### Hypothesis\nH2.");
+  assert.equal(r1.text, "### Hypothesis\nH2.\n\n### Work log\nTried: x.");
+  assert.deepEqual(r1.overwritten, []);
+  const b2 = "### A\na\n\n### B\nb";
+  assert.equal(M.mergeDetails(b2, M.appendWorkLog(b2, "T."), "### A\na"), "### A\na\n\n### Work log\nT.");
+  assert.equal(M.mergeDetails("Just text.", M.appendWorkLog("Just text.", "T."), "Just text, edited on disk."),
+    "Just text, edited on disk.\n\n### Work log\nT.");
+  // CRLF against LF and trailing blanks on one side only are no change either; the output keeps the chosen side's bytes
+  assert.equal(M.mergeDetails("### A\na\n\n### B\nb\n", "### A\nmine\n\n### B\nb\n", "### A\r\na\r\n\r\n### B\r\nb2\r\n"),
+    "### A\r\nmine\n\n### B\r\nb2\r\n"); // the heading line the user left alone is the file's (CRLF), the body the user's
+  assert.equal(M.mergeDetails("### A\na\n\n### B\nb\n", "### A\na \n\n### B\nb\n", "### A\na2\n\n### B\nb\n"), "### A\na2\n\n### B\nb\n");
+});
+
+test("appendWorkLog changes the earlier parts only by trailing line endings (so a merge never sees a user change there)", () => {
+  const norm = (x) => x.replace(/\r\n?/g, "\n").replace(/[ \t\n]+$/, "");
+  const rand = prng(5150);
+  const alphabet = ["### A", "### B", "\n", "\r\n", "text", " ", "```", "\n\n", "pre"];
+  for (let i = 0; i < 3000; i++) {
+    let x = "";
+    const n = Math.floor(rand() * 12);
+    for (let j = 0; j < n; j++) x += alphabet[Math.floor(rand() * alphabet.length)];
+    if (M.endsInOpenFence(x)) continue; // the editor never appends there
+    const before = M.splitDetails(x);
+    const after = M.splitDetails(M.appendWorkLog(x, "Tried: y."));
+    const label = JSON.stringify(x);
+    assert.equal(norm(after.preamble), norm(before.preamble), label);
+    before.sections.forEach((s, k) => {
+      assert.equal(norm(after.sections[k].raw), norm(s.raw), label); // a last heading line gains its line ending
+      assert.equal(norm(after.sections[k].body), norm(s.body), label);
+    });
+    assert.equal(after.sections.length, before.sections.length + 1, label);
+  }
+});
+
+test("mergeDetails: State of play and Work log are one key; heading and body merge separately", () => {
+  const b = "### H\nh\n\n### State of play\nold";
+  const r = M.mergeDetailsReport(b, "### H\nh\n\n### State of play\nold, mine", "### H\nh\n\n### Work log\nold, disk");
+  assert.equal(r.text, "### H\nh\n\n### Work log\nold, mine"); // the disk's rename and the user's body
+  assert.deepEqual(r.overwritten, ["Work log"]);
+  assert.equal(M.mergeDetails(b, "### H\nmine\n\n### State of play\nold", "### H\nh\n\n### Work log\nold"),
+    "### H\nmine\n\n### Work log\nold");
+  // the user renamed it (raw mode) and the disk edited the body: both survive
+  assert.equal(M.mergeDetails(b, "### H\nh\n\n### Work log\nold", "### H\nh\n\n### State of play\nnew from disk"),
+    "### H\nh\n\n### Work log\nnew from disk");
+  // a side with both headings repeats the key: ambiguous
+  assert.equal(M.mergeDetailsReport(b, b + "\n\n### Work log\nx", "### H\nh2\n\n### State of play\nold").ambiguous, true);
+});
+
+test("mergeDetails: a heading repeated on any side is ambiguous: the user's details, whole", () => {
+  const cases = [
+    ["### Same\none\n\n### Same\ntwo\n", "### Same\none\n\n### Same\nmine two\n", "### Same\nnew\n\n### Same\none\n\n### Same\ntwo\n"],
+    ["### Same\none\n\n### Same\ntwo\n", "### Same\none\n\n### Same\nmine two\n", "### Same\ntwo\n"],
+    ["### A\na\n", "### A\nmine\n", "### A\na\n\n### A\ndisk dup\n"],
+    ["### A\na\n", "### A\na\n\n### A\nmine dup\n", "### A\ndisk\n"],
+  ];
+  for (const [b, m, t] of cases) {
+    const r = M.mergeDetailsReport(b, m, t);
+    assert.equal(r.ambiguous, true, JSON.stringify([b, m, t]));
+    assert.equal(r.text, m);
+    assert.deepEqual(r.overwritten, []);
+  }
+  // only one side changed: no merge is needed, so it is never ambiguous
+  const [b, m] = cases[0];
+  assert.equal(M.mergeDetailsReport(b, b, m).ambiguous, false);
+  assert.equal(M.mergeDetailsReport(b, m, b).ambiguous, false);
+  assert.equal(M.mergeDetailsReport(b, b, m).text, m);
+});
+
+test("mergeDetails: a part the user added mid-text keeps its blank line; a reorder by the user is followed", () => {
+  assert.equal(M.mergeDetails("### X\nx", "### X\nx\n\n### A\na", "### X\nx\n\n### B\nb"), "### X\nx\n\n### A\na\n\n### B\nb");
+  // an added part first in the user's text goes before its successor
+  assert.equal(M.mergeDetails("### B\nb", "### A\na\n\n### B\nb", "### B\nb2"), "### A\na\n\n### B\nb2");
+  // the user reordered (and edited A); the disk edited B: the user's order, both edits
+  const base = sec("A", "a") + sec("B", "b") + sec("C", "c");
+  const mine = sec("C", "c") + sec("A", "mine a") + sec("B", "b");
+  const theirs = sec("A", "a") + sec("B", "disk b") + sec("C", "c");
+  assert.equal(M.mergeDetails(base, mine, theirs), sec("C", "c") + sec("A", "mine a") + sec("B", "disk b"));
+  // the disk reordered, the user edited: the disk's order
+  assert.equal(M.mergeDetails(base, sec("A", "mine") + sec("B", "b") + sec("C", "c"), sec("B", "b") + sec("C", "c") + sec("A", "a")),
+    sec("B", "b") + sec("C", "c") + sec("A", "mine"));
+});
+
+test("mergeDetails: an unchanged file gives back the user's exact text (whitespace-only and reorder edits included)", () => {
+  // without the t === b short-circuit these would lose the user's whitespace edit or order
+  assert.equal(M.mergeDetails("### A\na\n", "### A\na  \n", "### A\na\n"), "### A\na  \n");
+  assert.equal(M.mergeDetails("### A \na\n", "### A\na\n", "### A \na\n"), "### A\na\n");
+  const base = sec("A", "a") + sec("B", "b");
+  assert.equal(M.mergeDetails(base, sec("B", "b") + "### A\na", base), sec("B", "b") + "### A\na");
+  assert.equal(M.mergeDetails("x\n", "x\n\n\n", "x\n"), "x\n\n\n");
+});
+
+test("mergeDetails: the reviewer's probes as regression cases", () => {
+  const r = (b, m, t) => M.mergeDetailsReport(b, m, t);
+  // the user deleted, the disk edited: stays deleted, reported in `deleted`
+  let x = r("### A\na\n\n### B\nb", "### A\na", "### A\na\n\n### B\nb2");
+  assert.equal(x.text, "### A\na\n\n");
+  assert.deepEqual([x.overwritten, x.deleted], [[], ["B"]]);
+  // the disk deleted, the user edited: kept, reported
+  x = r("### A\na\n\n### B\nb", "### A\na\n\n### B\nmine", "### A\na");
+  assert.equal(x.text, "### A\na\n\n### B\nmine");
+  assert.deepEqual(x.overwritten, ["B"]);
+  // both added the same heading: the user's, reported; different headings: both
+  x = r("### A\na", "### A\na\n\n### Work log\nmine", "### A\na\n\n### Work log\ndisk");
+  assert.equal(x.text, "### A\na\n\n### Work log\nmine");
+  assert.deepEqual(x.overwritten, ["Work log"]);
+  x = r("### A\na\n\n", "### A\na\n\n### X\nmine\n", "### A\na\n\n### Y\ndisk\n");
+  assert.deepEqual(M.splitDetails(x.text).sections.map((s) => s.heading), ["A", "X", "Y"]); // X after its predecessor A
+  // preamble edits on one side
+  assert.equal(M.mergeDetails("pre\n### A\na\n", "pre\n### A\nmine\n", "pre disk\n### A\na\n"), "pre disk\n### A\nmine\n");
+  assert.equal(M.mergeDetails("pre\n### A\na\n", "pre mine\n### A\na\n", "pre\n### A\ndisk\n"), "pre mine\n### A\ndisk\n");
+  // empty sides
+  assert.deepEqual(M.splitDetails(M.mergeDetails("", "### A\nmine\n", "### B\ndisk\n")).sections.map((s) => s.heading), ["B", "A"]);
+  assert.equal(M.mergeDetails("### A\na\n", "", "### A\na\n\n### B\ndisk\n"), "### B\ndisk\n");
+  assert.equal(M.mergeDetails("### A\na\n\n### B\nb\n", "### A\nmine\n\n### B\nb\n", ""), "### A\nmine\n\n"); // the body's own bytes (bodyText trims the end)
+  // a heading's trailing space on one side is no change
+  assert.equal(M.mergeDetails("### A\na\n\n### B\nb\n", "### A\nmine\n\n### B\nb\n", "### A \na\n\n### B\nb\n"), "### A \nmine\n\n### B\nb\n");
+  // 1 MB inputs stay fast
+  const big = (tag) => Array.from({ length: 4000 }, (_, i) => "### S" + i + "\n" + (tag + i + " ").repeat(40) + "\n").join("");
+  const b = big("b");
+  const t0 = Date.now();
+  const out = M.mergeDetails(b, b.replace("b7 ", "m7 "), b.replace("b3999 ", "t3999 "));
+  assert.ok(out.includes("m7 ") && out.includes("t3999 "));
+  assert.ok(Date.now() - t0 < 2000, "1 MB merge in under 2 s");
+});
+
+// The reviewer's generator (rr5/fuzz_merge.js), as a property test: 10,000 triples with duplicate headings,
+// legacy/new Work log mixes, reorders, CRLF, missing final newlines and trailing-newline variants.
+test("mergeDetails: the reviewer's fuzz, 10,000 triples: nothing duplicated or lost unless the user deleted it", () => {
+  let seed = 7;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x80000000; };
+  const pick = (a) => a[Math.floor(rnd() * a.length)];
+  const chance = (p) => rnd() < p;
+  const HEADS = ["Hypothesis", "Work log", "State of play", "For / Against", "Same", "Same", "Odd one", "Cheapest test", "Criteria"];
+  const FILLER = ["plain text", "", "#### sub", "## not notes", "  indented", "```\n### fenced heading\n```", "tail spaces   ", "é ü", "- item"];
+  let nextId = 1;
+  const body = (id, ver, crlf) => {
+    const lines = ["@" + id + "." + ver];
+    const k = Math.floor(rnd() * 3);
+    for (let i = 0; i < k; i++) lines.push(pick(FILLER));
+    let s = lines.join("\n") + "\n" + (chance(0.5) ? "\n" : "");
+    if (crlf) s = s.replace(/\n/g, "\r\n");
+    return s;
+  };
+  const mkSection = (heading, crlf) => { const id = nextId++; return { id, ver: 0, heading, hraw: "### " + heading, body: body(id, 0, crlf) }; };
+  const render = (doc, noFinal) => {
+    let out = doc.pre;
+    for (const s of doc.secs) { if (out !== "" && !/[\r\n]$/.test(out)) out += "\n"; out += s.hraw + "\n" + s.body; }
+    return noFinal ? out.replace(/[\r\n]+$/, "") : out;
+  };
+  const clone = (doc) => ({ pre: doc.pre, secs: doc.secs.map((s) => Object.assign({}, s)) });
+  const edit = (doc, side, opts) => {
+    const d = clone(doc);
+    const log = new Map();
+    const nEdits = Math.floor(rnd() * 3);
+    for (let e = 0; e < nEdits; e++) {
+      const op = pick(opts.ops);
+      if (op === "mod" && d.secs.length) {
+        const s = pick(d.secs);
+        if (log.get(s.id) === "add") continue;
+        s.ver = side + (++opts.ctr);
+        s.body = body(s.id, s.ver, opts.crlf);
+        if (chance(0.15)) s.hraw += " ";
+        log.set(s.id, "mod");
+      } else if (op === "del" && d.secs.length) {
+        const i = Math.floor(rnd() * d.secs.length);
+        if (log.get(d.secs[i].id) === "add") continue;
+        log.set(d.secs[i].id, "del");
+        d.secs.splice(i, 1);
+      } else if (op === "add") {
+        const s = mkSection(pick(HEADS), opts.crlf);
+        s.ver = side + "new";
+        s.body = body(s.id, s.ver, opts.crlf);
+        d.secs.splice(Math.floor(rnd() * (d.secs.length + 1)), 0, s);
+        log.set(s.id, "add");
+      } else if (op === "dupbefore" && d.secs.length) {
+        const i = Math.floor(rnd() * d.secs.length);
+        const s = mkSection(d.secs[i].heading, opts.crlf);
+        s.ver = side + "new";
+        s.body = body(s.id, s.ver, opts.crlf);
+        d.secs.splice(i, 0, s);
+        log.set(s.id, "add");
+      } else if (op === "reorder" && d.secs.length > 1) {
+        const i = Math.floor(rnd() * d.secs.length);
+        const j = Math.floor(rnd() * d.secs.length);
+        const t = d.secs[i]; d.secs[i] = d.secs[j]; d.secs[j] = t;
+      } else if (op === "pre") {
+        d.pre = "preamble " + side + (++opts.ctr) + "\n";
+        log.set("pre", "mod");
+      }
+    }
+    return { doc: d, log };
+  };
+  const key = (h) => { const k = h.trim().toLowerCase(); return k === "state of play" ? "work log" : k; };
+  const repeats = (doc) => { const seen = new Set(); return doc.secs.some((s) => { const k = key(s.heading); const r = seen.has(k); seen.add(k); return r; }); };
+  let ambiguous = 0;
+  let merged = 0;
+  for (let r = 0; r < 10000; r++) {
+    const crlfBase = chance(0.1);
+    const base = { pre: chance(0.3) ? "intro line\n" : "", secs: [] };
+    for (let i = 0, n = Math.floor(rnd() * 6); i < n; i++) base.secs.push(mkSection(pick(HEADS), crlfBase));
+    const simple = chance(0.5);
+    const ops = simple ? ["mod", "mod", "del", "add", "pre"] : ["mod", "mod", "del", "add", "dupbefore", "reorder", "pre"];
+    const em = edit(base, "m", { ops, ctr: 0, crlf: crlfBase && chance(0.8) });
+    const et = edit(base, "t", { ops, ctr: 0, crlf: crlfBase ? chance(0.8) : chance(0.1) });
+    // half the runs as the editor sends them: bodyText-normalised (no edge blank lines, LF)
+    const bt = chance(0.5) ? (x) => x.replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "") : (x) => x;
+    const B = bt(render(base, chance(0.1)));
+    const Mi = bt(render(em.doc, chance(0.1)));
+    const T = bt(render(et.doc, chance(0.1)));
+    const label = "#" + r + " " + JSON.stringify({ B, Mi, T });
+    assert.equal(M.mergeDetails(B, B, B), B, label);
+    assert.equal(M.mergeDetails(B, B, T), T, label);
+    assert.equal(M.mergeDetails(B, Mi, B), Mi, label);
+    const rep = M.mergeDetailsReport(B, Mi, T);
+    assert.equal(M.joinDetails(M.splitDetails(rep.text)), rep.text, label);
+    assert.ok(rep.text.replace(/\r\n?/g, "\n").split("\n").indexOf("## Notes") < 0, label);
+    if (Mi === B || Mi === T || T === B) { assert.equal(rep.ambiguous, false, label); continue; }
+    if (repeats(base) || repeats(em.doc) || repeats(et.doc)) {
+      ambiguous++;
+      assert.equal(rep.ambiguous, true, label);
+      assert.equal(rep.text, Mi, label);
+      continue;
+    }
+    merged++;
+    assert.equal(rep.ambiguous, false, label);
+    const got = new Map();
+    M.splitDetails(rep.text).sections.forEach((s) => {
+      const m = /^@(\d+)\.(\S+)/.exec(s.body.replace(/^[\r\n]+/, ""));
+      assert.ok(m, label);
+      assert.ok(!got.has(Number(m[1])), "duplicated part " + label);
+      got.set(Number(m[1]), m[2]);
+    });
+    const ids = new Set(base.secs.concat(em.doc.secs, et.doc.secs).map((s) => s.id));
+    // both sides added a section under the same heading: one key, so the user's wins (reported)
+    const mineAdded = new Map();
+    em.doc.secs.forEach((s) => { if (em.log.get(s.id) === "add") mineAdded.set(key(s.heading), s.id); });
+    for (const id of ids) {
+      const lm = em.log.get(id);
+      const lt = et.log.get(id);
+      const inM = em.doc.secs.find((s) => s.id === id);
+      const inT = et.doc.secs.find((s) => s.id === id);
+      let want;
+      if (lm === "add") want = inM.ver;
+      else if (lt === "add") want = mineAdded.has(key(inT.heading)) ? undefined : inT.ver;
+      else if (lm === "mod") want = inM.ver;
+      else if (lm === "del") want = undefined;
+      else if (lt === "mod") want = inT.ver;
+      else if (lt === "del") want = undefined;
+      else want = base.secs.find((s) => s.id === id).ver;
+      assert.equal(String(got.get(id)), String(want), "part " + id + " " + label);
+    }
+    const lpm = em.log.get("pre");
+    const lpt = et.log.get("pre");
+    const wantPre = lpm ? em.doc.pre : lpt ? et.doc.pre : base.pre;
+    assert.equal(M.splitDetails(rep.text).preamble.replace(/[\r\n]+$/, ""), wantPre.replace(/[\r\n]+$/, ""), label);
+  }
+  assert.ok(ambiguous > 1000 && merged > 1000, "both kinds exercised: " + ambiguous + " ambiguous, " + merged + " merged");
 });

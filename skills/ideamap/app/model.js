@@ -666,84 +666,132 @@
     return fenced;
   }
 
-  /** The parts of `details` keyed for a merge: the preamble ("pre"), then each section by heading and rank among equals. */
-  function keyedParts(details) {
+  /** `text` as a merge compares it: line endings as \n, no trailing blanks or line endings. */
+  function trailNorm(text) {
+    var s = String(text).replace(/\r\n?/g, "\n");
+    var end = s.length;
+    while (end > 0 && " \t\n".indexOf(s.charAt(end - 1)) >= 0) end--; // a loop: no regex backtracking on 1 MB
+    return s.slice(0, end);
+  }
+
+  /** The merge key of a heading: as headingKey, with the Work log's old name the same key as "work log". */
+  function mergeKey(heading) {
+    var k = headingKey(heading);
+    return WORK_LOG_KEYS.has(k) ? "work log" : k;
+  }
+
+  /** One side of a merge: its preamble and its sections by merge key (`repeats` when a key occurs twice). */
+  function mergeSide(details) {
     var parts = splitDetails(details);
-    var seen = new Map();
-    var list = [{ key: "pre", label: "Other text", text: parts.preamble, section: null }];
+    var side = { pre: parts.preamble, keys: [], byKey: new Map(), repeats: false };
     parts.sections.forEach(function (s) {
-      var k = headingKey(s.heading);
-      var n = (seen.get(k) || 0) + 1;
-      seen.set(k, n);
-      list.push({
-        key: "s:" + n + ":" + k,
-        label: WORK_LOG_KEYS.has(k) && n === 1 ? WORK_LOG : s.heading || "(untitled section)",
-        text: s.raw + s.body,
-        section: s
-      });
+      var k = mergeKey(s.heading);
+      if (side.byKey.has(k)) side.repeats = true;
+      side.keys.push(k);
+      side.byKey.set(k, { key: k, head: s.raw, body: s.body, label: k === "work log" ? WORK_LOG : s.heading || "(untitled section)" });
     });
-    var byKey = new Map();
-    list.forEach(function (p) { byKey.set(p.key, p); });
-    return { list: list, byKey: byKey };
+    return side;
+  }
+
+  /** The user's choice between the base, mine and theirs versions of one value, compared as trailNorm. */
+  function pickVersion(b, m, t) {
+    if (b !== null && trailNorm(m) === trailNorm(b)) return { value: t, conflict: false }; // the user left it alone
+    var conflict = (b === null || trailNorm(t) !== trailNorm(b)) && trailNorm(t) !== trailNorm(m);
+    return { value: m, conflict: conflict };
   }
 
   /**
-   * "Keep mine" for the details, section by section: a three-way merge of `base` (what the user started
-   * from), `mine` (the editor's text) and `theirs` (the file now) -> {text, overwritten}. A part (the preamble,
-   * or a section keyed by its heading and its rank among sections with that heading) the user changed, added
-   * or deleted takes the user's version; every other part takes the file's (its edits, additions and
-   * deletions). When both changed a part differently the user's wins, and its box label is in `overwritten`.
-   * The order is the file's, with the user's parts that the file lacks after their predecessor in the user's
-   * text. Exact: an unchanged side gives back the other side's text unchanged.
+   * "Keep mine" for the details, section by section: a three-way merge of `base` (what the user started from),
+   * `mine` (the editor's text) and `theirs` (the file now) -> {text, overwritten, deleted, ambiguous}.
+   *  - Parts are the preamble and the sections, keyed by heading (headingKey; "State of play" is the Work log's
+   *    key too). A heading that occurs twice on any side makes the merge ambiguous: {ambiguous: true, text: mine}
+   *    (the caller replaces the file's details with the user's, and says so).
+   *  - A part's heading line and its body merge separately: what the user changed takes the user's version, the
+   *    rest the file's (its edits, additions and deletions), so a rename on disk and a body edit both survive.
+   *    "Changed" ignores trailing blanks and line endings (and CRLF against LF); the text kept is the chosen
+   *    side's own. Both changed differently: the user's wins and the part's label is in `overwritten`.
+   *  - A part the user deleted stays deleted (in `deleted` when the file changed it); a part the file deleted
+   *    goes unless the user changed it (then kept, in `overwritten`); added parts are kept.
+   *  - The order is the file's, or the user's when the user reordered sections; a part only one side has goes
+   *    after its predecessor on that side (else before its successor, else last), and keeps its blank line.
+   * Exact: when only one side changed, that side's text comes back unchanged.
    */
   function mergeDetailsReport(base, mine, theirs) {
     var b = typeof base === "string" ? base : "";
     var m = typeof mine === "string" ? mine : "";
     var t = typeof theirs === "string" ? theirs : "";
-    if (m === b || m === t) return { text: t, overwritten: [] };
-    if (t === b) return { text: m, overwritten: [] };
-    var B = keyedParts(b);
-    var Mi = keyedParts(m);
-    var T = keyedParts(t);
-    var overwritten = [];
-    function changed(p, q) { return (p ? p.text : null) !== (q ? q.text : null); }
-    var out = [];          // the merged parts in order (keyedParts entries)
-    T.list.forEach(function (tp) {
-      var bp = B.byKey.get(tp.key) || null;
-      var mp = Mi.byKey.get(tp.key) || null;
-      if (!changed(mp, bp)) { // the user left it alone (or neither had it): the file's version
-        out.push(tp);
-        return;
+    var result = { text: t, overwritten: [], deleted: [], ambiguous: false };
+    if (m === b || m === t) return result;
+    if (t === b) {
+      result.text = m;
+      return result;
+    }
+    var B = mergeSide(b);
+    var Mi = mergeSide(m);
+    var T = mergeSide(t);
+    if (B.repeats || Mi.repeats || T.repeats) {
+      result.text = m;
+      result.ambiguous = true;
+      return result;
+    }
+    var pre = pickVersion(B.pre, Mi.pre, T.pre);
+    if (pre.conflict) result.overwritten.push("Other text");
+    var kept = new Map(); // key -> {head, body, from: the side its body came from}
+    function keep(k, head, body, from) { kept.set(k, { head: head, body: body, from: from }); }
+    T.keys.forEach(function (k) {
+      var bp = B.byKey.get(k) || null;
+      var mp = Mi.byKey.get(k) || null;
+      var tp = T.byKey.get(k);
+      if (!mp) {
+        if (!bp) keep(k, tp.head, tp.body, T); // the file added it
+        else if (trailNorm(tp.head) !== trailNorm(bp.head) || trailNorm(tp.body) !== trailNorm(bp.body)) result.deleted.push(tp.label);
+        return; // else the user deleted it: it stays deleted
       }
-      if (changed(tp, bp) && changed(tp, mp)) overwritten.push((mp || tp).label);
-      if (mp) out.push(mp); // else the user deleted it: it stays deleted
+      var head = pickVersion(bp && bp.head, mp.head, tp.head);
+      var body = pickVersion(bp && bp.body, mp.body, tp.body);
+      if (head.conflict || body.conflict) result.overwritten.push(mp.label);
+      keep(k, head.value, body.value, body.value === tp.body ? T : Mi);
     });
-    // the user's parts the file does not have: kept when the user added or changed them
-    Mi.list.forEach(function (mp, i) {
-      if (T.byKey.has(mp.key)) return;
-      var bp = B.byKey.get(mp.key) || null;
-      if (!changed(mp, bp)) return; // unchanged by the user and deleted on disk: deleted
-      if (bp) overwritten.push(mp.label);
-      var at = out.length;
-      for (var j = i - 1; j >= 0; j--) {
-        var prev = Mi.list[j].key;
-        var found = -1;
-        for (var k = 0; k < out.length; k++) if (out[k].key === prev) found = k;
-        if (found >= 0) { at = found + 1; break; }
+    Mi.keys.forEach(function (k) {
+      if (T.byKey.has(k)) return;
+      var bp = B.byKey.get(k) || null;
+      var mp = Mi.byKey.get(k);
+      if (!bp) {
+        keep(k, mp.head, mp.body, Mi); // the user added it
+      } else if (trailNorm(mp.head) !== trailNorm(bp.head) || trailNorm(mp.body) !== trailNorm(bp.body)) {
+        keep(k, mp.head, mp.body, Mi); // the file deleted what the user changed: the user's, reported
+        result.overwritten.push(mp.label);
       }
-      out.splice(at, 0, mp);
     });
-    // compose: the preamble's text, then each section's heading line and body, joined like joinDetails
-    var preamble = "";
-    var sections = [];
-    out.forEach(function (p) {
-      if (p.key === "pre") {
-        preamble = p.text;
-        return;
-      }
-      sections.push(p.section);
+    // the order: the user's when the user reordered the sections both have with the base, else the file's
+    var common = function (side) { return side.keys.filter(function (k) { return B.byKey.has(k) && Mi.byKey.has(k); }); };
+    var reordered = common(Mi).join("\u0000") !== common(B).join("\u0000");
+    var primary = reordered ? Mi : T;
+    var secondary = reordered ? T : Mi;
+    var order = primary.keys.filter(function (k) { return kept.has(k); });
+    secondary.keys.forEach(function (k, i) {
+      if (!kept.has(k) || order.indexOf(k) >= 0) return;
+      var at = -1;
+      for (var j = i - 1; j >= 0 && at < 0; j--) if (order.indexOf(secondary.keys[j]) >= 0) at = order.indexOf(secondary.keys[j]) + 1;
+      for (var n = i + 1; n < secondary.keys.length && at < 0; n++) if (order.indexOf(secondary.keys[n]) >= 0) at = order.indexOf(secondary.keys[n]);
+      order.splice(at < 0 ? order.length : at, 0, k);
     });
-    return { text: joinDetails({ preamble: preamble, sections: sections }), overwritten: overwritten };
+    // a part followed by something else than on its own side keeps a blank line before the next heading
+    function separated(text, side, k, next) {
+      var own = k === null ? side.keys[0] : side.keys[side.keys.indexOf(k) + 1];
+      if (next === undefined || own === next || trailNorm(text) === "" || endsWithBlankLine(text)) return text;
+      var eol = /\r\n/.test(text) ? "\r\n" : "\n";
+      var end = text.length;
+      while (end > 0 && " \t\r\n".indexOf(text.charAt(end - 1)) >= 0) end--;
+      return text.slice(0, end) + eol + eol;
+    }
+    var preSide = pre.value === T.pre ? T : Mi;
+    var sections = order.map(function (k, i) {
+      var p = kept.get(k);
+      return { raw: p.head, body: separated(p.body, p.from, k, order[i + 1]) };
+    });
+    result.text = joinDetails({ preamble: separated(pre.value, preSide, null, order[0]), sections: sections });
+    return result;
   }
 
   /** The text of mergeDetailsReport. */
