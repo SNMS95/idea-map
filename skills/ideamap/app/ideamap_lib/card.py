@@ -18,7 +18,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from ideamap_lib import history
 from ideamap_lib.activity import printable_path
 from ideamap_lib.nodes import Node, NoRootError, build_tree, normalize_newlines
 
@@ -225,6 +224,8 @@ def _history_line(folder: Path, node_id: str) -> str:
 
     Only a count and a time that matched the entry format: never anything of the entries' own text.
     """
+    from ideamap_lib import history  # imported here: it brings in subprocess, which only `log` needs
+
     logged = history.summary(folder, node_id)
     if logged is None:
         return ""

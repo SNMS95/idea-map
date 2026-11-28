@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import urlsplit
 
-from ideamap_lib import history, safeio, state
+from ideamap_lib import safeio, state
 from ideamap_lib.activity import log_event, printable_path
 from ideamap_lib.nodes import (
     BRAINSTORMS_DIR,
@@ -55,7 +55,8 @@ HISTORY_PREFIX = "/api/history/"
 ALLOW = "GET, PUT, POST, DELETE"
 FOCUS_ALLOW = "PUT, DELETE"
 HISTORY_ALLOW = "GET"
-HISTORY_SHOWN = 100  # entries a history response carries (the newest); `total` counts them all
+HISTORY_SHOWN = 100  # entries a history response carries (the newest); `total` counts the entries in the part of
+# the file that is read (its last `history.MAX_BYTES`: all of a file the `log` command wrote)
 MAX_BODY = 1024 * 1024
 CREATABLE_KINDS = ("question", "option")
 ENUMS = {"status": STATUSES, "kind": KINDS}
@@ -234,9 +235,11 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _get_history(self, node_id: str) -> None:
-        """The newest `HISTORY_SHOWN` History entries of an idea, newest first, and how many there are in all."""
-        if len(node_id) > history.MAX_ID_LEN:
-            raise ApiError(400, "invalid id (use a-z, 0-9 and '-', at most %d characters)" % history.MAX_ID_LEN)
+        """The newest `HISTORY_SHOWN` History entries of an idea, newest first, and how many were read (`total`)."""
+        from ideamap_lib import history  # imported here, when a history is asked for: it brings in subprocess
+
+        if len(node_id) > state.MAX_ID_LEN:  # the same limit as history.MAX_ID_LEN
+            raise ApiError(400, "invalid id (use a-z, 0-9 and '-', at most %d characters)" % state.MAX_ID_LEN)
         self._check_id(node_id)
         nodes, _ = load_folder(self.server.folder)
         if node_id not in {n.id for n in nodes}:

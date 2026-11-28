@@ -581,6 +581,20 @@ class LogCommandTests(unittest.TestCase):
         self.assertIn("full", err)
         self.assertEqual(self.file.stat().st_size, 200 * 1024 - 5)
 
+    def test_a_hard_linked_history_file_exits_2_and_the_other_file_is_untouched(self):
+        self.file.parent.mkdir()
+        idea = self.folder / "o2.md"
+        before = idea.read_bytes()
+        try:
+            os.link(str(idea), str(self.file))
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest("this platform cannot create hard links")
+        code, out, err = run_main(["log", self.folder, "o1", "x"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("hard link", err)
+        self.assertEqual(err.count("\n"), 1)
+        self.assertEqual(idea.read_bytes(), before)
+
     def test_log_without_git_records_no_commit(self):
         with mock.patch("ideamap_lib.history.git_commit", return_value=""):
             code, out, err = run_main(["log", self.folder, "o1", "x"])

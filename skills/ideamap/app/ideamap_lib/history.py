@@ -5,11 +5,12 @@ rolling summary; this is the record of what was done and when, with the git comm
 
 The folder can come from somebody else's repository, so the same rules hold as for the ``.ideamap-*`` files: the
 ``history`` folder must be a real directory (a symlink there is refused, never followed), the entry file is opened
-only through `safeio` (regular files only, never through a symlink, a named pipe is refused without waiting), a file
-never grows past `MAX_BYTES` and reading never takes more than that from its end. Entry text is cut to `MAX_ENTRY`
-characters and made one printable line (`activity.printable_text`); the separator is taken out of it, so every line
-splits into its three parts. Nothing here reaches the prompt hook, and the branch card only gets the number of
-entries and the time of the latest one (`summary`).
+only through `safeio` (regular files only, never through a symlink, a named pipe is refused without waiting, nor a
+file with other hard links), an append that would take a file past `MAX_BYTES` is refused (two appends racing near
+the cap can pass it by one entry: there is no lock) and reading never takes more than that from its end. Entry text
+is cut to `MAX_ENTRY` characters and made one printable line (`activity.printable_text`); the separator is taken out
+of it, so every line splits into its three parts. Nothing here reaches the prompt hook, and the branch card only gets
+the number of entries and the time of the latest one (`summary`).
 
 `git_commit` asks git which commit the project is at with read-only commands and every setting that could make git
 run a program from the repository's own config turned off (see `_run_git`); whatever goes wrong, it gives ``""``.
@@ -17,8 +18,11 @@ run a program from the repository's own config turned off (see `_run_git`); what
 import errno
 import os
 import re
+import signal
 import stat
 import subprocess
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -40,6 +44,9 @@ DIRTY = " (uncommitted changes)"
 ELLIPSIS = "…"
 TIME_FORMAT = "%Y-%m-%d %H:%M"
 GIT_TIMEOUT = 3  # seconds, per git command
+MAX_GIT_OUTPUT = 64 * 1024  # bytes of a git command's output that are kept; git is stopped when it prints more
+OVERFLOW = -1000  # what `_run_git` gives as the exit status when git printed more (a signal gives only -1 to -64)
+_NEW_SESSION = hasattr(os, "setsid") and hasattr(os, "killpg")  # git runs in a process group of its own, killed whole
 _LINE_RE = re.compile(
     r"\A- ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2})" + SEPARATOR + r"(.+?)" + SEPARATOR + r"(.*)\Z"
 )
@@ -100,7 +107,9 @@ def append_entry(folder, node_id: str, text: str, now: Optional[datetime] = None
     `now` is the entry's time (default: the local time now); `commit` is what the commit part says, where ``None``
     means "ask `git_commit`" and an empty text means `NO_COMMIT`. Raises `HistoryError` for an invalid id, a text that
     is empty once cleaned, a ``history`` that is not a real folder, an entry file that is a symlink or not a regular
-    file, or an entry that would make the file larger than `MAX_BYTES`.
+    file or one with other hard links (it would write into whatever else that file is), or an entry that would make
+    the file larger than `MAX_BYTES` (checked just before the write, without a lock: a concurrent append can pass the
+    cap by one entry).
     """
     if not _valid_id(node_id):
         raise HistoryError("not an idea id (use a-z, 0-9 and '-', at most %d characters)" % MAX_ID_LEN)
@@ -116,7 +125,10 @@ def append_entry(folder, node_id: str, text: str, now: Optional[datetime] = None
     try:
         fd = safeio.open_regular(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         with os.fdopen(fd, "ab") as f:
-            if os.fstat(fd).st_size + len(data) > MAX_BYTES:
+            info = os.fstat(fd)
+            if info.st_nlink > 1:  # an archive can hard-link it to an idea file, or to any other file
+                raise HistoryError("%s has other hard links; history is not written there" % printable_path(path))
+            if info.st_size + len(data) > MAX_BYTES:
                 raise HistoryError("%s is full (%d KiB); nothing was written"
                                    % (printable_path(path), MAX_BYTES // 1024))
             f.write(data)
@@ -203,14 +215,20 @@ def summary(folder, node_id: str) -> Optional[Tuple[int, str]]:
 def _run_git(folder: str, *command: str) -> Optional[Tuple[int, str]]:
     """``(exit status, stdout)`` of one read-only git command run in `folder`, or None when it cannot be run.
 
-    The repository may be somebody else's, and its ``.git/config`` can name programs for git to run. None of these
-    commands start one: ``core.fsmonitor`` is off, no optional locks are taken (so the index is never written and no
-    hook runs for it), no pager, no prompt (``GIT_TERMINAL_PROMPT=0``, stdin from the null device), `log` is told not
-    to check signatures (``gpg.program``), and `git_commit` runs `status` only when the repository's own config
-    defines no filter driver (`_repo_defines_filters`). No shell; `GIT_TIMEOUT` seconds at most; stdout must be UTF-8.
+    The repository may be somebody else's, and its ``.git/config`` can name programs for git to run. Here:
+    ``core.fsmonitor`` is off; no optional locks are taken (the index is never written, so no hook runs for it);
+    ``GIT_NO_LAZY_FETCH=1`` keeps git from fetching a missing object from a promisor remote (which would run
+    ``core.sshCommand`` or the remote's ``uploadpack``; git before 2.44 ignores the variable, so `git_commit` also runs
+    no `log` or `status` in a repository with a promisor remote, see `_repo_is_promisor`); no pager; no prompt
+    (``GIT_TERMINAL_PROMPT=0``, stdin from the null device); `log` is told not to check signatures (``gpg.program``);
+    and `git_commit` runs `status` only when the repository's own config defines no filter driver
+    (`_repo_defines_filters`). The caller's ``GIT_DIR`` and the like are dropped, so `folder` decides the repository.
+    No shell. After `GIT_TIMEOUT` seconds git is killed with everything it started (its own process group, where
+    the platform has them). At most `MAX_GIT_OUTPUT` bytes are kept: past that git is killed the same way and the
+    status is `OVERFLOW`, with the first `MAX_GIT_OUTPUT` bytes. Bytes that are not UTF-8 become U+FFFD.
     """
     env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_PAGER="cat", PAGER="cat", GIT_OPTIONAL_LOCKS="0")
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_PAGER="cat", PAGER="cat", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
     args = [
         "git", "--no-pager", "-C", folder,
         "-c", "core.fsmonitor=false",
@@ -219,19 +237,87 @@ def _run_git(folder: str, *command: str) -> Optional[Tuple[int, str]]:
         "--no-optional-locks",
     ] + list(command)
     try:
-        done = subprocess.run(
-            args, timeout=GIT_TIMEOUT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=env,
+        proc = subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+            start_new_session=_NEW_SESSION,
         )
-        return done.returncode, done.stdout.decode("utf-8")
-    except Exception:  # git missing, a timeout, not UTF-8, ...
+    except Exception:  # git missing, ...
         return None
+    deadline = time.monotonic() + GIT_TIMEOUT
+    chunks = []  # type: List[bytes]
+    reader = threading.Thread(target=_read_some, args=(proc.stdout, chunks), daemon=True)
+    reader.start()
+    reader.join(GIT_TIMEOUT)
+    out = b"".join(chunks)
+    if reader.is_alive() or len(out) > MAX_GIT_OUTPUT:
+        _kill(proc, reader)
+        if reader.is_alive():  # the timeout
+            return None
+        return OVERFLOW, out[:MAX_GIT_OUTPUT].decode("utf-8", "replace")
+    try:
+        code = proc.wait(timeout=max(deadline - time.monotonic(), 0.01))
+    except Exception:  # printed everything, then did not exit in time
+        _kill(proc, reader)
+        return None
+    proc.stdout.close()
+    return code, out.decode("utf-8", "replace")
+
+
+def _read_some(stream, chunks: List[bytes]) -> None:
+    """Read `stream` into `chunks` until its end or until more than `MAX_GIT_OUTPUT` bytes came. Never raises."""
+    size = 0
+    try:
+        while size <= MAX_GIT_OUTPUT:
+            chunk = stream.read1(65536)
+            if not chunk:
+                return
+            chunks.append(chunk)
+            size += len(chunk)
+    except Exception:  # the pipe closed under it (`_kill`)
+        pass
+
+
+def _kill(proc: "subprocess.Popen[bytes]", reader: threading.Thread) -> None:
+    """Kill git and whatever it started (a filter, an ssh), reap it and close its pipe. Never raises.
+
+    The pipe is closed only once `reader` is done with it (closing it under a blocked read could wait for as long as
+    something still holds its other end: a program git started, where there are no process groups to kill).
+    """
+    try:
+        if _NEW_SESSION:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=GIT_TIMEOUT)
+    except Exception:
+        pass
+    reader.join(1.0)
+    if not reader.is_alive():
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
 
 
 def _git(folder: str, *command: str) -> Optional[str]:
     """The stdout of `_run_git` when the command succeeded, else None."""
     result = _run_git(folder, *command)
     return result[1] if result is not None and result[0] == 0 else None
+
+
+def _repo_is_promisor(folder: str) -> bool:
+    """Does the repository have a promisor remote (or say it is a partial clone)? True when unsure.
+
+    In such a repository git fetches a missing object on demand, which runs the remote's programs; HEAD can name a
+    commit that is not there. Any scope counts.
+    """
+    result = _run_git(folder, "config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$")
+    if result is None or result[0] not in (0, 1):  # 1: no such key anywhere
+        return True
+    return bool(result[1].strip())
 
 
 def _repo_defines_filters(folder: str) -> bool:
@@ -252,9 +338,12 @@ def git_commit(folder) -> str:
     """``<short hash> "<subject>"`` of the commit `folder` is at, plus `DIRTY` when tracked files have changes.
 
     ``""`` when git is missing, the folder is in no repository (or one git refuses: ``safe.directory``), the
-    repository has no commit, or anything else fails. The subject is cleaned (one printable line, no separator) and
-    cut to `MAX_SUBJECT` characters. The changes are looked for only when that cannot run a program of the
-    repository's (`_repo_defines_filters`); otherwise the note is left out.
+    repository has no commit, or anything else fails. The subject is cut by git and read only up to `MAX_GIT_OUTPUT`
+    bytes (so a huge one is never held whole), cleaned (one printable line, no separator) and cut to `MAX_SUBJECT`
+    characters. In a repository with a
+    promisor remote (`_repo_is_promisor`) only the hash is given: `log` and `status` could fetch from it. The changes
+    are looked for only when that cannot run a program of the repository's (`_repo_defines_filters`); otherwise the
+    note is left out.
     """
     try:
         where = os.path.abspath(os.fspath(folder))  # never starts with "-"
@@ -263,12 +352,17 @@ def git_commit(folder) -> str:
     head = _git(where, "rev-parse", "--short", "HEAD")
     if head is None or not _HASH_RE.match(head.strip()):
         return ""
-    subject = _git(where, "log", "-1", "--no-show-signature", "--format=%s")
-    if subject is None:
+    if _repo_is_promisor(where):
+        return head.strip()
+    # git cuts the subject to MAX_SUBJECT + 1 columns, but not one made of control characters (no width), so a cut
+    # output (OVERFLOW) is fine too: only its start is wanted
+    found = _run_git(where, "log", "-1", "--no-show-signature", "--format=%%<(%d,trunc)%%s" % (MAX_SUBJECT + 1))
+    if found is None or found[0] not in (0, OVERFLOW):
         return ""
+    subject = found[1]
     text = '%s "%s"' % (head.strip(), clean(subject, MAX_SUBJECT))
     if not _repo_defines_filters(where):
-        status = _git(where, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
-        if status:
+        status = _run_git(where, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
+        if status is not None and status[0] in (0, OVERFLOW) and status[1].strip():  # OVERFLOW: many changes
             text += DIRTY
     return text
