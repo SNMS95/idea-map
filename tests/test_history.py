@@ -756,6 +756,21 @@ class GitCommitTests(unittest.TestCase):
         self.assertTrue(history._repo_is_promisor(str(self.folder)))
         self.assertFalse(marker.exists())
 
+    def test_every_promisor_config_key_is_recognised(self):
+        # each key of _PROMISOR_KEYS on its own makes the check answer True (core.partialclonefilter: the filter key of
+        # the first partial clones, which current git no longer fetches for, so the lazy-fetch tests cannot cover it)
+        for number, (key, value) in enumerate((("remote.origin.promisor", "true"),
+                                               ("remote.origin.partialclonefilter", "blob:none"),
+                                               ("extensions.partialClone", "origin"),
+                                               ("core.partialclonefilter", "blob:none"))):
+            with self.subTest(key=key):
+                repo = self.root / ("keys-%d" % number)
+                repo.mkdir()
+                subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, timeout=30)
+                self.assertFalse(history._repo_is_promisor(str(repo)))
+                subprocess.run(["git", "-C", str(repo), "config", key, value], check=True, timeout=30)
+                self.assertTrue(history._repo_is_promisor(str(repo)), key)
+
     def test_the_lazy_fetch_does_run_without_the_guards(self):
         # the tests above are only worth something if plain git really runs the scripts here
         for key in self.PROMISOR_KEYS:

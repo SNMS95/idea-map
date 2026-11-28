@@ -31,7 +31,8 @@ test("list() GETs /api/nodes, sets slug and returns nodes + warnings", async (t)
   const calls = stubFetch(t, () => ({ json: { slug: "demo", nodes: [NODE], warnings: ["x.md: bad"] } }));
   const store = S.createServerStore("http://h:1");
   const result = await store.list();
-  assert.deepEqual(result, { nodes: [NODE], warnings: ["x.md: bad"], focus: null, project: null, pluginDir: null }); // an older server
+  assert.deepEqual(result, { nodes: [NODE], warnings: ["x.md: bad"], focus: null, project: null, pluginDir: null,
+    historyRoute: false }); // an older server
   assert.equal(store.slug, "demo");
   assert.equal(calls[0].url, "http://h:1/api/nodes");
   assert.equal(calls[0].init.method, "GET");
@@ -102,7 +103,8 @@ test("server list passes focus and project through; setFocus/clearFocus hit /api
   const store = S.createServerStore();
   assert.equal(typeof store.setFocus, "function");
   assert.equal(typeof store.clearFocus, "function");
-  assert.deepEqual(await store.list(), { nodes: [NODE], warnings: [], focus: "a", project: "/p/My Project's", pluginDir: null });
+  assert.deepEqual(await store.list(), { nodes: [NODE], warnings: [], focus: "a", project: "/p/My Project's", pluginDir: null,
+    historyRoute: false });
   reply.json.pluginDir = "/opt/idea map's";
   assert.equal((await store.list()).pluginDir, "/opt/idea map's");
   // anything that is not a slug id or a non-empty path is no focus / no project / no plugin folder
@@ -150,6 +152,19 @@ test("server list passes focus and project through; setFocus/clearFocus hit /api
   await assert.rejects(store.clearFocus(), (err) => err.status === 0);
 });
 
+test("server list says whether the server has the history route: it sends pluginDir, even as null", async (t) => {
+  let reply = { json: { slug: "demo", nodes: [NODE], warnings: [] } };
+  stubFetch(t, () => reply);
+  const store = S.createServerStore();
+  assert.equal((await store.list()).historyRoute, false); // an older server: no pluginDir key at all
+  reply = { json: { slug: "demo", nodes: [NODE], warnings: [], pluginDir: null } };
+  assert.equal((await store.list()).historyRoute, true); // a newer server, from an installed copy or a plain skill
+  reply = { json: { slug: "demo", nodes: [NODE], warnings: [], pluginDir: "/opt/p" } };
+  assert.equal((await store.list()).historyRoute, true);
+  reply = { json: { slug: "demo", nodes: [NODE], warnings: [], pluginDir: undefined } };
+  assert.equal((await store.list()).historyRoute, false); // JSON has no undefined: as if absent
+});
+
 test("memory store has no setFocus/clearFocus and list() has no focus", async () => {
   const store = S.createMemoryStore([{ id: "root", fields: { kind: "topic" }, details: "", notes: "" }], "demo");
   assert.equal(store.setFocus, undefined);
@@ -159,6 +174,7 @@ test("memory store has no setFocus/clearFocus and list() has no focus", async ()
   assert.equal("focus" in result, false);
   assert.equal("project" in result, false);
   assert.equal("pluginDir" in result, false);
+  assert.equal("historyRoute" in result, false);
 });
 
 test("server history(id) GETs /api/history/<id> through the guarded request and returns {entries, total}", async (t) => {

@@ -3,6 +3,7 @@
 Test data that needs a bidi control, a zero-width character, a BOM or the like writes it as an escape
 (``\\u202e`` in Python and JS, ``\\u202e`` in JSON), so that what a reader sees is what the code holds.
 """
+import tempfile
 import unicodedata
 import unittest
 from pathlib import Path
@@ -30,19 +31,41 @@ def invisible(char: str) -> bool:
     )
 
 
-TEXT_SUFFIXES = (".py", ".js", ".json", ".html", ".md", ".txt")
+# files under tests/ that are not text and are not scanned (any other file must decode as UTF-8, or the scan fails)
+BINARY_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".woff", ".woff2", ".ttf", ".otf",
+                   ".pyc", ".so", ".dylib")
+APP = Path("skills") / "ideamap" / "app"
 
 
-def scanned_files():
-    """The text files under tests/ (by suffix; no dotfiles such as a Finder-made .DS_Store, no caches) and the app's
-    own .js, .py and .html files (not the vendored d3)."""
-    tests_dir = REPO / "tests"
-    tests = [p for p in tests_dir.rglob("*") if p.is_file() and p.suffix in TEXT_SUFFIXES
-             and "__pycache__" not in p.parts and not any(part.startswith(".") for part in p.relative_to(tests_dir).parts)]
-    app_dir = REPO / "skills" / "ideamap" / "app"
+def scanned_files(root: Path = REPO):
+    """Every file under `root`/tests/ but dotfiles (a Finder-made .DS_Store), caches and known binary types, and the
+    app's own .js, .py and .html files (not the vendored d3)."""
+    tests_dir = root / "tests"
+    tests = [p for p in tests_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts
+             and p.suffix.lower() not in BINARY_SUFFIXES
+             and not any(part.startswith(".") for part in p.relative_to(tests_dir).parts)]
+    app_dir = root / APP
     app = [p for p in app_dir.rglob("*") if p.is_file() and p.suffix in (".js", ".py", ".html")
            and "vendor" not in p.relative_to(app_dir).parts and "__pycache__" not in p.parts]
     return sorted(tests + app)
+
+
+def problems(root: Path = REPO):
+    """`<path>:<line> U+XXXX ...` for each line with raw invisible characters, and `<path>: not UTF-8 text` for a
+    scanned file that does not decode (a new kind of file is scanned, or fails: it is never skipped unread)."""
+    found = []
+    for path in scanned_files(root):
+        name = path.relative_to(root)
+        try:
+            text = path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            found.append("%s: not UTF-8 text" % name)
+            continue
+        for number, line in enumerate(text.split("\n"), 1):
+            codes = ["U+%04X" % ord(c) for c in line if invisible(c)]
+            if codes:
+                found.append("%s:%d %s" % (name, number, " ".join(codes)))
+    return found
 
 
 class InvisibleCharacterTests(unittest.TestCase):
@@ -53,38 +76,49 @@ class InvisibleCharacterTests(unittest.TestCase):
         for char in "a \t\n\r\u00e9\u65e5\u0445\uff20\u2026\u201c\U0001F600":
             self.assertFalse(invisible(char), hex(ord(char)))
 
-    def test_a_binary_file_under_tests_is_skipped_not_an_error(self):
-        # a Finder-made tests/.DS_Store (or any other non-text file) must not make the scan fail on its bytes
-        probes = [REPO / "tests" / ".hygiene-probe-dotfile", REPO / "tests" / "hygiene-probe.bin"]
-        for probe in probes:
-            self.assertFalse(probe.exists(), probe)
-        try:
-            for probe in probes:
-                probe.write_bytes(b"\x00\x00\x00\x01Bud1\x87\xff\xfe")
-            files = scanned_files()
-            for probe in probes:
-                self.assertNotIn(probe, files)
-            self.assertIn(REPO / "tests" / "test_hygiene.py", files)
-            self.assertIn(REPO / "tests" / "js" / "model.test.js", files)
-            self.assertTrue(any(p.suffix == ".json" for p in files))  # the fixtures are still scanned
-            for path in files:
-                path.read_bytes().decode("utf-8")  # every scanned file is text
-        finally:
-            for probe in probes:
-                if probe.exists():
-                    probe.unlink()
+    def fake_repo(self) -> Path:
+        """A temporary tree shaped like the repository (probes never go into the real tests/ folder)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "tests" / "js").mkdir(parents=True)
+        (root / APP / "vendor").mkdir(parents=True)
+        (root / "tests" / "test_clean.py").write_text("x = 1\n", encoding="utf-8")
+        (root / APP / "ui.js").write_text("var x = 1;\n", encoding="utf-8")
+        return root
+
+    def test_raw_invisible_characters_are_found_in_a_test_file_and_in_the_app(self):
+        for char in ("\u200b", "\u202e", "\ufeff", "\u0085"):
+            with self.subTest(code=hex(ord(char))):
+                root = self.fake_repo()
+                (root / "tests" / "test_planted.py").write_text("x = 'a%sb'\n" % char, encoding="utf-8")
+                (root / APP / "ui.js").write_text("var x = 1;\nvar y = 'a%sb';\n" % char, encoding="utf-8")
+                code = "U+%04X" % ord(char)
+                self.assertEqual(problems(root), ["%s:2 %s" % (APP / "ui.js", code),
+                                                  "%s:1 %s" % (Path("tests") / "test_planted.py", code)])
+
+    def test_dotfiles_known_binaries_caches_and_vendor_are_skipped(self):
+        root = self.fake_repo()
+        binary = b"\x00\x00\x00\x01Bud1\x87\xff\xfe"
+        (root / "tests" / ".DS_Store").write_bytes(binary)
+        (root / "tests" / "js" / ".DS_Store").write_bytes(binary)
+        (root / "tests" / "shot.png").write_bytes(binary)
+        (root / "tests" / "font.WOFF2").write_bytes(binary)
+        (root / "tests" / "__pycache__").mkdir()
+        (root / "tests" / "__pycache__" / "x.cpython-312.pyc").write_bytes(binary)
+        (root / APP / "vendor" / "d3.min.js").write_text("var z = 'a\u200bb';\n", encoding="utf-8")
+        self.assertEqual(problems(root), [])
+        self.assertEqual(scanned_files(root), [root / APP / "ui.js", root / "tests" / "test_clean.py"])
+
+    def test_a_new_kind_of_file_is_scanned_and_an_undecodable_one_fails(self):
+        root = self.fake_repo()
+        (root / "tests" / "cases.yaml").write_text("a: 'x\u2066y'\n", encoding="utf-8")
+        (root / "tests" / "blob.dat").write_bytes(b"\x00\x87\xff\xfe")
+        self.assertEqual(problems(root), ["tests/blob.dat: not UTF-8 text", "tests/cases.yaml:1 U+2066"])
 
     def test_no_raw_invisible_characters_in_tests_and_app_sources(self):
-        files = scanned_files()
-        self.assertGreater(len(files), 20)
-        found = []
-        for path in files:
-            text = path.read_bytes().decode("utf-8")
-            for number, line in enumerate(text.split("\n"), 1):
-                codes = ["U+%04X" % ord(c) for c in line if invisible(c)]
-                if codes:
-                    found.append("%s:%d %s" % (path.relative_to(REPO), number, " ".join(codes)))
-        self.assertEqual(found, [], "write these as escapes")
+        self.assertGreater(len(scanned_files()), 20)
+        self.assertEqual(problems(), [], "write these as escapes; a file that is not text needs a known binary suffix")
 
 
 if __name__ == "__main__":

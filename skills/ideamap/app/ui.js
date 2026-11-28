@@ -883,6 +883,7 @@
     state.byId = next;
     state.loaded = true;
     var focusChanged = takeFocusInfo(result); // tolerates a list without focus/project (standalone, older servers)
+    takeHistoryServer(result);
     dom.slug.text(state.store.slug || "");
     document.title = state.store.slug ? state.store.slug + " · ideamap" : "ideamap";
     editorSync(); // before the redraw, so the map shows the selection the editor settled on
@@ -1473,6 +1474,9 @@
   var KEEP_MINE_AMBIGUOUS = "This idea repeats a heading, so your changes and the file’s changes to the details cannot be " +
     "combined automatically: Keep mine replaces the file’s details with yours; Reload drops yours.";
 
+  var KEEP_MINE_TIP = "Save your changes; keep the file’s changes to the sections you did not edit";
+  var KEEP_MINE_AMBIGUOUS_TIP = "Save your changes; your details replace the file’s details";
+
   function setConflict(current) {
     ed.conflict = current;
     setBanner("merged", null); // an older Keep mine notice is about another version of the file
@@ -1489,7 +1493,7 @@
     if (banners.conflict && banners.conflict.text === text && banners.conflict.version === current) return; // unchanged: not rebuilt
     setBanner("conflict", text, "Reload shows the file and drops your edits.", [
         { id: "conflict-reload", label: "Reload", title: "Drop your edits and show the file as it is now", onClick: conflictReload },
-        { id: "conflict-keep", label: "Keep mine", title: "Save your changes; keep the file’s other changes", onClick: conflictKeep }
+        { id: "conflict-keep", label: "Keep mine", title: ambiguous ? KEEP_MINE_AMBIGUOUS_TIP : KEEP_MINE_TIP, onClick: conflictKeep }
       ]);
     banners.conflict.version = current;
   }
@@ -1793,11 +1797,6 @@
     }
   }
 
-  /** `text` quoted for a CSS attribute selector's string (box keys hold heading text from the file). */
-  function cssString(text) {
-    return window.CSS && typeof window.CSS.escape === "function" ? window.CSS.escape(text) : text.replace(/["\\\n\r\f]/g, "");
-  }
-
   /** A labelled box (label and hint lines as text) appended to the boxes -> its textarea. */
   function buildBox(label, hints, key, extraClass) {
     var id = "box-" + (++bx.seq);
@@ -1868,7 +1867,7 @@
   // again. The memory store (a shared file) has no history(): the list never shows there.
 
   var HISTORY_EMPTY = "No history yet. Claude adds an entry after a substantive result.";
-  var hs = { gen: 0, unsupported: false };
+  var hs = { gen: 0, unsupported: false, routeServer: false };
 
   function buildHistory(parent) {
     edDom.history = parent.appendChild(h("details", { id: "history", class: "history", hidden: "" }));
@@ -1878,6 +1877,20 @@
     edDom.history.addEventListener("toggle", function () {
       if (edDom.history.open && ed.id !== null) loadHistory(ed.id);
     });
+  }
+
+  /**
+   * A list() answer: does it come from a server with the history route (`historyRoute`: it sent `pluginDir`)? When a
+   * poll first says so after an older server's 404 (the user restarted the server), History is offered again, once,
+   * for the idea in the editor: no reload needed, and no retry while the server stays old.
+   */
+  function takeHistoryServer(result) {
+    var routeServer = isObject(result) && result.historyRoute === true;
+    if (routeServer && !hs.routeServer && hs.unsupported) {
+      hs.unsupported = false;
+      if (ed.id !== null && ed.valuesFor === ed.id) loadHistory(ed.id);
+    }
+    hs.routeServer = routeServer;
   }
 
   function historyAvailable() {
