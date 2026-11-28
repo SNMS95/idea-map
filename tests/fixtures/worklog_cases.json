@@ -1,0 +1,117 @@
+[
+  {
+    "name": "a Work log section only",
+    "details": "### Hypothesis\nH.\n\n### Work log\nTried: a.\nNext: b.\n",
+    "body": "Tried: a.\nNext: b."
+  },
+  {
+    "name": "a legacy State of play section only",
+    "details": "### Hypothesis\nH.\n\n### State of play\nTried: x.\n",
+    "body": "Tried: x."
+  },
+  {
+    "name": "both headings: the legacy one comes first and wins",
+    "details": "### State of play\nold heading\n\n### Work log\nnew heading\n",
+    "body": "old heading"
+  },
+  {
+    "name": "both headings: the Work log comes first and wins",
+    "details": "### Work log\nnew heading\n\n### State of play\nold heading\n",
+    "body": "new heading"
+  },
+  {
+    "name": "a blank Work log, then a filled State of play",
+    "details": "### Work log\n  \t\n\n### State of play\nfilled\n",
+    "body": "filled"
+  },
+  {
+    "name": "a blank State of play, then a filled Work log",
+    "details": "### State of play\n\n### Work log\nfilled\n",
+    "body": "filled"
+  },
+  {
+    "name": "two Work log sections: the first non-blank one wins",
+    "details": "### Work log\nfirst\n### Work log\nsecond\n",
+    "body": "first"
+  },
+  {
+    "name": "a heading inside a fenced block is ignored",
+    "details": "```\n### Work log\nfake\n```\n",
+    "body": null
+  },
+  {
+    "name": "a fenced fake, then the real one",
+    "details": "```md\n### Work log\nfake\n```\n### Work log\nreal\n",
+    "body": "real"
+  },
+  {
+    "name": "an unclosed fence hides a later heading",
+    "details": "### Hypothesis\nH.\n```\n### Work log\nhidden\n",
+    "body": null
+  },
+  {
+    "name": "a fence inside the Work log stays in its body",
+    "details": "### Work log\n```\n### Hypothesis\n```\nafter\n",
+    "body": "```\n### Hypothesis\n```\nafter"
+  },
+  {
+    "name": "CRLF line endings",
+    "details": "### Hypothesis\r\nH.\r\n### Work log\r\nTried: a.\r\nNext: b.\r\n",
+    "body": "Tried: a.\nNext: b."
+  },
+  {
+    "name": "a lone CR is a line break too",
+    "details": "### Work log\rTried: a.\rNext: b.",
+    "body": "Tried: a.\nNext: b."
+  },
+  {
+    "name": "upper case and trailing blanks in the heading",
+    "details": "### WORK LOG   \nx\n",
+    "body": "x"
+  },
+  {
+    "name": "mixed case legacy heading with a tab after it",
+    "details": "### state OF Play\t\ny\n",
+    "body": "y"
+  },
+  {
+    "name": "a non-ASCII blank after the heading makes it another heading",
+    "details": "### Work log\u00a0\nx\n",
+    "body": null
+  },
+  {
+    "name": "four hashes is not a section heading",
+    "details": "#### Work log\nx\n",
+    "body": null
+  },
+  {
+    "name": "no space after the hashes is not a heading",
+    "details": "###Work log\nx\n",
+    "body": null
+  },
+  {
+    "name": "a longer heading is another section",
+    "details": "### Work logs\nx\n### State of play now\ny\n",
+    "body": null
+  },
+  {
+    "name": "a placeholder-free body with inner blank lines keeps them; only the ends are trimmed",
+    "details": "### Work log\n\n  Tried: AND-vote.\n\n  Next: shadow mode.  \n\n### Cheapest test\nC.\n",
+    "body": "Tried: AND-vote.\n\n  Next: shadow mode."
+  },
+  {
+    "name": "no Work log at all",
+    "details": "### Hypothesis\nH.\n### For / Against\nF.\n",
+    "body": null
+  },
+  {
+    "name": "empty details",
+    "details": "",
+    "body": null
+  },
+  {
+    "name": "a blank Work log only",
+    "details": "### Work log\n   \n",
+    "body": null
+  }
+]

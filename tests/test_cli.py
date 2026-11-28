@@ -479,14 +479,14 @@ class FocusMarksTests(FocusCase):
         with mock.patch("ideamap_lib.state.read_focus", side_effect=RuntimeError("boom")):
             self.assertEqual(run_main(["outline", self.folder]), (0, plain, ""))
 
-    def test_lint_flags_a_focused_node_without_state_of_play(self):
+    def test_lint_flags_a_focused_node_without_work_log(self):
         calibration = "- calibration: missing Cheapest test\n"
         self.assertEqual(run_main(["lint", self.folder]), (0, calibration, ""))
         self.assertEqual(run_main(["focus", self.folder, "calibration"])[0], 0)
         self.assertEqual(
-            run_main(["lint", self.folder]), (0, calibration + "- calibration: focus has no State of play\n", "")
+            run_main(["lint", self.folder]), (0, calibration + "- calibration: focus has no work log\n", "")
         )
-        self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)  # has a State of play
+        self.assertEqual(run_main(["focus", self.folder, "ensemble"])[0], 0)  # has a (legacy) State of play section: a Work log
         self.assertEqual(run_main(["lint", self.folder]), (0, calibration, ""))
         self.assertEqual(run_main(["focus", self.folder, "calibration"])[0], 0)
         self.assertEqual(run_main(["focus", self.folder, "--clear"])[0], 0)
@@ -503,6 +503,89 @@ class FocusMarksTests(FocusCase):
         self.assertEqual(run_main(["lint", self.folder]), (0, calibration, ""))
         with mock.patch("ideamap_lib.state.read_focus", side_effect=RuntimeError("boom")):
             self.assertEqual(run_main(["lint", self.folder]), (0, calibration, ""))
+
+
+class LogCommandTests(unittest.TestCase):
+    SEP = " \u00b7 "
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.folder = self.root / "bs"
+        self.folder.mkdir()
+        make_basic(self.folder)
+        self.file = self.folder / "history" / "o1.md"
+        patcher = mock.patch("ideamap_lib.history.git_commit", return_value='abc1234 "subject"')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_log_appends_one_line_and_prints_it(self):
+        code, out, err = run_main(["log", self.folder, "o1", "tried", "the  AND", "vote"])
+        self.assertEqual((code, err), (0, ""))
+        line = self.file.read_text(encoding="utf-8")
+        self.assertEqual(line.count("\n"), 1)
+        self.assertRegex(line, r"\A- [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} \u00b7 abc1234 \"subject\" \u00b7 "
+                               r"tried the  AND vote\n\Z")
+        self.assertEqual(out, "logged o1: " + line)
+        self.assertEqual(run_main(["log", self.folder, "o1", "again"])[0], 0)
+        self.assertEqual(self.file.read_text(encoding="utf-8").count("\n"), 2)
+
+    def test_log_escapes_what_is_not_printable_and_keeps_one_line(self):
+        code, out, err = run_main(["log", self.folder, "o1", "a\nb\x1b[2J\u202ec" + self.SEP + "d"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.count("\n"), 1)
+        self.assertTrue(out.endswith(" \u00b7 a\\nb\\x1b[2J\\u202ec - d\n"), out)
+
+    def test_unknown_or_invalid_ids_exit_2_without_writing(self):
+        for bad in ("nope", "../x", "x/../o1", "O1", "a" * 65, "", "o1.md", "o1\n"):
+            with self.subTest(id=bad):
+                code, out, err = run_main(["log", self.folder, bad, "words"])
+                self.assertEqual((code, out), (2, ""))
+                self.assertTrue(err.startswith("error: "), err)
+                self.assertEqual(err.count("\n"), 1)
+        self.assertFalse((self.folder / "history").exists())
+        self.assertFalse((self.root / "x.md").exists())
+        self.assertIn("no such idea: nope", run_main(["log", self.folder, "nope", "w"])[2])
+
+    def test_an_entry_is_required_and_a_blank_one_is_refused(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            ideamap.main(["log", str(self.folder), "o1"])
+        self.assertEqual(ctx.exception.code, 2)
+        code, out, err = run_main(["log", self.folder, "o1", " ", "\t"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("empty", err)
+        self.assertFalse(self.file.exists())
+
+    def test_unsafe_history_and_a_full_file_exit_2_with_the_folder_escaped(self):
+        odd = self.root / "odd\nname\x1b"
+        odd.mkdir()
+        make_basic(odd)
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        symlink_or_skip(elsewhere, odd / "history")
+        code, out, err = run_main(["log", odd, "o1", "x"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn(printable_path(odd / "history"), err)
+        self.assertEqual(err.count("\n"), 1)
+        self.assertNotIn("\x1b", err)
+        self.assertEqual(os.listdir(str(elsewhere)), [])
+        code, out, err = run_main(["log", self.root / "missing\nfolder", "o1", "x"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn(printable_path(self.root / "missing\nfolder"), err)
+        self.assertEqual(err.count("\n"), 1)
+        self.file.parent.mkdir()
+        self.file.write_bytes(b"x" * (200 * 1024 - 5))
+        code, out, err = run_main(["log", self.folder, "o1", "x"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("full", err)
+        self.assertEqual(self.file.stat().st_size, 200 * 1024 - 5)
+
+    def test_log_without_git_records_no_commit(self):
+        with mock.patch("ideamap_lib.history.git_commit", return_value=""):
+            code, out, err = run_main(["log", self.folder, "o1", "x"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(self.SEP + "no commit" + self.SEP + "x\n", out)
 
 
 if __name__ == "__main__":

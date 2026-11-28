@@ -3,7 +3,8 @@
 The server is a localhost service that any web page in the user's browser could try to
 call, so every request passes the Host check (DNS rebinding) and the Origin check (CSRF)
 before it is routed anywhere. Writes additionally need a JSON Content-Type, and every
-check-and-write on the folder runs under ``server.write_lock``.
+check-and-write on the folder runs under ``server.write_lock``. An idea's History is only read here
+(``GET /api/history/<id>``); the ``log`` command is its one writer.
 """
 import errno
 import json
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import urlsplit
 
-from ideamap_lib import safeio, state
+from ideamap_lib import history, safeio, state
 from ideamap_lib.activity import log_event, printable_path
 from ideamap_lib.nodes import (
     BRAINSTORMS_DIR,
@@ -50,8 +51,11 @@ CONTENT_TYPES = {
 NODES_PATH = "/api/nodes"
 NODE_PREFIX = "/api/nodes/"
 FOCUS_PATH = "/api/focus"
+HISTORY_PREFIX = "/api/history/"
 ALLOW = "GET, PUT, POST, DELETE"
 FOCUS_ALLOW = "PUT, DELETE"
+HISTORY_ALLOW = "GET"
+HISTORY_SHOWN = 100  # entries a history response carries (the newest); `total` counts them all
 MAX_BODY = 1024 * 1024
 CREATABLE_KINDS = ("question", "option")
 ENUMS = {"status": STATUSES, "kind": KINDS}
@@ -158,6 +162,11 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method: str, path: str) -> None:
         if path == FOCUS_PATH:
             self._route_focus(method)
+        elif path.startswith(HISTORY_PREFIX):
+            if method != "GET":  # history is written by the `log` command only, never through the app
+                self._method_not_allowed(HISTORY_ALLOW)
+                return
+            self._get_history(path[len(HISTORY_PREFIX):])
         elif method == "GET":
             if path == NODES_PATH:
                 self._get_nodes()
@@ -223,6 +232,17 @@ class Handler(BaseHTTPRequestHandler):
             },
             {"Cache-Control": "no-store"},
         )
+
+    def _get_history(self, node_id: str) -> None:
+        """The newest `HISTORY_SHOWN` History entries of an idea, newest first, and how many there are in all."""
+        if len(node_id) > history.MAX_ID_LEN:
+            raise ApiError(400, "invalid id (use a-z, 0-9 and '-', at most %d characters)" % history.MAX_ID_LEN)
+        self._check_id(node_id)
+        nodes, _ = load_folder(self.server.folder)
+        if node_id not in {n.id for n in nodes}:
+            raise ApiError(404, "no such idea: " + node_id)
+        entries, total = history.read_entries(self.server.folder, node_id, HISTORY_SHOWN)
+        self._send_json(200, {"entries": entries, "total": total}, {"Cache-Control": "no-store"})
 
     def _get_static(self, path: str) -> None:
         if path == "/":

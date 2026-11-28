@@ -2,7 +2,8 @@
 
 An idea file's body is a loose template of ``### `` sections. ``lint_lines`` reports what is missing (and, with
 ``needs_review``, what changed since the user reviewed it), and ``render_card`` rebuilds a branch's context from
-the files: the path from the root, the decisions on it, the idea itself with its State of play, and its children.
+the files: the path from the root, the decisions on it, the idea itself with its Work log (the section was called
+State of play before, and that heading is still read everywhere), the size of its History, and its children.
 
 The text in an idea file can come from anyone (a cloned repository, a shared file), and the card is printed
 in front of Claude, so every piece of it is untrusted data: control, format and line-separator characters are
@@ -17,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from ideamap_lib import history
 from ideamap_lib.activity import printable_path
 from ideamap_lib.nodes import Node, NoRootError, build_tree, normalize_newlines
 
@@ -25,7 +27,8 @@ REQUIRED = {
     "question": ("Decision needed", "Criteria"),
     "topic": ("Problem",),
 }  # type: Dict[str, Tuple[str, ...]]
-STATE_OF_PLAY = "State of play"  # a template section, but never required
+WORK_LOG = "Work log"  # a template section, but never required
+LEGACY_WORK_LOG = "State of play"  # its old name: a section under either heading is the Work log
 CONFIDENCES = ("low", "medium", "high")  # the values of the optional `confidence` field the card shows
 REVIEW_TOLERANCE = 5.0  # seconds: a save writes `reviewed` (whole seconds) just before the file's mtime
 _STAMP_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\Z")
@@ -34,7 +37,7 @@ STAMP_YEARS = (1970, 9998)  # the years a `reviewed` or `created` stamp may have
 
 DEFAULT_BUDGET = 6000  # characters in a whole card, frame lines included
 DETAILS_LIMIT = 1500
-STATE_LIMIT = 1500
+WORK_LOG_LIMIT = 1500
 MAX_CHILDREN = 20
 MAX_PATH_NODES = 8  # a longer path shows its first PATH_HEAD and last PATH_TAIL nodes
 PATH_HEAD = 2
@@ -59,7 +62,7 @@ _DROPPED = frozenset(("Cc", "Cf", "Zl", "Zp"))  # control, format, line and para
 _FRAME_START = re.compile(r"^([^\S\n]*)----- ", re.M)
 
 # What a card sheds when it is over budget, least important first: (children listed, details limit,
-# shortened path, decisions shown). The State of play is the last thing to go: only the final cut touches it.
+# shortened path, decisions shown). The Work log is the last thing to go: only the final cut touches it.
 _SHRINK_STEPS = [
     (MAX_CHILDREN, DETAILS_LIMIT, False, True),
     (5, DETAILS_LIMIT, False, True),
@@ -121,14 +124,19 @@ def missing_sections(node: Node) -> List[str]:
     return [heading for heading in REQUIRED.get(node.kind, ()) if _heading_key(heading) not in filled]
 
 
-def _split_state_of_play(details: str) -> Tuple[str, str]:
-    """``(body of the first non-blank State of play section, details without that section)``.
+_WORK_LOG_KEYS = frozenset((_heading_key(WORK_LOG), _heading_key(LEGACY_WORK_LOG)))
 
+
+def split_work_log(details: str) -> Tuple[str, str]:
+    """``(body of the first non-blank Work log section, details without that section)``.
+
+    A Work log section is one headed ``### Work log`` or, the old name, ``### State of play`` (compared as
+    `_heading_key` does); whichever non-blank one comes first is the Work log, the other stays in the details.
     Without such a section the body is empty and the details come back as they were.
     """
     blocks = _scan(details)
     for index, (heading, _, body) in enumerate(blocks):
-        if heading is None or _heading_key(heading) != _heading_key(STATE_OF_PLAY):
+        if heading is None or _heading_key(heading) not in _WORK_LOG_KEYS:
             continue
         text = "\n".join(body).strip(_ASCII_BLANKS)
         if not text:
@@ -212,6 +220,18 @@ def _path_view(path: List[str], short: bool) -> List[Optional[str]]:
     return list(path[:head]) + [None] + list(path[-tail:])
 
 
+def _history_line(folder: Path, node_id: str) -> str:
+    """``History: <n> entries, latest <YYYY-MM-DD HH:MM>`` for the card, or ``""`` when there are none.
+
+    Only a count and a time that matched the entry format: never anything of the entries' own text.
+    """
+    logged = history.summary(folder, node_id)
+    if logged is None:
+        return ""
+    count, latest = logged
+    return "History: %d %s, latest %s" % (count, "entry" if count == 1 else "entries", latest)
+
+
 def _longest_prefix(text: str, room: int, cost: Callable[[str], int]) -> str:
     """The longest prefix of `text` that costs at most `room` (a longer prefix never costs less)."""
     low, high = 0, len(text) if room > 0 else 0
@@ -234,11 +254,13 @@ def render_card(
     """The branch card of idea `node_id`: its context, rebuilt from the files, as one block of text.
 
     Layout: the problem (root), the path from the root, the decisions made on that path, the idea (with its
-    confidence when that is low, medium or high), its details and State of play, its children, and where its file is; between two frame lines with a random
-    nonce. Free text (the details and the State of play) is indented, so that only the frame lines and the
-    fixed labels start at column 0. The whole card costs at most `budget`, closing frame included: `cost` is
-    the size of a text as it will be printed (default `len`; a caller whose terminal cannot show every
-    character passes the size of the escaped text, and must make it add up over the characters of a text).
+    confidence when that is low, medium or high), its details and Work log, one line with the number of History
+    entries and the time of the latest (never their text; no line without entries), its children, and where its file
+    is; between two frame lines with a random nonce. Free text (the details and the Work log) is indented, so that
+    only the frame lines and the fixed labels start at column 0. The whole card costs at most `budget`, closing
+    frame included: `cost` is the size of a text as it will be printed (default `len`; a caller whose terminal
+    cannot show every character passes the size of the escaped text, and must make it add up over the characters
+    of a text).
     Over budget, the card sheds children, then details, then the middle of the path, then decisions; if
     that is still not enough it is cut (never inside a label) and ends with a ``…(truncated; read <file>)``
     line. Raises `CardError` for an unknown id, a folder without a root, or a budget too small for the frame.
@@ -287,8 +309,9 @@ def render_card(
         if groups:
             decisions.append("  " + safe_line("%s: %s" % (question_id, "; ".join(groups)), DECISION_LINE_LIMIT))
 
-    state_text, details_rest = _split_state_of_play(node.details)
-    state = _indent(safe_block(state_text, STATE_LIMIT))
+    work_log_text, details_rest = split_work_log(node.details)
+    work_log = _indent(safe_block(work_log_text, WORK_LOG_LIMIT))
+    history_line = _history_line(folder, node_id)
     details_by_limit = {}  # type: Dict[int, str]
     kids = tree.children[node_id]
     header = "ideamap branch card: %s / %s" % (_shown_path(Path(folder)), safe_line(node_id, ID_LIMIT))
@@ -311,9 +334,11 @@ def render_card(
                 details_by_limit[details_limit] = _indent(safe_block(details_rest, details_limit))
             if details_by_limit[details_limit]:
                 lines.append(details_by_limit[details_limit])
-        if state:
-            lines.append("State of play:")
-            lines.append(state)
+        if work_log:
+            lines.append("Work log:")
+            lines.append(work_log)
+        if history_line:
+            lines.append(history_line)
         if kids:
             lines.append("Children (%d):" % len(kids))
             lines.extend("  " + describe(by_id[c], LINE_LIMIT) for c in kids[:children_shown])
@@ -392,9 +417,9 @@ def lint_lines(nodes: List[Node], focus_id: Optional[str] = None) -> List[str]:
     """What is incomplete in the brainstorm, one ``- <id>: <what>`` line each (nothing when all is well).
 
     Missing template sections, questions that have options but no chosen one, for the focused idea only a
-    missing State of play, and ideas changed since the user reviewed them (`needs_review`, with the file
-    times the loader read). Within each kind of line the order is by id. Raises `NoRootError` when there
-    is no root.
+    missing Work log (`split_work_log`: either heading), and ideas changed since the user reviewed them
+    (`needs_review`, with the file times the loader read). Within each kind of line the order is by id. Raises
+    `NoRootError` when there is no root.
     """
     by_id = {n.id: n for n in nodes}
     tree = build_tree(nodes)
@@ -408,8 +433,8 @@ def lint_lines(nodes: List[Node], focus_id: Optional[str] = None) -> List[str]:
         kids = tree.children[node_id]
         if by_id[node_id].kind == "question" and kids and not any(by_id[k].status == "chosen" for k in kids):
             lines.append("- %s: decision pending (no chosen option)" % safe_line(node_id, ID_LIMIT))
-    if focus_id is not None and focus_id in by_id and not _split_state_of_play(by_id[focus_id].details)[0]:
-        lines.append("- %s: focus has no State of play" % safe_line(focus_id, ID_LIMIT))
+    if focus_id is not None and focus_id in by_id and not split_work_log(by_id[focus_id].details)[0]:
+        lines.append("- %s: focus has no work log" % safe_line(focus_id, ID_LIMIT))
     root = by_id[tree.root]
     for node_id in ids:
         if needs_review(by_id[node_id], root):

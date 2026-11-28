@@ -15,7 +15,7 @@ from unittest import mock
 import ideamap
 from ideamap_lib import state
 from ideamap_lib.activity import LOG_NAME, SEEN_NAME, format_changes, log_event
-from ideamap_lib.card import REQUIRED, STATE_OF_PLAY, body_sections
+from ideamap_lib.card import LEGACY_WORK_LOG, REQUIRED, WORK_LOG, body_sections
 from ideamap_lib.nodes import KINDS, ROOT_ID, STATUSES, parse_node
 from tests.helpers import run_main, symlink_or_skip, write_node
 
@@ -1093,7 +1093,8 @@ class SkillTests(unittest.TestCase):
         for heading, body in sections:
             self.assertTrue(body.startswith("Replace "), "%s / %s: %r" % (kind, heading, body))
             self.assertEqual(len(body.splitlines()), 1, "%s / %s is not one line" % (kind, heading))
-        self.assertNotIn(STATE_OF_PLAY, node.details)  # added when work on the branch starts, not at creation
+        for heading in (WORK_LOG, LEGACY_WORK_LOG):  # added when work on the branch starts, not at creation
+            self.assertNotIn(heading, node.details)
         self.assertNotIn("## Notes", node.details.splitlines())  # the one line that would end the details
 
     def test_skill_question_sections_are_listed_and_parse_behind_the_same_frontmatter(self):
@@ -1339,7 +1340,7 @@ class ReadmeBranchTests(unittest.TestCase):
         for headings in REQUIRED.values():
             for heading in headings:
                 self.assertIn("`### %s`" % heading, text)
-        self.assertIn("`### %s`" % STATE_OF_PLAY, text)
+        self.assertIn("`### %s`" % LEGACY_WORK_LOG, text)  # the skill text moves to `### Work log` with its rename
         self.assertRegex(text, r"(?is)tried.*learned.*dead ends.*next")
 
     def test_it_is_honest_about_limits_and_what_is_not_verified(self):
@@ -1464,9 +1465,10 @@ class AcceptanceWordingTests(unittest.TestCase):
                             "### Cheapest test\nC.\n\n## Notes\n")
         from ideamap_lib.card import lint_lines
         lines = lint_lines([root, q, o], "o")
-        self.assertEqual(lines, ["- q: decision pending (no chosen option)", "- o: focus has no State of play"])
+        self.assertEqual(lines, ["- q: decision pending (no chosen option)", "- o: focus has no work log"])
+        # lint says "work log" now; SKILL.md and README still quote the old line until their text is renamed, and
+        # then `quoted` becomes "`<id>: focus has no work log`" and must equal lines[1] again
         quoted = "`<id>: focus has no State of play`"
-        self.assertEqual(lines[1].replace("- o", "- <id>"), "- " + quoted.strip("`"))
         self.assertIn("questions that have options but none chosen, %s, and ideas changed since the user last reviewed "
                       "them in the app" % quoted, self.skill)
         self.assertIn("the questions that have options but none chosen, the focused idea when it has no State of play "

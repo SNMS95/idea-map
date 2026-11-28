@@ -376,6 +376,78 @@ class NodesFocusAndProjectTests(unittest.TestCase):
         self.assertEqual((body["focus"], len(body["nodes"])), (None, 4))
 
 
+class HistoryRouteTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.folder = self.root / "bs"
+        self.folder.mkdir()
+        make_basic(self.folder)
+        cm = serving(self.folder)
+        self.base = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+
+    def test_history_of_an_idea_newest_first_with_the_total(self):
+        from datetime import datetime
+
+        from ideamap_lib import history
+
+        self.assertEqual(req(self.base, "GET", "/api/history/o1"), (200, {"entries": [], "total": 0}))
+        for minute in range(105):
+            history.append_entry(self.folder, "o1", "step %d" % minute, now=datetime(2026, 1, 1, 10 + minute // 60,
+                                 minute % 60), commit="" if minute % 2 else 'abc1234 "s"')
+        status, headers, raw = req_raw(self.base, "GET", "/api/history/o1")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        body = json.loads(raw.decode("utf-8"))
+        self.assertEqual(set(body), {"entries", "total"})
+        self.assertEqual(body["total"], 105)
+        self.assertEqual(len(body["entries"]), 100)
+        self.assertEqual(body["entries"][0], {"time": "2026-01-01 11:44", "commit": 'abc1234 "s"', "text": "step 104"})
+        self.assertEqual(body["entries"][1], {"time": "2026-01-01 11:43", "commit": "", "text": "step 103"})
+        self.assertEqual(body["entries"][-1]["text"], "step 5")
+        self.assertEqual(req(self.base, "GET", "/api/history/o1?x=1")[0], 200)
+
+    def test_unknown_idea_is_404_and_invalid_ids_are_400(self):
+        status, body = req(self.base, "GET", "/api/history/nope")
+        self.assertEqual(status, 404)
+        self.assertIn("error", body)
+        (self.folder / "history").mkdir()
+        (self.folder / "history" / "ghost.md").write_text("- 2026-01-01 10:00 \u00b7 c \u00b7 t\n", encoding="utf-8")
+        self.assertEqual(req(self.base, "GET", "/api/history/ghost")[0], 404)  # a history file is not an idea
+        for bad in ("", "../o1", "..%2fo1", "O1", "o1.md", "a%20b", "x/y", "a" * 65, "%2e%2e", "o1/"):
+            with self.subTest(id=bad):
+                status, body = req(self.base, "GET", "/api/history/" + bad)
+                self.assertEqual(status, 400, bad)
+                self.assertIn("error", body)
+        self.assertEqual(req(self.base, "GET", "/api/history/" + "a" * 64)[0], 404)
+
+    def test_the_route_is_read_only_and_guarded(self):
+        port = self.base.rsplit(":", 1)[1]
+        for method in ("POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"):
+            status, headers, _ = req_raw(self.base, method, "/api/history/o1")
+            self.assertEqual(status, 405, method)
+            self.assertEqual(headers["Allow"], "GET", method)
+        for host in ("evil.example", "127.0.0.1", "evil.example:" + port):
+            self.assertEqual(req(self.base, "GET", "/api/history/o1", headers={"Host": host})[0], 403, host)
+        for origin in ("http://evil.example", "null", "https://127.0.0.1:" + port):
+            self.assertEqual(req(self.base, "GET", "/api/history/o1", headers={"Origin": origin})[0], 403, origin)
+            self.assertEqual(req(self.base, "POST", "/api/history/o1", body={}, headers={"Origin": origin})[0], 403)
+        self.assertEqual(get_without_host(self.base, "/api/history/o1"), 403)
+        self.assertEqual(req(self.base, "GET", "/api/history/o1", headers={"Origin": "http://localhost:" + port})[0],
+                         200)
+        self.assertFalse((self.folder / "history").exists())  # reading never creates anything
+
+    def test_a_symlinked_or_odd_history_is_an_empty_history(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "o1.md").write_text("- 2026-01-01 10:00 \u00b7 c \u00b7 planted\n", encoding="utf-8")
+        symlink_or_skip(elsewhere, self.folder / "history")
+        self.assertEqual(req(self.base, "GET", "/api/history/o1"), (200, {"entries": [], "total": 0}))
+
+
 class ProjectDirTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

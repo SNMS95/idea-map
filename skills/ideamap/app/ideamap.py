@@ -133,6 +133,27 @@ def cmd_lint(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_log(args: argparse.Namespace) -> int:
+    """Append a dated entry to an idea's History (``<folder>/history/<id>.md``) and print the line written.
+
+    The entry is the words joined by spaces, made one printable line of at most `history.MAX_ENTRY` characters; the
+    line carries the time and the git commit (`history.git_commit`). This command is the only writer of history files.
+    The id is checked (a slug, and an idea of the folder) before anything is written, so it is safe to print back.
+    """
+    from ideamap_lib import history  # imported here so `changes`, which runs on every prompt, starts fast
+
+    check_idea_id(args.id)
+    folder, nodes = load_brainstorm(args.folder)
+    if not any(node.id == args.id for node in nodes):
+        raise CliError("no such idea: %s" % args.id)
+    try:
+        line = history.append_entry(folder, args.id, " ".join(args.entry))
+    except history.HistoryError as e:
+        raise CliError(e) from None
+    print(shown_on(sys.stdout, "logged %s: %s" % (args.id, line)))
+    return 0
+
+
 def cmd_focus(args: argparse.Namespace) -> int:
     """Show, set or clear this user's focus in a brainstorm (see `ideamap_lib.state`: it is kept outside the project).
 
@@ -536,6 +557,12 @@ def build_parser() -> argparse.ArgumentParser:
     lint = sub.add_parser("lint", help="list ideas with missing template sections and undecided questions")
     lint.add_argument("folder", help="brainstorm folder")
     lint.set_defaults(func=cmd_lint)
+
+    log = sub.add_parser("log", help="add a dated entry (with the git commit) to an idea's history")
+    log.add_argument("folder", help="brainstorm folder")
+    log.add_argument("id", help="idea id (the file name without .md)")
+    log.add_argument("entry", nargs="+", help="what was done and found (one short sentence)")
+    log.set_defaults(func=cmd_log)
 
     focus = sub.add_parser("focus", help="show, set or clear the idea you are working on (kept outside the project)")
     focus.add_argument("folder", help="brainstorm folder")
