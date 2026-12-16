@@ -132,3 +132,7 @@ node --test tests/js/*.test.js
 ```
 
 The app is in `skills/ideamap/app/`: a Python server (`ideamap_lib/`) and plain JavaScript with a vendored D3. `SKILL.md` and `page-guide.md` tell Claude what to do. The design notes are in `docs/superpowers/specs/`.
+
+## License
+
+[MIT](LICENSE). The bundled D3 has its own [license](skills/ideamap/app/vendor/LICENSE-d3.txt).

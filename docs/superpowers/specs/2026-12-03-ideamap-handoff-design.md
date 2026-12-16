@@ -1,6 +1,6 @@
 # ideamap — a Work log the next session can trust
 
-Status: draft for the user's approval, 2026-12-03. A small change on `main` (653394b plus the Safari zoom fix).
+Status: draft for the user's approval, 2026-12-03. A small change on `main` (v3 plus the Safari zoom fix).
 
 ## Why
 The user starts fresh sessions on a branch from the map ("Copy start command"). The next session knows only what the idea's

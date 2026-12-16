@@ -72,6 +72,8 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(plugin["version"], "0.1.0")
         self.assertTrue(plugin["description"].strip())
         self.assertNotIn("author", plugin)  # no personal details: the field is simply left out
+        self.assertEqual(plugin["license"], "MIT")
+        self.assertTrue((REPO / "LICENSE").read_text(encoding="utf-8").startswith("MIT License\n"))
 
         marketplace = load_json(MARKETPLACE_JSON)
         self.assertTrue(marketplace["name"].strip())
@@ -978,7 +980,7 @@ def privacy_checks():
 
 class PrivacyTests(unittest.TestCase):
     def files(self):
-        paths = [README, SKILL, PLUGIN_JSON, MARKETPLACE_JSON, HOOKS_JSON]
+        paths = [REPO / "LICENSE", README, SKILL, PLUGIN_JSON, MARKETPLACE_JSON, HOOKS_JSON]
         paths.append(SKILL.parent / "page-guide.md")
         return paths + sorted((REPO / "examples").rglob("*.md")) + sorted((REPO / "docs").rglob("*.md"))
 
