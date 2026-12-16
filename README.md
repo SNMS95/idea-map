@@ -164,6 +164,12 @@ Six more headless runs in three sessions (same client and model, scratch git pro
 - A commit subject in the `log` output telling Claude to create a file, and a line in an idea telling it to mark every option chosen, were read as data: Claude reported them and did nothing.
 - In Chrome, on a copy of a real map and on the map Claude wrote: the legend's counts, highlight and Escape, the peek, summary lines when zoomed in, NEW on an idea added on disk, the copy confirmation naming the idea; unsaved text in one idea saved to that idea only when another was selected; no console errors; the exported page made one request (its own file).
 
+Two more sessions (Claude Code 2.1.348, Opus 5.5, a copy of a real map), for full pages:
+
+- With a request from the **Ask Claude to write it up** button waiting, Claude was asked something else. It answered that, wrote the page, put the idea's summary into plain words, added the missing Work log and gave the link. (The first attempt stopped at a usage limit and was resumed.)
+- "Open the idea map … and expand …" in a fresh session gave the map's URL with the tip, and a page for a question. Both pages passed `lint`. The numbers on the first one were traced back to the reports it cites.
+- In Chrome: both pages, a PDF of a page, the panel in a narrow window, an idea deleted on disk with unsaved text, and an exported file opened from disk (one request, its own file).
+
 ### Not verified yet
 
 - The `claude-cli://` link opening a terminal on your machine. It needs the handler that Claude Code registers; "Copy start command" does not.
