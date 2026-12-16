@@ -54,6 +54,7 @@ NODES_PATH = "/api/nodes"
 NODE_PREFIX = "/api/nodes/"
 FOCUS_PATH = "/api/focus"
 EXPAND_PATH = "/api/expand"
+EXPORT_PATH = "/api/export"
 PAGE_PREFIX = "/page/"
 ALLOW = "GET, PUT, POST, DELETE"
 FOCUS_ALLOW = "PUT, DELETE"
@@ -203,6 +204,8 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "GET":
             if path == NODES_PATH:
                 self._get_nodes()
+            elif path == EXPORT_PATH:
+                self._get_export()
             else:
                 self._get_static(path)
         elif method == "POST" and path == NODES_PATH:
@@ -282,6 +285,20 @@ class Handler(BaseHTTPRequestHandler):
         data = "".join(pages.page_parts(self.server.folder, node, nodes)).encode("utf-8", "replace")
         self._send(200, data, CONTENT_TYPES["html"], {
             "Content-Security-Policy": PAGE_POLICY,  # with the one of `end_headers`: a browser applies both
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        })
+
+    def _get_export(self) -> None:
+        """The map as one HTML file to share, as ``ideamap.py export`` writes it, sent as a download."""
+        from ideamap_lib import share  # imported here, when a file is asked for
+
+        try:
+            slug, page = share.export_page(self.server.folder)
+        except share.ShareError as e:
+            raise ApiError(500, str(e)) from None
+        self._send(200, page.encode("utf-8"), CONTENT_TYPES["html"], {
+            "Content-Disposition": 'attachment; filename="%s.html"' % slug,  # a slug: a-z, 0-9 and "-"
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "no-store",
         })

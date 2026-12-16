@@ -212,7 +212,8 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #app > header #btn-save { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 #app > header #btn-save:hover { filter: brightness(1.08); }
 #app > header #btn-save:disabled { opacity: 0.5; cursor: default; filter: none; }
-#app > header #btn-save[aria-busy="true"] { cursor: progress; }
+#app > header #btn-save[aria-busy="true"], #btn-export[aria-busy="true"] { cursor: progress; }
+#app > header #btn-export[hidden] { display: none; }
 #app > main { display: grid; grid-template-columns: 1fr auto; min-height: 0; }
 .map-wrap { position: relative; min-width: 0; min-height: 0; }
 #editor { width: 380px; border-left: 1px solid var(--border); background: var(--surface); overflow: auto; }

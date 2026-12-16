@@ -7,7 +7,8 @@ dated History, so those never go stale. An idea without a write-up has a page to
 The folder can come from somebody else's repository, so the body is never passed on as it is. `clean_body` keeps a
 fixed list of tags and attributes, drops whatever can run, load or cover something, and closes what was left open, so
 a page cannot swallow the work log below it. The server also sends a policy that blocks scripts and every request
-(`server.PAGE_POLICY`) and an exported map shows pages in a sandboxed frame: those hold even where this does not.
+(`server.PAGE_POLICY`), and every page carries one in its head, above the write-up: those hold even where this does
+not.
 What `page_problems` prints goes to Claude, so it names only tags and attributes from fixed lists, never file text.
 """
 import html
@@ -75,6 +76,11 @@ def _parse_stamp(written: str) -> Optional[datetime]:
         return datetime.strptime(written, STAMP_FORMAT)
     except ValueError:
         return None
+
+
+def is_stamp(written: str) -> bool:
+    """Whether `written` can stand in the first line of a page."""
+    return bool(written) and _split_stamp("<!-- written %s -->" % written)[0] == written
 
 
 def read_page(folder, node_id: str) -> Optional[Tuple[str, str]]:
@@ -190,13 +196,12 @@ _UNQUOTED_RE = re.compile(r"[^ \t\n\f\r>]*")
 _BARE_AMP_RE = re.compile(r"&(?!(?:[a-zA-Z][a-zA-Z0-9]{1,31}|#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});)")
 
 
-def clean_body(text: str, links: bool = True) -> Tuple[str, List[str]]:
+def clean_body(text: str) -> Tuple[str, List[str]]:
     """`text` as balanced HTML that runs and loads nothing, and what was wrong with it (each problem once).
 
     Allowed tags and attributes come back as they were written, everything else is dropped: of a tag that is not
     allowed the text inside stays, except where that text is code (`_RAW`). A drawing holds only SVG and an equation
-    only MathML, since a browser ends either at the first other tag. Comments go without a word. With `links` false,
-    links to other pages and to places in this one are taken out too (a shared file has nothing to open them with).
+    only MathML, since a browser ends either at the first other tag. Comments go without a word.
     """
     text = text.replace("\x00", "")
     out = []  # type: List[str]
@@ -240,7 +245,7 @@ def clean_body(text: str, links: bool = True) -> Tuple[str, List[str]]:
                     at = _after_raw(text, name, at)
                 continue
             space = name if name in ("svg", "math") else inside
-            kept = _clean_attrs(name, space, attrs, links, problems)
+            kept = _clean_attrs(name, space, attrs, problems)
             closed = self_closing and space != "html"  # in HTML the slash means nothing: the tag is open
             slash = "/" if closed or (self_closing and name in _VOID) else ""
             out.append("<%s%s%s>" % (written, kept, slash))
@@ -335,7 +340,7 @@ def _after_raw(text: str, name: str, at: int) -> int:
     return len(text) if end < 0 else end + 1
 
 
-def _clean_attrs(name: str, space: str, attrs: List[Tuple[str, str]], links: bool, problems: Dict[str, None]) -> str:
+def _clean_attrs(name: str, space: str, attrs: List[Tuple[str, str]], problems: Dict[str, None]) -> str:
     """The attributes of a tag that may stay, as they go into it; the others are added to `problems`."""
     allowed = {"html": _HTML_ATTRS.get(name, ()), "svg": _SVG_ATTRS, "math": _MATH_ATTRS}[space]
     out, seen = [], set()
@@ -348,8 +353,6 @@ def _clean_attrs(name: str, space: str, attrs: List[Tuple[str, str]], links: boo
         plain = html.unescape(value)  # what a browser sees; every reference left in it is a short one
         if attr == "href" and name == "a":
             ok = bool(_LINK_RE.match(plain) or _FRAGMENT_RE.match(plain) or _PAGE_LINK_RE.match(plain))
-            if ok and not links and plain[0] in "#/":
-                continue
         elif attr == "href" and name == "use":
             ok = bool(_FRAGMENT_RE.match(plain))
         elif attr == "src":
@@ -469,7 +472,7 @@ def page_parts(folder, node: Node, nodes: List[Node], links: bool = True) -> Tup
     """The page of `node` in three parts that make one document when joined: ``(top, write-up, bottom)``.
 
     The middle part is the cleaned write-up, or ``""`` without one; the top then goes on with the summary and the
-    idea's own sections. `links` is for `clean_body`, and for the links to the ideas above this one.
+    idea's own sections. Without `links` the ideas above this one are named, not linked (a shared file).
     """
     from ideamap_lib import history  # imported here: it brings in subprocess
 
@@ -479,10 +482,10 @@ def page_parts(folder, node: Node, nodes: List[Node], links: bool = True) -> Tup
     try:
         page = read_page(folder, node.id)
         if page is not None:
-            written, body = page[0], clean_body(page[1], links)[0]
+            written, body = page[0], clean_body(page[1])[0]
     except PageError as e:
         page, problem = None, str(e)
-    top = [_head(node.title, links), "<main>\n<header>\n", _path_line(node, nodes, links),
+    top = [_head(node.title), "<main>\n<header>\n", _path_line(node, nodes, links),
            "<h1>%s</h1>\n" % html.escape(node.title or node.id),
            '<p class="meta">%s</p>\n</header>\n' % html.escape(_meta_line(node, written, entries))]
     if page is None:
@@ -497,14 +500,30 @@ def page_parts(folder, node: Node, nodes: List[Node], links: bool = True) -> Tup
     return "".join(top), body, "\n%s</main>\n</body>\n</html>\n" % _work_log(work_log, entries, total)
 
 
-def _head(title: str, links: bool) -> str:
-    # in a shared file the page is in a frame: a link to a site has to open outside it
-    target = "" if links else '<base target="_blank">\n'
+def shared_page(folder, node: Node, nodes: List[Node]) -> Optional[Dict[str, str]]:
+    """The page of `node` as an exported map carries it, or None without a write-up (`PageError` as `read_page`).
+
+    ``written`` and ``body`` are what `import` puts back into a file; ``top`` + ``body`` + ``bottom`` is the document
+    the shared map opens.
+    """
+    page = read_page(folder, node.id)
+    if page is None:
+        return None
+    top, body, bottom = page_parts(folder, node, nodes, links=False)
+    return {"written": page[0], "top": top, "body": body, "bottom": bottom}
+
+
+def page_file_text(written: str, body: str) -> str:
+    """The text of ``pages/<id>.html`` for an imported write-up, cleaned: the exported file is somebody else's."""
+    return ("<!-- written %s -->\n" % written if written else "") + clean_body(body)[0]
+
+
+def _head(title: str) -> str:
     return ('<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
             '<meta http-equiv="Content-Security-Policy" content="%s">\n'
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-            '<meta name="referrer" content="no-referrer">\n%s<title>%s</title>\n<style>%s</style>\n</head>\n<body>\n%s\n'
-            % (_META_POLICY, target, html.escape(title), _STYLE, _ARROW))
+            '<meta name="referrer" content="no-referrer">\n<title>%s</title>\n<style>%s</style>\n</head>\n<body>\n%s\n'
+            % (_META_POLICY, html.escape(title), _STYLE, _ARROW))
 
 
 def _path_line(node: Node, nodes: List[Node], links: bool) -> str:

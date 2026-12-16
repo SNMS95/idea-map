@@ -130,8 +130,6 @@ class CleanBodyTests(unittest.TestCase):
                      '<a href="/page/o2">x</a>', '<img src="data:image/png;base64,AAAA" alt="x">',
                      '<svg><use href="#a"/><path d="M0 0" marker-end="url(#arrow)" style="fill:url(#g)"/></svg>'):
             self.assertEqual(pages.clean_body(text), (text, []))
-        # a shared file has no other page to go to: the link text stays
-        self.assertEqual(pages.clean_body('<a href="/page/o2">x</a> <a href="#s">y</a>', links=False), ("<a>x</a> <a>y</a>", []))
 
     def test_whatever_is_open_is_closed_and_stray_ends_are_dropped(self):
         cases = [

@@ -12,7 +12,7 @@
  *   remove(id)           -> string[] (the deleted ids: the node and its descendants)
  *   isDirty()            -> whether there are changes not saved anywhere yet (sync; always false
  *                        for the server store, which writes every change to disk)
- * The server store also has (the memory store has none of them: their absence hides the focus controls):
+ * The server store also has (the memory store lacks them, except for pages: their absence hides the controls):
  *   list()               -> also {focus: id|null, project: path|null, pluginDir: path|null, pages: {id: time}|null}
  *                        (null from an older server; pluginDir is the plugin this app belongs to, for
  *                        `claude --plugin-dir`; pages has the ideas with a write-up and when each was written,
@@ -21,6 +21,9 @@
  *   clearFocus()         -> null   DELETE /api/focus
  *   pageUrl(id)          (sync) the address of an idea's full page, for a new tab
  *   expand(id)           -> id     POST /api/expand: ask Claude for a write-up of the idea
+ *   exportFile()         -> Blob   GET /api/export: the map as one HTML file to share
+ * A memory store has the pages the file came with: list() gives the same `pages`, pageUrl(id) a blob: address
+ * (null for an idea without one).
  *
  * Other failures reject with an Error whose `status` is the HTTP status (0 for network errors
  * and timeouts) and whose message is the server's `error` text when it sent one. The memory
@@ -41,9 +44,11 @@
   var NODES_PATH = "/api/nodes";
   var FOCUS_PATH = "/api/focus";
   var EXPAND_PATH = "/api/expand";
+  var EXPORT_PATH = "/api/export";
   var PAGE_PATH = "/page/";
   var FOCUS_ID_RE = /^[a-z0-9-]{1,64}$/;
   var TIMEOUT_MS = 10000; // a hung request must not stall polling forever
+  var EXPORT_TIMEOUT_MS = 60000;
 
   function requestError(status, message, extra) {
     var err = new Error(message);
@@ -52,10 +57,11 @@
     return err;
   }
 
-  /** Send one JSON request; resolve with the parsed body of a 2xx answer, reject otherwise. */
-  async function request(method, url, body) {
+  /** Send one JSON request; resolve with the parsed body of a 2xx answer (`asFile`: with a Blob), reject otherwise. */
+  async function request(method, url, body, asFile) {
     var controller = typeof AbortController === "function" ? new AbortController() : null;
-    var timer = controller ? setTimeout(function () { controller.abort(); }, TIMEOUT_MS) : null;
+    var timer = controller
+      ? setTimeout(function () { controller.abort(); }, asFile ? EXPORT_TIMEOUT_MS : TIMEOUT_MS) : null;
     var init = { method: method, cache: "no-store", headers: {} };
     if (controller) init.signal = controller.signal;
     if (body !== undefined) {
@@ -66,6 +72,7 @@
     var payload;
     try {
       response = await fetch(url, init);
+      if (asFile && response.ok) return await response.blob();
       payload = await response.json().catch(function () { return null; });
     } catch (e) {
       var reason = e && e.name === "AbortError" ? "request timed out" : "server unreachable";
@@ -152,7 +159,9 @@
         var data = await request("POST", prefix + EXPAND_PATH, { id: id });
         if (!data || data.id !== id) throw requestError(0, "unexpected answer from the server");
         return data.id;
-      }
+      },
+
+      exportFile: function () { return request("GET", prefix + EXPORT_PATH, undefined, true); }
     };
     return store;
   }
@@ -238,6 +247,33 @@
   }
 
   /**
+   * The full pages in an exported data block, {id: {written, top, body, bottom}}, for the ideas in `nodes`; {} when
+   * the file has none. Anything else throws an Error saying what, as `ideamap.py import` refuses it.
+   */
+  function normalizePages(raw, nodes) {
+    if (raw === undefined) return {};
+    if (!isPlainObject(raw)) throw new Error("the pages must be an object");
+    var ids = new Set(nodes.map(function (n) { return n.id; }));
+    var pages = {};
+    Object.keys(raw).forEach(function (id) {
+      if (!ids.has(id)) throw new Error("a page for no such idea: " + JSON.stringify(id));
+      if (!isPlainObject(raw[id])) throw new Error(id + ": the page must be an object");
+      var page = {};
+      ["written", "top", "body", "bottom"].forEach(function (part) {
+        if (typeof raw[id][part] !== "string") throw new Error(id + ": the page's " + part + " must be text");
+        page[part] = raw[id][part];
+      });
+      put(pages, id, page);
+    });
+    return pages;
+  }
+
+  /** The document of a shared page. Links to other ideas' pages lead nowhere in a file: they become plain text. */
+  function pageHtml(page) {
+    return page.top + page.body.replace(/(<a\b[^>]*?) href="\/[^"]*"/gi, "$1") + page.bottom;
+  }
+
+  /**
    * `node` with `change` ({fields, details, notes}) applied, as the server's PUT applies it: fields
    * are merged (unknown keys and their order kept), values cleaned to one line, `id` and `parent`
    * left alone, a status/kind only changed to a known value. Throws a 400 Error for a bad change.
@@ -277,10 +313,12 @@
    * The store for a shared file: the nodes embedded in the page, held in memory. Changes are kept
    * until the page saves them (isDirty / markClean); `mtime` is a counter that changes whenever a
    * node does, so the UI sees changes the way it does with the server. Never reports a conflict.
+   * `initialPages` are the full pages the file came with (normalizePages): they cannot be changed here.
    * Extras beyond the store interface: markClean(version?), version(), onChange(cb) -> unsubscribe,
-   * snapshot() (sync copy of the nodes) and replaceAll(nodes).
+   * snapshot() (sync copy of the nodes), pages() (the pages of the ideas there are now) and replaceAll(nodes).
    */
-  function createMemoryStore(initialNodes, slug) {
+  function createMemoryStore(initialNodes, slug, initialPages) {
+    var pageUrls = new Map();       // id -> blob: address, made when first asked for
     var nodes = [];                 // in order; each node is private to the store
     var tick = 0;                   // the last mtime handed out
     var changes = 0;                // mutations so far (version())
@@ -303,6 +341,14 @@
       return -1;
     }
 
+    function currentPages() {
+      var pages = {};
+      nodes.forEach(function (n) {
+        if (initialPages && hasOwn.call(initialPages, n.id)) put(pages, n.id, initialPages[n.id]);
+      });
+      return pages;
+    }
+
     function changed() {
       changes++;
       listeners.slice().forEach(function (cb) {
@@ -319,7 +365,20 @@
       slug: slug,
 
       list: async function () {
-        return { nodes: nodes.map(copyNode), warnings: [] };
+        var pages = currentPages();
+        Object.keys(pages).forEach(function (id) { put(pages, id, pages[id].written); });
+        return { nodes: nodes.map(copyNode), warnings: [], pages: pages };
+      },
+
+      pages: currentPages,
+
+      pageUrl: function (id) {
+        if (indexOf(id) < 0 || !initialPages || !hasOwn.call(initialPages, id)) return null;
+        if (!pageUrls.has(id)) {
+          var blob = new Blob([pageHtml(initialPages[id])], { type: "text/html;charset=utf-8" });
+          pageUrls.set(id, URL.createObjectURL(blob));
+        }
+        return pageUrls.get(id);
       },
 
       update: async function (id, change) { // the mtime argument is ignored: nothing else writes here
@@ -626,18 +685,18 @@
 
   /**
    * The page to save (browser only): a copy of `doc` with #app emptied, anything the app marked
-   * data-transient removed and the data block holding `nodes`. The block is found through the DOM,
+   * data-transient removed and the data block holding `nodes` and `pages`. The block is found through the DOM,
    * never by searching the page text (the scripts mention its tag in comments); a script's text is
    * serialized as it is, so the inlined code stays byte for byte what the export wrote.
    */
-  function buildSavedHtml(doc, nodes, slug) {
+  function buildSavedHtml(doc, nodes, slug, pages) {
     var copy = doc.cloneNode(true);
     Array.prototype.forEach.call(copy.querySelectorAll("[data-transient]"), function (el) { el.remove(); });
     var app = copy.getElementById("app");
     if (app) app.textContent = "";
     var block = copy.getElementById("ideamap-data");
     if (!block) throw new Error("the page has no ideamap data block");
-    block.textContent = Model.dataBlockText(slug, nodes); // holds no "<": cannot end or hide its tag
+    block.textContent = Model.dataBlockText(slug, nodes, pages); // holds no "<": cannot end or hide its tag
     return "<!doctype html>\n" + copy.documentElement.outerHTML;
   }
 
@@ -645,6 +704,7 @@
     createServerStore: createServerStore,
     createMemoryStore: createMemoryStore,
     normalizeNodes: normalizeNodes,
+    normalizePages: normalizePages,
     mergeNode: mergeNode,
     djb2: djb2,
     backupKey: backupKey,

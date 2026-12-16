@@ -1,8 +1,8 @@
 """Single-file sharing for ideamap: ``export`` a brainstorm folder to one HTML page, ``import`` it back.
 
 The page is ``index.html`` with its scripts inlined and every idea in a
-``<script type="application/json" id="ideamap-data">`` block. An exported file comes from other
-people, so ``import`` treats it as untrusted: it validates every name and value with the same
+``<script type="application/json" id="ideamap-data">`` block, with the full page of each idea that has a
+write-up (and so the dated log on that page). An exported file comes from other people, so ``import`` treats it as untrusted: it validates every name and value with the same
 checks the server applies to edits made in the app, and it replaces nothing until the whole file
 has been validated and written to a staging folder.
 """
@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from ideamap_lib import safeio
+from ideamap_lib import pages, safeio
 from ideamap_lib.nodes import (
     BRAINSTORMS_DIR,
     NOTES_HEADING,
@@ -55,18 +55,19 @@ class ShareError(Exception):
 # -- export --
 
 
-def data_block_text(slug: str, nodes: List[Node]) -> str:
+def data_block_text(slug: str, nodes: List[Node], shared: Optional[Dict[str, Dict[str, str]]] = None) -> str:
     """The JSON for the data block, in the shape ``dataBlockText`` in model.js writes.
 
     Every ``<`` is written as the escape ``\\u003c`` (``json.loads`` and ``JSON.parse`` decode it), so the
     block can neither close its own tag (``</script>``) nor open the HTML tokenizer's double-escaped
     state (``<!--`` followed by ``<script``), which would stop the real closing tag from closing it.
-    Non-ASCII characters are escapes too, which decode to the same text.
+    Non-ASCII characters are escapes too, which decode to the same text. `shared` has the pages by idea id
+    (`pages.shared_page`); without any the block has no ``pages``, as in the files of older versions.
     """
-    text = json.dumps(
-        {"format": FORMAT, "slug": slug, "nodes": [n.to_json(with_mtime=False) for n in nodes]},
-        separators=(",", ":"),
-    )
+    data = {"format": FORMAT, "slug": slug, "nodes": [n.to_json(with_mtime=False) for n in nodes]}  # type: dict
+    if shared:
+        data["pages"] = shared
+    text = json.dumps(data, separators=(",", ":"))
     return text.replace("<", "\\u003c")
 
 
@@ -79,9 +80,20 @@ def export_folder(
     """Write the brainstorm in `folder` as one HTML page and return its path (default ``./<slug>.html``).
 
     An existing output file is kept (``ShareError``) unless `overwrite`: a page that was edited and
-    saved in the browser may hold changes the folder does not have. Files in `folder` that are not
-    ideas (the server's ``.ideamap-*`` files, temp files, anything but ``<id>.md``) are never read.
-    Files that cannot be loaded as ideas are skipped and reported through `warn`.
+    saved in the browser may hold changes the folder does not have. What is in the page: see `export_page`.
+    """
+    slug, page = export_page(folder, warn)
+    target = Path(out) if out is not None else Path(slug + ".html")
+    _write_page(target, page, overwrite)
+    return target
+
+
+def export_page(folder: Path, warn: Optional[Callable[[str], None]] = None) -> Tuple[str, str]:
+    """``(slug, the HTML page)`` for the brainstorm in `folder`.
+
+    Of the files in `folder` only the ideas (``<id>.md``) are read and, for an idea with a write-up, its page and
+    its History. Files that cannot be loaded as ideas, and write-ups that cannot be read, are left out and reported
+    through `warn`.
     """
     folder = Path(folder)
     if not folder.is_dir():
@@ -95,13 +107,20 @@ def export_folder(
     if len(nodes) > MAX_NODES:
         raise ShareError("more than %d ideas: too many to share as one file" % MAX_NODES)
     slug = _slug_of(folder)
-    block = data_block_text(slug, nodes)
+    shared = {}
+    for node in nodes:
+        try:
+            page = pages.shared_page(folder, node, nodes)
+        except pages.PageError as e:
+            if warn is not None:
+                warn("%s/%s.html: %s; left out" % (pages.PAGES_DIR, node.id, e))
+            continue
+        if page is not None:
+            shared[node.id] = page
+    block = data_block_text(slug, nodes, shared)
     if len(block) > MAX_DATA_BYTES:  # ASCII: one byte per character
         raise ShareError("the ideas are too large to share as one file (limit %d MB)" % (MAX_DATA_BYTES >> 20))
-    page = _build_page(block)
-    target = Path(out) if out is not None else Path(slug + ".html")
-    _write_page(target, page, overwrite)
-    return target
+    return slug, _build_page(block)
 
 
 def _slug_of(folder: Path) -> str:
@@ -195,11 +214,12 @@ def import_file(html: Path, folder: Optional[Path] = None, overwrite: bool = Fal
     it, but not together with `overwrite`, which deletes files and so never goes through a link (the refusal
     shows the path as given). Ideas are never merged into what is there: a folder
     that already holds any ``*.md`` file is refused unless `overwrite`, which replaces every idea file
-    (``<id>.md`` with a valid id, whether or not it loads) and leaves other files alone. Nothing is
+    (``<id>.md`` with a valid id, whether or not it loads) and leaves other files alone; write-ups
+    (``pages/<id>.html``) are replaced only where the page brings one, and are cleaned first. Nothing is
     created, replaced or removed unless the whole page is valid, and a failure while writing puts
     everything back.
     """
-    slug, nodes = _parse_page(_read_page(Path(html)))
+    slug, nodes, write_ups = _parse_page(_read_page(Path(html)))
     if folder is None:
         target = BRAINSTORMS_DIR / slug
         _refuse_symlink(BRAINSTORMS_DIR)
@@ -217,8 +237,16 @@ def import_file(html: Path, folder: Optional[Path] = None, overwrite: bool = Fal
             raise ShareError("idea %s has text that cannot be stored as UTF-8" % node.id) from None
         texts[node.id + ".md"] = text
     stale = _files_to_replace(target, set(texts), overwrite)
+    stale += _pages_to_replace(target, {node_id + ".html" for node_id in write_ups}, overwrite)
+    for node_id, text in write_ups.items():
+        texts[_page_name(node_id + ".html")] = text
     _install(target, texts, stale)
     return target
+
+
+def _page_name(name: str) -> str:
+    """The name of a page file as `_install` takes it: relative to the brainstorm folder."""
+    return pages.PAGES_DIR + "/" + name
 
 
 def _is_symlink(path: Path) -> bool:
@@ -260,8 +288,11 @@ def _small_int(literal: str) -> int:
     return int(literal)
 
 
-def _parse_page(text: str) -> Tuple[str, List[Node]]:
-    """(slug, nodes) from the data block of the page `text`; ``ShareError`` unless every part is valid."""
+def _parse_page(text: str) -> Tuple[str, List[Node], Dict[str, str]]:
+    """(slug, nodes, write-ups) from the data block of the page `text`; ``ShareError`` unless every part is valid.
+
+    The write-ups are the texts of the files to write, by idea id.
+    """
     start = text.find(DATA_OPEN)
     if start < 0:
         raise ShareError("no ideamap data block found: not a page exported by ideamap")
@@ -299,7 +330,39 @@ def _parse_page(text: str) -> Tuple[str, List[Node]]:
         seen.add(node.id)
     if ROOT_ID not in seen:
         raise ShareError("no root idea (expected a node with id 'root')")
-    return slug, nodes
+    return slug, nodes, _write_ups_from_json(data.get("pages", {}), seen)
+
+
+def _write_ups_from_json(raw: object, ids: Set[str]) -> Dict[str, str]:
+    """The text of ``pages/<id>.html`` for each page in the data block, cleaned (`pages.page_file_text`).
+
+    Only ``written`` and ``body`` are used: the parts around the body are built anew from the imported ideas.
+    """
+    if not isinstance(raw, dict):
+        raise ShareError("pages must be an object")
+    texts = {}
+    for node_id, page in raw.items():
+        if node_id not in ids:
+            raise ShareError("a page for no such idea: %s" % _show(node_id))
+        if not isinstance(page, dict):
+            raise ShareError("%s: the page must be an object" % node_id)
+        written, body = page.get("written", ""), page.get("body")
+        for name, value in (("written", written), ("body", body)):
+            if not isinstance(value, str):
+                raise ShareError("%s: %s must be text" % (node_id, name))
+        if written and not pages.is_stamp(written):
+            raise ShareError("%s: written must be a time like 2026-01-31T12:00:00" % node_id)
+        if len(body) <= pages.MAX_PAGE:  # else it is not worth cleaning
+            text = pages.page_file_text(written, body)
+            try:
+                size = len(text.encode("utf-8"))
+            except UnicodeEncodeError:
+                raise ShareError("the page of %s has text that cannot be stored as UTF-8" % node_id) from None
+            if size <= pages.MAX_PAGE:
+                texts[node_id] = text
+                continue
+        raise ShareError("%s: the page is over %d KiB" % (node_id, pages.MAX_PAGE // 1024))
+    return texts
 
 
 def _node_from_json(raw: object) -> Node:
@@ -382,6 +445,38 @@ def _files_to_replace(target: Path, new_names: Set[str], overwrite: bool) -> Lis
     return stale
 
 
+def _pages_to_replace(target: Path, new_names: Set[str], overwrite: bool) -> List[str]:
+    """The page files (as `_page_name` gives them) that the import replaces; ``ShareError`` if it must not go ahead.
+
+    Only a page that the import brings is replaced, and only with `overwrite`: like the History, the other
+    write-ups in the folder stay.
+    """
+    directory = target / pages.PAGES_DIR
+    if not new_names or not os.path.lexists(str(directory)):
+        return []
+    if not stat.S_ISDIR(os.lstat(str(directory)).st_mode):  # never write through a symlink
+        raise ShareError("%s is not a real folder (a symlink or a file)" % directory)
+    try:
+        names = sorted(os.listdir(str(directory)))
+    except OSError as e:
+        raise ShareError("cannot read %s: %s" % (directory, e.strerror or type(e).__name__)) from None
+    stale = [n for n in names if n in new_names and ((directory / n).is_symlink() or (directory / n).is_file())]
+    if stale and not overwrite:
+        raise ShareError("%s already exists (use --overwrite to replace it)" % (directory / stale[0]))
+
+    def same_file(a: str, b: str) -> bool:
+        try:
+            return os.path.samestat(os.lstat(str(directory / a)), os.lstat(str(directory / b)))
+        except OSError:
+            return False
+
+    clashes = _clashing_files(names, stale, new_names, lambda n: os.path.lexists(str(directory / n)), same_file)
+    if clashes:
+        raise ShareError("%s would be overwritten by a page of the same name; rename or remove it first"
+                         % (directory / clashes[0]))
+    return [_page_name(n) for n in stale]
+
+
 def _clashing_files(
     names: Iterable[str],
     stale: Iterable[str],
@@ -417,7 +512,8 @@ def _install(target: Path, texts: Dict[str, str], stale: List[str]) -> None:
 
     The files are written to a staging folder inside `target` first. Only then are the stale files
     moved into the stage (a backup) and the new files moved out of it; if a move fails the moves
-    made so far are undone, and a `target` created here is removed again.
+    made so far are undone, and a `target` created here is removed again. A name may be one in ``pages/``
+    (`_page_name`); that folder is made when it is missing.
     """
     created = []  # type: List[Path]
     missing = target
@@ -431,6 +527,12 @@ def _install(target: Path, texts: Dict[str, str], stale: List[str]) -> None:
         target.mkdir(parents=True, exist_ok=True)
         (stage / "new").mkdir(parents=True)
         (stage / "old").mkdir()
+        if any("/" in name for name in texts):
+            (stage / "new" / pages.PAGES_DIR).mkdir()
+            (stage / "old" / pages.PAGES_DIR).mkdir()
+            if not os.path.lexists(str(target / pages.PAGES_DIR)):
+                (target / pages.PAGES_DIR).mkdir()
+                created.insert(0, target / pages.PAGES_DIR)  # the deepest one: the first to go again
         for name, text in texts.items():
             _write_text(stage / "new" / name, text)
         for name in stale:

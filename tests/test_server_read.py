@@ -465,6 +465,41 @@ class PageRouteTests(unittest.TestCase):
         self.assertEqual(req(self.base, "GET", "/api/history/o1")[0], 404)
 
 
+class ExportRouteTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.folder = make_basic(Path(tempfile.mkdtemp(prefix="my-map-", dir=tmp.name)).rename(self.root / "my-map"))
+        (self.folder / "pages").mkdir()
+        (self.folder / "pages" / "o1.html").write_text("<p>full</p>", encoding="utf-8")
+        cm = serving(self.folder)
+        self.base = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+
+    def test_it_is_the_file_the_export_command_writes_as_a_download(self):
+        from ideamap_lib.share import export_folder
+
+        status, headers, raw = req_raw(self.base, "GET", "/api/export")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertEqual(headers["Content-Disposition"], 'attachment; filename="my-map.html"')
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(raw, export_folder(self.folder, self.root / "cli.html").read_bytes())
+        self.assertIn(b"full", raw)
+
+    def test_a_map_that_cannot_be_exported_says_why(self):
+        with mock.patch("ideamap_lib.share.MAX_NODES", 3):
+            status, body = req(self.base, "GET", "/api/export")
+        self.assertEqual((status, body["error"]), (500, "more than 3 ideas: too many to share as one file"))
+
+    def test_it_is_guarded_and_read_only(self):
+        self.assertEqual(req(self.base, "GET", "/api/export", headers={"Host": "evil.example"})[0], 403)
+        self.assertEqual(req(self.base, "GET", "/api/export", headers={"Origin": "null"})[0], 403)
+        self.assertEqual(req(self.base, "POST", "/api/export", body={})[0], 405)
+
+
 class ProjectDirTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

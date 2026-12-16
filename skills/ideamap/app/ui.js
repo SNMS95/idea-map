@@ -54,8 +54,8 @@
   // "nobackup" (a backup could not be written) outranks the restore offer: it must be seen even
   // while an offer waits, and it is dismissible.
   // "merged" (Keep mine replaced the file's version of a section) is an info slot below the editor's, dismissible.
-  var BANNER_ORDER = ["conflict", "editor", "merged", "focus", "error", "nobackup", "backup", "skipped"];
-  var BANNER_DATA_KIND = { editor: "error", focus: "error" };
+  var BANNER_ORDER = ["conflict", "editor", "merged", "focus", "export", "error", "nobackup", "backup", "skipped"];
+  var BANNER_DATA_KIND = { editor: "error", focus: "error", export: "error" };
   var ROOT_ID = "root";
   var NO_ROOT_MESSAGE = "This brainstorm has no root idea (root.md), so there is nothing to draw.";
 
@@ -129,6 +129,11 @@
     dom.slug = header.append("span").attr("class", "slug");
     header.append("span").attr("class", "spacer");
     buildFocusChip(header); // server mode only
+    if (state.store.exportFile) {
+      dom.export = headerButton(header, "btn-export", "Export", "Download this map as one HTML file that anyone can " +
+        "open in a browser. Full pages are in it, with their dated work log and commit messages.")
+        .attr("hidden", "").on("click", function () { exportMap(); }); // shown once the server is known to have it
+    }
     headerButton(header, "zoom-fit", "Fit", "Fit the map to the window (0)").on("click", zoomFit);
     buildHelpButton(header);
     if (state.store.mode === "standalone") {
@@ -1607,7 +1612,8 @@
    * Every idea has a page (store.pageUrl, opened in a new tab): its own text, or the write-up Claude keeps in
    * pages/<id>.html, with the work log below. list() says which ideas have a write-up. The second button only asks
    * for one: the prompt hook tells Claude on the next message, so the panel says that it is waiting.
-   * With an older server (no `pages` in the list) the row stays hidden.
+   * A shared file has only the pages it was exported with, and nobody to ask. With an older server (no `pages` in
+   * the list) the row and the Export button, which came with it, stay hidden.
    */
   var px = {
     pages: null,        // {id: when its write-up was written} from the last list(), or null: no pages here
@@ -1620,6 +1626,7 @@
 
   function takePages(pages) {
     px.pages = pages || null;
+    if (dom.export) dom.export.attr("hidden", px.pages === null ? "" : null);
     px.asked.forEach(function (before, id) { if (pageTime(id) !== before) px.asked.delete(id); });
   }
 
@@ -1636,13 +1643,14 @@
 
   function updatePageRow() {
     var id = ed.id;
-    var shown = px.pages !== null && id !== null && !ed.gone;
-    edDom.pageRow.hidden = !shown;
-    if (!shown) {
+    var url = px.pages !== null && id !== null && !ed.gone ? state.store.pageUrl(id) : null;
+    edDom.pageRow.hidden = url === null;
+    if (url === null) {
       setText(edDom.pageState, "");
       return;
     }
-    setAttr(edDom.pageLink, "href", state.store.pageUrl(id));
+    setAttr(edDom.pageLink, "href", url);
+    edDom.expandBtn.hidden = !state.store.expand;
     var written = pageTime(id) !== null;
     setText(edDom.expandBtn, written ? "Ask Claude to update it" : "Ask Claude to write it up");
     setAttr(edDom.expandBtn, "title", "Claude " + (written ? "updates" : "writes") + " the page on your next message to it");
@@ -1660,6 +1668,26 @@
       updatePageRow();
     } catch (err) {
       if (id === ed.id) setText(edDom.pageState, "Couldn’t ask for it: " + ((err && err.message) || err) + ".");
+    }
+  }
+
+  /** Download the map as one file: the editor's text first, so the file has it. */
+  async function exportMap() {
+    if (dom.export.attr("aria-busy")) return;
+    dom.export.attr("aria-busy", "true");
+    try {
+      if (!(await save(true))) {
+        refused();
+        return;
+      }
+      download(await state.store.exportFile(), state.store.slug + ".html");
+      setBanner("export", null);
+    } catch (err) {
+      setBanner("export", "Couldn’t export the map: " + ((err && err.message) || err) + ".", "", [
+        { id: "export-dismiss", label: "OK", title: "Hide this message", onClick: function () { setBanner("export", null); } }
+      ]);
+    } finally {
+      dom.export.attr("aria-busy", null);
     }
   }
 
@@ -2341,7 +2369,7 @@
   }
 
   /**
-   * What the page's data block holds: null (server mode), or {text, slug, nodes, error}. Found
+   * What the page's data block holds: null (server mode), or {text, slug, nodes, pages, error}. Found
    * through the DOM, never by searching the page's text (the scripts mention the tag in comments).
    */
   function readEmbedded() {
@@ -2351,16 +2379,17 @@
     try {
       data = JSON.parse(text);
     } catch (e) {
-      return { text: text, slug: "", nodes: [], error: "its data is not valid JSON" };
+      return { text: text, slug: "", nodes: [], pages: {}, error: "its data is not valid JSON" };
     }
     if (data === null) return null;
     var slug = isObject(data) && typeof data.slug === "string" && /^[a-z0-9-]+$/.test(data.slug) ? data.slug : "";
     try {
       if (!isObject(data) || data.format !== 1) throw new Error("unsupported data format");
       if (!slug) throw new Error("invalid slug");
-      return { text: text, slug: slug, nodes: window.IdeamapStore.normalizeNodes(data.nodes), error: "" };
+      var nodes = window.IdeamapStore.normalizeNodes(data.nodes);
+      return { text: text, slug: slug, nodes: nodes, pages: window.IdeamapStore.normalizePages(data.pages, nodes), error: "" };
     } catch (e) {
-      return { text: text, slug: slug, nodes: [], error: (e && e.message) || String(e) };
+      return { text: text, slug: slug, nodes: [], pages: {}, error: (e && e.message) || String(e) };
     }
   }
 
@@ -2607,13 +2636,15 @@
     var slug = state.store.slug;
     var version = state.store.version();
     var nodes = state.store.snapshot();
+    var pages = state.store.pages();
     return {
       version: version,
-      blockText: Model.dataBlockText(slug, nodes),
-      html: window.IdeamapStore.buildSavedHtml(sa.pristine, nodes, slug)
+      blockText: Model.dataBlockText(slug, nodes, pages),
+      html: window.IdeamapStore.buildSavedHtml(sa.pristine, nodes, slug, pages)
     };
   }
 
+  /** Offer `html` (text or a Blob) as a download called `name`. */
   function download(html, name) {
     var url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
     var a = h("a", { href: url, download: name, hidden: "", "data-transient": "" });
@@ -2672,7 +2703,7 @@
       state.store = window.IdeamapStore.createServerStore("");
     } else {
       sa.pristine = pristineCopy(); // before anything below changes the page
-      state.store = window.IdeamapStore.createMemoryStore(embedded.nodes, embedded.slug);
+      state.store = window.IdeamapStore.createMemoryStore(embedded.nodes, embedded.slug, embedded.pages);
     }
     buildLayout();
     buildEditor();

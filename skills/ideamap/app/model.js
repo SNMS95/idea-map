@@ -343,16 +343,18 @@
    * file. Every "<" becomes the 6-character escape \u003c (JSON.parse decodes it), so the text
    * holds no "<" at all: it can neither close the tag ("</script>") nor open the HTML tokenizer's
    * "<!--" + "<script" double-escaped state that stops the real closing tag from closing it.
+   * `pages` ({id: {written, top, body, bottom}}, optional) are the full pages; without any the block has none.
    */
-  function dataBlockText(slug, nodes) {
-    var json = JSON.stringify({
+  function dataBlockText(slug, nodes, pages) {
+    var data = {
       format: 1,
       slug: slug,
       nodes: nodes.map(function (n) {
         return { id: n.id, fields: n.fields, details: n.details, notes: n.notes };
       })
-    });
-    return json.replace(/</g, "\\u003c");
+    };
+    if (pages && Object.keys(pages).length) data.pages = pages;
+    return JSON.stringify(data).replace(/</g, "\\u003c");
   }
 
   /**

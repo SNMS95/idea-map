@@ -335,6 +335,13 @@ class ExportTests(ExportCase):
         py = data_block_text("s", [Node(n["id"], n["fields"], n["details"], n["notes"]) for n in nodes])
         self.assertEqual(py, js)
         self.assertNotIn("<", py)
+        pages = {"x": {"written": "", "top": "<main>é", "body": "<p>a</p>", "bottom": "</main>"}}
+        js = subprocess.run(
+            ["node", "-e", script.replace("d.nodes)", "d.nodes, d.pages)"), str(APP_ROOT / "model.js"),
+             json.dumps({"slug": "s", "nodes": [], "pages": pages})], check=True, stdout=subprocess.PIPE, encoding="utf-8",
+        ).stdout
+        self.assertEqual(json.loads(data_block_text("s", [], pages)), json.loads(js))
+        self.assertNotIn("<", js)
 
 
 class ExportTempFileTests(ExportCase):
@@ -408,6 +415,57 @@ class ExportTempFileTests(ExportCase):
                 self.assertEqual(mode & 0o002, 0)  # not world-writable, and not forced to 0600
 
 
+STAMP = "<!-- written 2026-12-16T10:00:00 -->\n"
+
+
+def block_of(text: str) -> dict:
+    start = text.index(share.DATA_OPEN) + len(share.DATA_OPEN)
+    return json.loads(text[start:text.index("</script>", start)])
+
+
+class ExportPagesTests(ExportCase):
+    """Write-ups (``pages/<id>.html``) travel in the exported file, with the work log as it was then."""
+
+    def write_page(self, node_id: str, text: str) -> None:
+        (self.folder / "pages").mkdir(exist_ok=True)
+        (self.folder / "pages" / (node_id + ".html")).write_text(text, encoding="utf-8")
+
+    def test_a_write_up_is_exported_whole_and_only_where_there_is_one(self):
+        self.write_page("o1", STAMP + '<h2>In short</h2><p>Ok. <a href="/page/o2">o2</a></p><script>bad()</script>')
+        self.write_page("ghost", "<p>x</p>")
+        (self.folder / "history").mkdir()
+        (self.folder / "history" / "o1.md").write_text("- 2026-12-16 11:00 \u00b7 abc \u00b7 ran it\n", encoding="utf-8")
+        pages = block_of(self.export_text())["pages"]
+        self.assertEqual(list(pages), ["o1"])
+        page = pages["o1"]
+        self.assertEqual(list(page), ["written", "top", "body", "bottom"])
+        self.assertEqual(page["written"], "2026-12-16T10:00:00")
+        self.assertEqual(page["body"], '<h2>In short</h2><p>Ok. <a href="/page/o2">o2</a></p>')
+        self.assertTrue(page["top"].startswith("<!doctype html>"))
+        self.assertIn("default-src 'none'", page["top"])
+        self.assertNotIn("href", page["top"])
+        self.assertIn("ran it", page["bottom"])
+        self.assertTrue(page["bottom"].endswith("</html>\n"))
+
+    def test_a_page_that_cannot_be_read_is_reported_and_left_out(self):
+        self.write_page("o2", "x" * (share.pages.MAX_PAGE + 1))
+        warnings = []
+        text = self.export_text(warn=warnings.append)
+        self.assertNotIn("pages", block_of(text))
+        self.assertEqual(warnings, ["pages/o2.html: over 512 KiB; left out"])
+
+    def test_a_round_trip_gives_the_same_page(self):
+        self.write_page("o1", STAMP + "<h2>In short</h2><p>a &lt; b</p>\n")
+        self.write_page("q1", "<p>no date</p>")
+        target = import_file(export_folder(self.folder, self.tmp / "out.html"), self.tmp / "copy")
+        self.assertEqual((target / "pages" / "o1.html").read_text(encoding="utf-8"), STAMP + "<h2>In short</h2><p>a &lt; b</p>\n")
+        self.assertEqual((target / "pages" / "q1.html").read_text(encoding="utf-8"), "<p>no date</p>")
+        self.assertEqual(sorted(p.name for p in target.iterdir()), ["o1.md", "o2.md", "pages", "q1.md", "root.md"])
+        again = export_folder(target, self.tmp / "again.html")
+        self.assertEqual(block_of(again.read_text(encoding="utf-8"))["pages"],
+                         block_of((self.tmp / "out.html").read_text(encoding="utf-8"))["pages"])
+
+
 class ImportCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -420,7 +478,7 @@ class ImportCase(unittest.TestCase):
 
     def html(self, data: object, name: str = "in.html") -> Path:
         path = self.tmp / name
-        path.write_text(page_with(data if isinstance(data, str) else json.dumps(data)), encoding="utf-8")
+        path.write_text(page_with(data if isinstance(data, str) else json.dumps(data).replace("</", "\\u003c/")), encoding="utf-8")
         return path
 
     def assert_refused(self, data: object, pattern: str = "", target: Optional[Path] = None) -> None:
@@ -977,6 +1035,95 @@ class ImportTests(ImportCase):
             self.assertEqual(sorted(p.name for p in target.iterdir()), ["n.md", "root.md"])
         self.assertGreater(accepted, 20)
         self.assertGreater(rejected, 20)
+
+
+def page_json(body: object = "<p>new</p>", **changes: object) -> dict:
+    return dict({"written": "2026-12-16T10:00:00", "top": "", "body": body, "bottom": ""}, **changes)
+
+
+class ImportPagesTests(ImportCase):
+    def data(self, pages: object) -> dict:
+        return dict(good_data(nodes=[node_json("root", parent=""), node_json("a"), node_json("b")]), pages=pages)
+
+    def page_names(self) -> List[str]:
+        return sorted(p.name for p in (self.target / "pages").iterdir())
+
+    def test_a_write_up_is_cleaned_before_it_is_written(self):
+        import_file(self.html(self.data({"a": page_json("<p>x</p><script>bad()</script><div>")})), self.target)
+        self.assertEqual((self.target / "pages" / "a.html").read_text(encoding="utf-8"), STAMP + "<p>x</p><div></div>")
+
+    def test_anything_odd_is_refused_before_anything_is_written(self):
+        cases = [
+            ([], "pages must be an object"), ({"a": "x"}, "a: the page must be an object"),
+            ({"nope": page_json()}, "no such idea: 'nope'"), ({"../x": page_json()}, "no such idea"),
+            ({"a": page_json(5)}, "a: body must be text"), ({"a": page_json(written=None)}, "a: written must be text"),
+            ({"a": page_json(written="soon --><script>")}, "a: written must be a time"),
+            ({"a": page_json(written="2026-99-16T10:00:00")}, "a: written must be a time"),
+            ({"a": page_json("x" * (share.pages.MAX_PAGE + 1))}, "a: the page is over 512 KiB"),
+            ({"a": page_json("\ud800")}, "cannot be stored as UTF-8"),
+        ]
+        for pages, pattern in cases:
+            with self.subTest(pattern=pattern):
+                self.assert_refused(self.data(pages), pattern)
+
+    def test_overwrite_replaces_the_pages_it_brings_and_keeps_the_others(self):
+        self.target.mkdir(parents=True)
+        write_node(self.target, "root", parent="")
+        (self.target / "pages").mkdir()
+        for name in ("a.html", "b.html", "mine.txt"):
+            (self.target / "pages" / name).write_text("old", encoding="utf-8")
+        path = self.html(self.data({"a": page_json()}))
+        with self.assertRaises(ShareError):
+            import_file(path, self.target)
+        import_file(path, self.target, overwrite=True)
+        self.assertEqual(self.page_names(), ["a.html", "b.html", "mine.txt"])
+        self.assertEqual((self.target / "pages" / "a.html").read_text(encoding="utf-8"), STAMP + "<p>new</p>")
+        self.assertEqual((self.target / "pages" / "b.html").read_text(encoding="utf-8"), "old")
+
+    def test_an_old_page_is_not_replaced_without_overwrite(self):
+        (self.target / "pages").mkdir(parents=True)  # no ideas in the folder, but a page
+        (self.target / "pages" / "a.html").write_text("old", encoding="utf-8")
+        self.assert_refused(self.data({"a": page_json()}), "pages/a.html")
+
+    def test_a_pages_folder_that_is_a_link_is_never_written_through(self):
+        self.target.mkdir(parents=True)
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "a.html").write_text("theirs", encoding="utf-8")
+        symlink_or_skip(outside, self.target / "pages")
+        path = self.html(self.data({"a": page_json()}))
+        for overwrite in (False, True):
+            with self.assertRaisesRegex(ShareError, "pages is not a real folder"):
+                import_file(path, self.target, overwrite=overwrite)
+        self.assertEqual((outside / "a.html").read_text(encoding="utf-8"), "theirs")
+        self.assertEqual([p.name for p in self.target.iterdir()], ["pages"])
+
+    def test_a_failed_import_puts_everything_back(self):
+        self.target.mkdir(parents=True)
+        write_node(self.target, "root", parent="", title="OLD")
+        path = self.html(self.data({"a": page_json(), "b": page_json()}))
+        real_replace = os.replace
+        for old_page in (False, True):
+            if old_page:
+                (self.target / "pages").mkdir()
+                (self.target / "pages" / "a.html").write_text("old", encoding="utf-8")
+            before = listing(self.target)
+            for failing_call in range(1, 7 + old_page):
+                with self.subTest(failing_call=failing_call, old_page=old_page):
+                    calls = []
+
+                    def flaky(src, dst):
+                        calls.append(dst)
+                        if len(calls) == failing_call:
+                            raise PermissionError("denied")
+                        return real_replace(src, dst)
+
+                    with mock.patch.object(share.os, "replace", flaky):
+                        with self.assertRaisesRegex(ShareError, "nothing was changed"):
+                            import_file(path, self.target, overwrite=True)
+                    self.assertEqual(listing(self.target), before)
+                    if old_page:
+                        self.assertEqual((self.target / "pages" / "a.html").read_text(encoding="utf-8"), "old")
 
 
 class ClashGuardTests(unittest.TestCase):

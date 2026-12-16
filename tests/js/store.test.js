@@ -10,8 +10,8 @@ function stubFetch(t, reply) {
   const original = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     calls.push({ url, init, body: init.body === undefined ? undefined : JSON.parse(init.body) });
-    const { status = 200, json = null } = reply(url, init);
-    return { ok: status >= 200 && status < 300, status, json: async () => json };
+    const { status = 200, json = null, text = "" } = reply(url, init);
+    return { ok: status >= 200 && status < 300, status, json: async () => json, blob: async () => new Blob([text]) };
   };
   t.after(() => { globalThis.fetch = original; });
   return calls;
@@ -173,6 +173,52 @@ test("server list says which ideas have a full page; expand() asks for one", asy
   await assert.rejects(store.expand("a"), (err) => err.status === 0);
 });
 
+test("exportFile() fetches the shareable file; a failure carries the server's reason", async (t) => {
+  let reply = { text: "<!doctype html>x" };
+  const calls = stubFetch(t, () => reply);
+  const store = S.createServerStore("http://h:1");
+  const blob = await store.exportFile();
+  assert.equal(await blob.text(), "<!doctype html>x");
+  assert.equal(calls[0].url, "http://h:1/api/export");
+  assert.equal(calls[0].init.method, "GET");
+  reply = { status: 500, json: { error: "too many to share" } };
+  await assert.rejects(store.exportFile(), (err) => err.status === 500 && err.message === "too many to share");
+});
+
+const PAGE = { written: "2026-12-16T10:00:00", top: "<!doctype html><main>", body: '<p><a href="/page/b">b</a> <a class="x" href="#s">s</a> <a href="https://e.example/">e</a></p>', bottom: "</main>" };
+
+test("normalizePages: pages of ideas in the file only, each with four texts; none is fine", () => {
+  const nodes = [{ id: "root", fields: {}, details: "", notes: "" }];
+  assert.deepEqual(S.normalizePages(undefined, nodes), {});
+  assert.deepEqual(S.normalizePages({ root: PAGE }, nodes), { root: PAGE });
+  for (const bad of [null, [], "x", { nope: PAGE }, { root: "x" }, { root: { ...PAGE, body: 5 } }, { root: { top: "", body: "", bottom: "" } }]) {
+    assert.throws(() => S.normalizePages(bad, nodes), Error, JSON.stringify(bad));
+  }
+});
+
+test("a shared file's pages: listed, opened from memory, kept in what Save writes, dropped with their idea", async () => {
+  const nodes = ["root", "a", "b"].map((id) => ({ id, fields: { title: id, parent: id === "root" ? "" : "root" }, details: "", notes: "" }));
+  const store = S.createMemoryStore(nodes, "demo", { a: PAGE });
+  assert.deepEqual((await store.list()).pages, { a: "2026-12-16T10:00:00" });
+  assert.equal(typeof store.expand, "undefined"); // nobody to ask
+  assert.equal(store.pageUrl("b"), null);
+  const url = store.pageUrl("a");
+  assert.match(url, /^blob:/);
+  assert.equal(store.pageUrl("a"), url, "one blob per page, however often it is asked for");
+  const html = await (await fetch(url)).text();
+  // the other ideas' pages are not at /page/... here; a place in this page and a site still work
+  assert.equal(html, '<!doctype html><main><p><a>b</a> <a class="x" href="#s">s</a> <a href="https://e.example/">e</a></p></main>');
+
+  assert.deepEqual(store.pages(), { a: PAGE });
+  assert.deepEqual(JSON.parse(M.dataBlockText("demo", store.snapshot(), store.pages())).pages, { a: PAGE });
+  await store.remove("a");
+  assert.deepEqual(store.pages(), {});
+  assert.deepEqual((await store.list()).pages, {});
+  assert.equal("pages" in JSON.parse(M.dataBlockText("demo", store.snapshot(), store.pages())), false);
+  store.replaceAll(nodes); // the idea is back (a restored backup): so is its page
+  assert.deepEqual(store.pages(), { a: PAGE });
+});
+
 test("memory store has no setFocus/clearFocus and list() has no focus", async () => {
   const store = S.createMemoryStore([{ id: "root", fields: { kind: "topic" }, details: "", notes: "" }], "demo");
   assert.equal(store.setFocus, undefined);
@@ -230,8 +276,9 @@ test("createMemoryStore has the store interface and starts clean", () => {
 
 test("memory list() returns {nodes, warnings: []} with every node", async () => {
   const result = await memory().list();
-  assert.deepEqual(Object.keys(result).sort(), ["nodes", "warnings"]);
+  assert.deepEqual(Object.keys(result).sort(), ["nodes", "pages", "warnings"]);
   assert.deepEqual(result.warnings, []);
+  assert.deepEqual(result.pages, {});
   assert.deepEqual(result.nodes.map((n) => n.id), ["root", "q", "a", "b", "c"]);
   const q = result.nodes[1];
   assert.deepEqual(q.fields, sample()[1].fields);
