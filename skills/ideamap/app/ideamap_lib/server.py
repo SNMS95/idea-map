@@ -3,8 +3,9 @@
 The server is a localhost service that any web page in the user's browser could try to
 call, so every request passes the Host check (DNS rebinding) and the Origin check (CSRF)
 before it is routed anywhere. Writes additionally need a JSON Content-Type, and every
-check-and-write on the folder runs under ``server.write_lock``. An idea's History is only read here
-(``GET /api/history/<id>``); the ``log`` command is its one writer.
+check-and-write on the folder runs under ``server.write_lock``. An idea's full page (``GET /page/<id>``) holds
+text from the folder, which may come from somebody else: it is cleaned (`pages`) and sent under `PAGE_POLICY`, so it
+cannot run scripts, call this API or load anything.
 """
 import errno
 import json
@@ -52,12 +53,13 @@ CONTENT_TYPES = {
 NODES_PATH = "/api/nodes"
 NODE_PREFIX = "/api/nodes/"
 FOCUS_PATH = "/api/focus"
-HISTORY_PREFIX = "/api/history/"
+EXPAND_PATH = "/api/expand"
+PAGE_PREFIX = "/page/"
 ALLOW = "GET, PUT, POST, DELETE"
 FOCUS_ALLOW = "PUT, DELETE"
-HISTORY_ALLOW = "GET"
-HISTORY_SHOWN = 100  # entries a history response carries (the newest); `total` counts the entries in the part of
-# the file that is read (its last `history.MAX_BYTES`: all of a file the `log` command wrote)
+# a page is a document of its own origin without scripts: not the app's, so it could not call the API either
+PAGE_POLICY = ("sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; style-src 'unsafe-inline'; "
+               "img-src data:; form-action 'none'; base-uri 'none'")
 MAX_BODY = 1024 * 1024
 CREATABLE_KINDS = ("question", "option")
 ENUMS = {"status": STATUSES, "kind": KINDS}
@@ -188,11 +190,16 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method: str, path: str) -> None:
         if path == FOCUS_PATH:
             self._route_focus(method)
-        elif path.startswith(HISTORY_PREFIX):
-            if method != "GET":  # history is written by the `log` command only, never through the app
-                self._method_not_allowed(HISTORY_ALLOW)
-                return
-            self._get_history(path[len(HISTORY_PREFIX):])
+        elif path == EXPAND_PATH:
+            if method == "POST":
+                self._post_expand()
+            else:
+                self._method_not_allowed("POST")
+        elif path.startswith(PAGE_PREFIX):
+            if method == "GET":  # a page is written by Claude as a file, never through the app
+                self._get_page(path[len(PAGE_PREFIX):])
+            else:
+                self._method_not_allowed("GET")
         elif method == "GET":
             if path == NODES_PATH:
                 self._get_nodes()
@@ -240,6 +247,8 @@ class Handler(BaseHTTPRequestHandler):
     # -- GET handlers --
 
     def _get_nodes(self) -> None:
+        from ideamap_lib import pages  # see `_get_page`
+
         folder = self.server.folder
         nodes, warnings = load_folder(folder)
         # the real folder's name, as `project_dir` takes the real path: the app's starter prompt (brainstorms/<slug>)
@@ -254,24 +263,28 @@ class Handler(BaseHTTPRequestHandler):
                 "nodes": [n.to_json() for n in nodes],
                 "warnings": warnings,
                 "focus": focused,
+                "pages": pages.list_pages(folder, [n.id for n in nodes]),  # when each write-up was written
                 "project": project_dir(folder),
                 "pluginDir": plugin_dir(),
             },
             {"Cache-Control": "no-store"},
         )
 
-    def _get_history(self, node_id: str) -> None:
-        """The newest `HISTORY_SHOWN` History entries of an idea, newest first, and how many were read (`total`)."""
-        from ideamap_lib import history  # imported here, when a history is asked for: it brings in subprocess
+    def _get_page(self, node_id: str) -> None:
+        """The full page of an idea (`pages.page_parts`), under a policy that lets it run and load nothing."""
+        from ideamap_lib import pages  # imported here, when a page is asked for: it brings in subprocess
 
-        if len(node_id) > state.MAX_ID_LEN:  # the same limit as history.MAX_ID_LEN
-            raise ApiError(400, "invalid id (use a-z, 0-9 and '-', at most %d characters)" % state.MAX_ID_LEN)
-        self._check_id(node_id)
+        self._body_id({"id": node_id})
         nodes, _ = load_folder(self.server.folder)
-        if node_id not in {n.id for n in nodes}:
+        node = next((n for n in nodes if n.id == node_id), None)
+        if node is None:
             raise ApiError(404, "no such idea: " + node_id)
-        entries, total = history.read_entries(self.server.folder, node_id, HISTORY_SHOWN)
-        self._send_json(200, {"entries": entries, "total": total}, {"Cache-Control": "no-store"})
+        data = "".join(pages.page_parts(self.server.folder, node, nodes)).encode("utf-8", "replace")
+        self._send(200, data, CONTENT_TYPES["html"], {
+            "Content-Security-Policy": PAGE_POLICY,  # with the one of `end_headers`: a browser applies both
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        })
 
     def _get_static(self, path: str) -> None:
         if path == "/":
@@ -355,9 +368,24 @@ class Handler(BaseHTTPRequestHandler):
                 log_event(folder, "deleted", victim)
         self._send_json(200, {"deleted": ids})
 
+    def _post_expand(self) -> None:
+        """Ask for a write-up of the idea ``id``: a line in the activity log, which the prompt hook shows to Claude."""
+        node_id = self._body_id(self._read_json_object())
+        folder = self.server.folder
+        with self.server.write_lock:
+            if node_id not in {n.id for n in load_folder(folder)[0]}:
+                raise ApiError(404, "no such idea: " + node_id)
+            try:
+                recorded = log_event(folder, "expand", node_id)
+            except OSError:  # a read-only folder, a full disk
+                recorded = False
+            if not recorded:
+                raise ApiError(503, "cannot record the request; tell Claude instead: expand " + node_id)
+        self._send_json(200, {"id": node_id})
+
     def _put_focus(self) -> None:
         """Set the focus to the idea ``id``. It lives in the user's state folder, not in the brainstorm."""
-        node_id = self._focus_id(self._read_json_object())
+        node_id = self._body_id(self._read_json_object())
         folder = self.server.folder
         with self.server.write_lock:
             nodes, _ = load_folder(folder)
@@ -377,8 +405,8 @@ class Handler(BaseHTTPRequestHandler):
     # -- helpers for the write handlers --
 
     @classmethod
-    def _focus_id(cls, body: dict) -> str:
-        """The ``id`` of a focus request; 400 unless it is a slug of at most `state.MAX_ID_LEN` characters."""
+    def _body_id(cls, body: dict) -> str:
+        """The ``id`` of a request; 400 unless it is a slug of at most `state.MAX_ID_LEN` characters."""
         node_id = body.get("id")
         if not isinstance(node_id, str) or len(node_id) > state.MAX_ID_LEN:
             raise ApiError(400, "invalid id (a string of a-z, 0-9 and '-', at most %d characters)" % state.MAX_ID_LEN)

@@ -299,7 +299,7 @@ class NodesFocusAndProjectTests(unittest.TestCase):
 
     def test_the_response_has_exactly_the_old_keys_and_the_new_ones(self):
         body = self.listing(self.brainstorm("my-brainstorm"))
-        self.assertEqual(sorted(body), ["focus", "nodes", "pluginDir", "project", "slug", "warnings"])
+        self.assertEqual(sorted(body), ["focus", "nodes", "pages", "pluginDir", "project", "slug", "warnings"])
         self.assertEqual((body["focus"], body["project"]), (None, None))
 
     def test_project_is_the_grandparent_only_for_brainstorms_slug_folders(self):
@@ -377,7 +377,7 @@ class NodesFocusAndProjectTests(unittest.TestCase):
         self.assertEqual((body["focus"], len(body["nodes"])), (None, 4))
 
 
-class HistoryRouteTests(unittest.TestCase):
+class PageRouteTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -389,64 +389,80 @@ class HistoryRouteTests(unittest.TestCase):
         self.base = cm.__enter__()
         self.addCleanup(cm.__exit__, None, None, None)
 
-    def test_history_of_an_idea_newest_first_with_the_total(self):
-        from datetime import datetime
+    def write_page(self, node_id, text):
+        (self.folder / "pages").mkdir(exist_ok=True)
+        (self.folder / "pages" / (node_id + ".html")).write_text(text, encoding="utf-8")
 
+    def test_every_idea_has_a_page_built_fresh_on_each_request(self):
         from ideamap_lib import history
 
-        self.assertEqual(req(self.base, "GET", "/api/history/o1"), (200, {"entries": [], "total": 0}))
-        for minute in range(105):
-            history.append_entry(self.folder, "o1", "step %d" % minute, now=datetime(2026, 1, 1, 10 + minute // 60,
-                                 minute % 60), commit="" if minute % 2 else 'abc1234 "s"')
-        status, headers, raw = req_raw(self.base, "GET", "/api/history/o1")
+        status, headers, raw = req_raw(self.base, "GET", "/page/o1")
         self.assertEqual(status, 200)
-        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
         self.assertEqual(headers["Cache-Control"], "no-store")
-        body = json.loads(raw.decode("utf-8"))
-        self.assertEqual(set(body), {"entries", "total"})
-        self.assertEqual(body["total"], 105)
-        self.assertEqual(len(body["entries"]), 100)
-        self.assertEqual(body["entries"][0], {"time": "2026-01-01 11:44", "commit": 'abc1234 "s"', "text": "step 104"})
-        self.assertEqual(body["entries"][1], {"time": "2026-01-01 11:43", "commit": "", "text": "step 103"})
-        self.assertEqual(body["entries"][-1]["text"], "step 5")
-        self.assertEqual(req(self.base, "GET", "/api/history/o1?x=1")[0], 200)
+        self.assertIn("no full write-up yet", raw.decode("utf-8"))
+        self.write_page("o1", "<!-- written 2026-12-16T10:00:00 -->\n<h2>In short</h2><p>It works.</p>")
+        history.append_entry(self.folder, "o1", "ran the toy", commit="")
+        text = req_raw(self.base, "GET", "/page/o1?x=1")[2].decode("utf-8")
+        self.assertIn("<h2>In short</h2><p>It works.</p>", text)
+        self.assertIn("ran the toy", text)
+        self.assertNotIn("no full write-up yet", text)
+
+    def test_a_page_may_not_run_load_or_frame_anything(self):
+        self.write_page("o1", "<script>alert(1)</script><img src=x onerror=alert(1)>")
+        _, headers, raw = req_raw(self.base, "GET", "/page/o1")
+        policies = headers.get_all("Content-Security-Policy")
+        self.assertIn(
+            "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; style-src 'unsafe-inline'; "
+            "img-src data:; form-action 'none'; base-uri 'none'", policies)
+        self.assertTrue(any("frame-ancestors 'none'" in policy for policy in policies))
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertNotIn(b"alert(1)", raw)
+        # the app itself runs scripts: it must not get the pages' policy
+        self.assertNotIn("sandbox", " ".join(req_raw(self.base, "GET", "/")[1].get_all("Content-Security-Policy")))
 
     def test_unknown_idea_is_404_and_invalid_ids_are_400(self):
-        status, body = req(self.base, "GET", "/api/history/nope")
-        self.assertEqual(status, 404)
-        self.assertIn("error", body)
-        (self.folder / "history").mkdir()
-        (self.folder / "history" / "ghost.md").write_text("- 2026-01-01 10:00 \u00b7 c \u00b7 t\n", encoding="utf-8")
-        self.assertEqual(req(self.base, "GET", "/api/history/ghost")[0], 404)  # a history file is not an idea
-        for bad in ("", "../o1", "..%2fo1", "O1", "o1.md", "a%20b", "x/y", "a" * 65, "%2e%2e", "o1/"):
+        self.write_page("ghost", "<p>planted</p>")
+        for missing in ("nope", "ghost", "a" * 64):  # a page file is not an idea
+            self.assertEqual(req(self.base, "GET", "/page/" + missing)[0], 404)
+        for bad in ("", "../o1", "..%2fo1", "O1", "o1.html", "o1.md", "a%20b", "x/y", "a" * 65, "%2e%2e", "o1/"):
             with self.subTest(id=bad):
-                status, body = req(self.base, "GET", "/api/history/" + bad)
+                status, body = req(self.base, "GET", "/page/" + bad)
                 self.assertEqual(status, 400, bad)
                 self.assertIn("error", body)
-        self.assertEqual(req(self.base, "GET", "/api/history/" + "a" * 64)[0], 404)
 
     def test_the_route_is_read_only_and_guarded(self):
         port = self.base.rsplit(":", 1)[1]
         for method in ("POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"):
-            status, headers, _ = req_raw(self.base, method, "/api/history/o1")
+            status, headers, _ = req_raw(self.base, method, "/page/o1")
             self.assertEqual(status, 405, method)
             self.assertEqual(headers["Allow"], "GET", method)
         for host in ("evil.example", "127.0.0.1", "evil.example:" + port):
-            self.assertEqual(req(self.base, "GET", "/api/history/o1", headers={"Host": host})[0], 403, host)
+            self.assertEqual(req(self.base, "GET", "/page/o1", headers={"Host": host})[0], 403, host)
         for origin in ("http://evil.example", "null", "https://127.0.0.1:" + port):
-            self.assertEqual(req(self.base, "GET", "/api/history/o1", headers={"Origin": origin})[0], 403, origin)
-            self.assertEqual(req(self.base, "POST", "/api/history/o1", body={}, headers={"Origin": origin})[0], 403)
-        self.assertEqual(get_without_host(self.base, "/api/history/o1"), 403)
-        self.assertEqual(req(self.base, "GET", "/api/history/o1", headers={"Origin": "http://localhost:" + port})[0],
-                         200)
-        self.assertFalse((self.folder / "history").exists())  # reading never creates anything
+            self.assertEqual(req(self.base, "GET", "/page/o1", headers={"Origin": origin})[0], 403, origin)
+        self.assertEqual(get_without_host(self.base, "/page/o1"), 403)
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["o1.md", "o2.md", "q1.md", "root.md"])
 
-    def test_a_symlinked_or_odd_history_is_an_empty_history(self):
+    def test_symlinked_pages_and_history_are_not_followed(self):
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
         (elsewhere / "o1.md").write_text("- 2026-01-01 10:00 \u00b7 c \u00b7 planted\n", encoding="utf-8")
+        (elsewhere / "o1.html").write_text("<p>planted</p>", encoding="utf-8")
         symlink_or_skip(elsewhere, self.folder / "history")
-        self.assertEqual(req(self.base, "GET", "/api/history/o1"), (200, {"entries": [], "total": 0}))
+        symlink_or_skip(elsewhere, self.folder / "pages")
+        status, _, raw = req_raw(self.base, "GET", "/page/o1")
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"planted", raw)
+
+    def test_the_node_list_says_which_ideas_have_a_write_up(self):
+        self.assertEqual(req(self.base, "GET", "/api/nodes")[1]["pages"], {})
+        self.write_page("o1", "<!-- written 2026-12-16T10:00:00 -->\n<p>a</p>")
+        self.write_page("ghost", "<p>a</p>")
+        self.assertEqual(req(self.base, "GET", "/api/nodes")[1]["pages"], {"o1": "2026-12-16T10:00:00"})
+
+    def test_the_old_history_route_is_gone(self):
+        self.assertEqual(req(self.base, "GET", "/api/history/o1")[0], 404)
 
 
 class ProjectDirTests(unittest.TestCase):

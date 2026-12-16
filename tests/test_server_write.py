@@ -1080,5 +1080,45 @@ class ActivityLogTests(unittest.TestCase):
             self.assertRegex(event["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$")
 
 
+class ExpandTests(unittest.TestCase):
+    """POST /api/expand: the app's request for a write-up, which the prompt hook passes on to Claude."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.folder = self.root / "bs"
+        self.folder.mkdir()
+        make_basic(self.folder)
+        cm = serving(self.folder)
+        self.base = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+
+    def test_a_request_is_what_the_hook_prints_next(self):
+        before = (self.folder / "o1.md").read_bytes()
+        self.assertEqual(req(self.base, "POST", "/api/expand", body={"id": "o1"}), (200, {"id": "o1"}))
+        self.assertEqual((self.folder / "o1.md").read_bytes(), before)
+        _, out, _ = run_main(["changes", self.folder])
+        self.assertEqual(out.splitlines()[1:], ["- expand %s" % (self.folder / "o1.md")])
+        self.assertEqual(run_main(["changes", self.folder])[1], "")
+
+    def test_bad_requests_log_nothing(self):
+        for body, status in (({"id": "nope"}, 404), ({"id": "../o1"}, 400), ({"id": 3}, 400), ({}, 400), ({"id": "a" * 65}, 400)):
+            self.assertEqual(req(self.base, "POST", "/api/expand", body=body)[0], status, body)
+        for method in ("GET", "PUT", "DELETE"):
+            status, headers, _ = req_raw(self.base, method, "/api/expand")
+            self.assertEqual((status, headers["Allow"]), (405, "POST"), method)
+        self.assertEqual(req(self.base, "POST", "/api/expand", body={"id": "o1"}, headers={"Origin": "null"})[0], 403)
+        self.assertFalse((self.folder / ".ideamap-log").exists())
+
+    def test_a_request_that_cannot_be_recorded_is_an_error(self):
+        symlink_or_skip(self.root / "elsewhere", self.folder / ".ideamap-log")
+        status, body = req(self.base, "POST", "/api/expand", body={"id": "o1"})
+        self.assertEqual(status, 503)
+        self.assertIn("expand o1", body["error"])  # what to tell Claude instead
+        self.assertFalse((self.root / "elsewhere").exists())
+
+
+
 if __name__ == "__main__":
     unittest.main()

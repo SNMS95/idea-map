@@ -120,14 +120,29 @@ def cmd_context(args: argparse.Namespace) -> int:
 
 
 def cmd_lint(args: argparse.Namespace) -> int:
-    """Print what is incomplete in a brainstorm, one line each; nothing when all is well. Always exits 0."""
-    from ideamap_lib import card
+    """Print what is incomplete in a brainstorm, one line each; nothing when all is well. Always exits 0.
 
+    Write-ups (``pages/<id>.html``) are checked where there are any. With an id only that idea is looked at, and then
+    a missing write-up is reported too: that is how Claude checks the page it has just written.
+    """
+    from ideamap_lib import card, pages
+
+    if args.id is not None:
+        check_idea_id(args.id)
     folder, nodes = load_brainstorm(args.folder)
+    if args.id is not None and not any(node.id == args.id for node in nodes):
+        raise CliError("no such idea: %s" % args.id)
     try:
         lines = card.lint_lines(nodes, current_focus_id(folder))
     except NoRootError:
         raise CliError("no root.md in %s" % printable_path(folder)) from None
+    if args.id is not None:
+        lines = [line for line in lines if line.startswith("- %s: " % args.id)]
+    for node in nodes:
+        if args.id in (None, node.id):
+            problems = pages.page_problems(folder, node)
+            if args.id is not None or problems != [pages.NO_PAGE]:
+                lines.extend("- %s: page: %s" % (node.id, problem) for problem in problems)
     for line in lines:
         print(line)
     return 0
@@ -554,8 +569,9 @@ def build_parser() -> argparse.ArgumentParser:
     context.add_argument("id", help="idea id (the file name without .md)")
     context.set_defaults(func=cmd_context)
 
-    lint = sub.add_parser("lint", help="list ideas with missing template sections and undecided questions")
+    lint = sub.add_parser("lint", help="list ideas with missing template sections, undecided questions, broken pages")
     lint.add_argument("folder", help="brainstorm folder")
+    lint.add_argument("id", nargs="?", help="look at this idea only, and say so when it has no full page")
     lint.set_defaults(func=cmd_lint)
 
     log = sub.add_parser("log", help="add a dated entry (with the git commit) to an idea's history")

@@ -1623,6 +1623,15 @@ class FormatChangesTests(unittest.TestCase):
             "- deleted brainstorms/x/o2.md",
         )
 
+    def test_a_request_for_a_full_page_is_an_action_of_its_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.assertTrue(log_event(folder, "expand", "o1"))
+            (folder / LOG_NAME).open("a").write('{"action": "expand it now", "id": "o1"}\n{"action": "expands", "id": "o1"}\n')
+            entries = pending_changes(folder)
+        self.assertEqual([(e["action"], e["id"]) for e in entries], [("expand", "o1")])
+        self.assertEqual(format_changes(Path("brainstorms") / "x", entries).splitlines()[1:], ["- expand brainstorms/x/o1.md"])
+
     def test_format_collapses_only_consecutive_identical_pairs(self):
         entries = [{"action": "updated", "id": "a"}] * 2 + [{"action": "created", "id": "a"}, {"action": "updated", "id": "a"}]
         lines = format_changes(Path("f"), entries).splitlines()[1:]

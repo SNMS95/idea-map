@@ -783,6 +783,7 @@
     state.nodes = nodes;
     state.byId = next;
     state.loaded = true;
+    takePages(result.pages);
     var focusChanged = takeFocusInfo(result); // tolerates a list without focus/project (standalone, older servers)
     dom.slug.text(state.store.slug || "");
     document.title = state.store.slug ? state.store.slug + " · ideamap" : "ideamap";
@@ -958,6 +959,7 @@
       placeholder: "One to three plain sentences: what this idea is and why it matters"
     })));
 
+    buildPageRow(form);
     edDom.actions = form.appendChild(h("div", { class: "editor-actions" }));
     buildFocusButton(edDom.actions); // server mode only
     edDom.addQuestion = edDom.actions.appendChild(h("button", {
@@ -1600,6 +1602,67 @@
     }
   }
 
+  /* ===== the full page of an idea ===== */
+  /*
+   * Every idea has a page (store.pageUrl, opened in a new tab): its own text, or the write-up Claude keeps in
+   * pages/<id>.html, with the work log below. list() says which ideas have a write-up. The second button only asks
+   * for one: the prompt hook tells Claude on the next message, so the panel says that it is waiting.
+   * With an older server (no `pages` in the list) the row stays hidden.
+   */
+  var px = {
+    pages: null,        // {id: when its write-up was written} from the last list(), or null: no pages here
+    asked: new Map()    // id -> what `pages` said when a write-up was asked for; gone once that changes
+  };
+
+  function pageTime(id) {
+    return px.pages !== null && Object.prototype.hasOwnProperty.call(px.pages, id) ? px.pages[id] : null;
+  }
+
+  function takePages(pages) {
+    px.pages = pages || null;
+    px.asked.forEach(function (before, id) { if (pageTime(id) !== before) px.asked.delete(id); });
+  }
+
+  function buildPageRow(form) {
+    edDom.pageRow = form.appendChild(h("div", { class: "editor-actions", hidden: "" }));
+    edDom.pageLink = edDom.pageRow.appendChild(h("a", { // its href is set per idea (updatePageRow)
+      id: "btn-page", class: "button primary", target: "_blank", rel: "noopener",
+      title: "This idea in full, with its work log, in a new tab"
+    }, "Open full page ↗"));
+    edDom.expandBtn = edDom.pageRow.appendChild(h("button", { type: "button", id: "btn-expand" }));
+    edDom.pageState = form.appendChild(h("p", { id: "page-state", class: "copy-state", role: "status" }));
+    edDom.expandBtn.addEventListener("click", askForPage);
+  }
+
+  function updatePageRow() {
+    var id = ed.id;
+    var shown = px.pages !== null && id !== null && !ed.gone;
+    edDom.pageRow.hidden = !shown;
+    if (!shown) {
+      setText(edDom.pageState, "");
+      return;
+    }
+    setAttr(edDom.pageLink, "href", state.store.pageUrl(id));
+    var written = pageTime(id) !== null;
+    setText(edDom.expandBtn, written ? "Ask Claude to update it" : "Ask Claude to write it up");
+    setAttr(edDom.expandBtn, "title", "Claude " + (written ? "updates" : "writes") + " the page on your next message to it");
+    setText(edDom.pageState, px.asked.has(id)
+      ? "Asked: Claude " + (written ? "updates" : "writes") + " the page on your next message." : "");
+  }
+
+  async function askForPage() {
+    var id = ed.id;
+    if (id === null || ed.gone || px.pages === null) return;
+    var before = pageTime(id);
+    try {
+      await state.store.expand(id);
+      px.asked.set(id, before);
+      updatePageRow();
+    } catch (err) {
+      if (id === ed.id) setText(edDom.pageState, "Couldn’t ask for it: " + ((err && err.message) || err) + ".");
+    }
+  }
+
   /* ===== focus and new terminal (server mode only) ===== */
   /*
    * The focus is the idea Claude works on next; the server keeps it per user, outside the
@@ -1768,6 +1831,10 @@
     return info.title ? " \"" + info.title + "\"" : "";
   }
 
+  function setText(el, text) {
+    if (el.textContent !== text) el.textContent = text; // an unchanged status is not announced again
+  }
+
   function setAttr(el, name, value) {
     if (value === null) {
       if (el.hasAttribute(name)) el.removeAttribute(name);
@@ -1782,6 +1849,7 @@
     edDom.deleteBtn.hidden = id === ROOT_ID; // the root cannot be deleted
     var info = canFocus() && !ed.gone ? startInfo(id) : null;
     edDom.menuBtn.hidden = !info && id === ROOT_ID; // nothing in it
+    updatePageRow();
     if (!canFocus()) return;
     var isFocus = id !== null && id === fx.focus;
     var label = isFocus ? "Clear focus" : "Set focus";

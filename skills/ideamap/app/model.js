@@ -677,6 +677,8 @@
   ]);
 
   var HELP = freeze([
+    { title: "Full page", text: "An idea explained in plain words like a short paper, with its work log below, in a new tab. " +
+      "\"Ask Claude to write it up\" is a request: Claude writes the page on your next message, whatever that says." },
     { title: "Focus", text: "The idea you are working on now. It highlights that idea and its path on the map and, " +
       "on your next message, tells Claude to load its summary and work only inside it. It is saved on your computer, not in the project." },
     { title: "Work log", text: "A short summary of what was tried, what was learned and what is next for an idea. " +

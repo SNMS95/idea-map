@@ -31,7 +31,7 @@ test("list() GETs /api/nodes, sets slug and returns nodes + warnings", async (t)
   const calls = stubFetch(t, () => ({ json: { slug: "demo", nodes: [NODE], warnings: ["x.md: bad"] } }));
   const store = S.createServerStore("http://h:1");
   const result = await store.list();
-  assert.deepEqual(result, { nodes: [NODE], warnings: ["x.md: bad"], focus: null, project: null, pluginDir: null }); // an older server
+  assert.deepEqual(result, { nodes: [NODE], warnings: ["x.md: bad"], focus: null, project: null, pluginDir: null, pages: null }); // an older server
   assert.equal(store.slug, "demo");
   assert.equal(calls[0].url, "http://h:1/api/nodes");
   assert.equal(calls[0].init.method, "GET");
@@ -102,7 +102,7 @@ test("server list passes focus and project through; setFocus/clearFocus hit /api
   const store = S.createServerStore();
   assert.equal(typeof store.setFocus, "function");
   assert.equal(typeof store.clearFocus, "function");
-  assert.deepEqual(await store.list(), { nodes: [NODE], warnings: [], focus: "a", project: "/p/My Project's", pluginDir: null });
+  assert.deepEqual(await store.list(), { nodes: [NODE], warnings: [], focus: "a", project: "/p/My Project's", pluginDir: null, pages: null });
   reply.json.pluginDir = "/opt/idea map's";
   assert.equal((await store.list()).pluginDir, "/opt/idea map's");
   // anything that is not a slug id or a non-empty path is no focus / no project / no plugin folder
@@ -148,6 +148,29 @@ test("server list passes focus and project through; setFocus/clearFocus hit /api
   await assert.rejects(store.setFocus("a"), (err) => err.status === 0);
   reply = { json: { focus: "a" } };
   await assert.rejects(store.clearFocus(), (err) => err.status === 0);
+});
+
+test("server list says which ideas have a full page; expand() asks for one", async (t) => {
+  let reply = { json: { slug: "demo", nodes: [NODE], warnings: [], pages: { a: "2026-12-16T10:00:00", b: "" } } };
+  const calls = stubFetch(t, () => reply);
+  const store = S.createServerStore("http://h:1");
+  assert.deepEqual((await store.list()).pages, { a: "2026-12-16T10:00:00", b: "" });
+  for (const odd of [undefined, null, [], "a", 3, { a: 5 }]) { // not the documented answer: the buttons stay away
+    reply = { json: { slug: "demo", nodes: [NODE], pages: odd } };
+    assert.equal((await store.list()).pages, null, JSON.stringify(odd));
+  }
+  assert.equal(store.pageUrl("a"), "http://h:1/page/a");
+
+  reply = { json: { id: "a" } };
+  assert.equal(await store.expand("a"), "a");
+  const last = calls[calls.length - 1];
+  assert.equal(last.url, "http://h:1/api/expand");
+  assert.equal(last.init.method, "POST");
+  assert.deepEqual(last.body, { id: "a" });
+  reply = { status: 503, json: { error: "cannot record the request; tell Claude instead: expand a" } };
+  await assert.rejects(store.expand("a"), (err) => err.status === 503 && /expand a/.test(err.message));
+  reply = { json: { id: "b" } };
+  await assert.rejects(store.expand("a"), (err) => err.status === 0);
 });
 
 test("memory store has no setFocus/clearFocus and list() has no focus", async () => {

@@ -11,7 +11,7 @@ from ideamap_lib.nodes import SLUG_RE, now_iso
 
 LOG_NAME = ".ideamap-log"
 SEEN_NAME = ".ideamap-seen"  # the byte offset in the log that `changes` has already reported
-ACTIONS = ("created", "updated", "deleted")  # the only actions that are ever printed
+ACTIONS = ("created", "updated", "deleted", "expand")  # the only actions that are ever printed
 MAX_ID_LEN = 64  # longer ids are dropped: ideamap's own are at most 48 characters
 MAX_PRINTED = 50  # entries printed per folder and run; the rest is only counted
 MAX_OFFSET_BYTES = 64  # a stored offset is a short number
@@ -23,26 +23,27 @@ MAX_NUMBER_CHARS = 20  # a longer number inside a line is refused before it is c
 # line. Searched for over the whole window at C speed, so lines of any other kind (junk made to be cheap to
 # write and costly to parse) are never even split off, let alone parsed; the real checks are in `_parse_entry`.
 _CANDIDATE_RE = re.compile(
-    rb'^(?=[^\n]*"action"[ \t]*:[ \t]*"(?:created|updated|deleted)")'
+    rb'^(?=[^\n]*"action"[ \t]*:[ \t]*"(?:created|updated|deleted|expand)")'
     rb'(?=[^\n]*"id"[ \t]*:[ \t]*"[a-z0-9-]{1,64}")[^\n]*$',
     re.MULTILINE,
 )
 
 
-def log_event(folder: Path, action: str, node_id: str) -> None:
+def log_event(folder: Path, action: str, node_id: str) -> bool:
     """Append ``{"time", "action", "id"}`` to ``<folder>/.ideamap-log``.
 
-    `action` is ``created``, ``updated`` or ``deleted``. The log is best-effort and the folder may
-    come from a cloned repository: when ``.ideamap-log`` is a symlink or not a regular file nothing
-    is written (never through the link), and no error is raised for it.
+    `action` is one of `ACTIONS`: what was done to the idea, or ``expand``, a request for a write-up of it. The log
+    is best-effort and the folder may come from a cloned repository: when ``.ideamap-log`` is a symlink or not a
+    regular file nothing is written (never through the link), and no error is raised for it; the result is then False.
     """
     line = (json.dumps({"time": now_iso(), "action": action, "id": node_id}) + "\n").encode("utf-8")
     try:
         fd = safeio.open_regular(Path(folder) / LOG_NAME, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
     except safeio.UnsafeFileError:
-        return
+        return False
     with os.fdopen(fd, "ab") as log:
         log.write(line)
+    return True
 
 
 class Pending:

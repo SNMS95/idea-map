@@ -807,7 +807,7 @@ test("STAGES and MARKS: one table each, unique ids, a label and a plain meaning"
 
 test("HELP: plain-language entries for every term the app shows, consistent with the skill", () => {
   const byTitle = new Map(M.HELP.map((e) => [e.title, e.text]));
-  for (const title of ["Focus", "Work log", "History", "Stage", "NEW", "Proposed options", "Keys"]) {
+  for (const title of ["Full page", "Focus", "Work log", "History", "Stage", "NEW", "Proposed options", "Keys"]) {
     assert.ok(byTitle.has(title), title);
     assert.doesNotMatch(byTitle.get(title), /confidence|reviewed/i, title);
     const text = byTitle.get(title);
@@ -815,6 +815,7 @@ test("HELP: plain-language entries for every term the app shows, consistent with
     assert.ok(sentences.length >= 1 && sentences.length <= 3, title + ": 1-3 sentences");
     assert.ok(text.length <= 320, title);
   }
+  assert.match(byTitle.get("Full page"), /next message/); // a request is not answered at once
   assert.match(byTitle.get("Focus"), /working on now/);
   assert.match(byTitle.get("Focus"), /saved on your computer, not in the project/);
   assert.match(byTitle.get("Work log"), /fresh chat/);

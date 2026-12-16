@@ -304,12 +304,15 @@ body { background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
 #editor button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #editor button:disabled { opacity: 0.5; cursor: default; }
 .editor-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.editor-actions[hidden] { display: none; }
 #editor a.button {
   display: inline-flex; align-items: center; height: 30px; padding: 0 12px; white-space: nowrap;
   font: inherit; color: var(--fg); background: var(--bg); text-decoration: none;
   border: 1px solid var(--border); border-radius: 6px;
 }
 #editor a.button:hover { border-color: var(--muted); }
+#editor a.primary { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+#editor a.primary:hover { border-color: var(--fg); }
 #editor a.button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #editor #btn-focus { color: var(--focus-fg); border-color: var(--focus); }
 #editor #btn-focus:hover { background: var(--focus-soft); }

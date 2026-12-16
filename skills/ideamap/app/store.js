@@ -13,11 +13,14 @@
  *   isDirty()            -> whether there are changes not saved anywhere yet (sync; always false
  *                        for the server store, which writes every change to disk)
  * The server store also has (the memory store has none of them: their absence hides the focus controls):
- *   list()               -> also {focus: id|null, project: path|null, pluginDir: path|null}
+ *   list()               -> also {focus: id|null, project: path|null, pluginDir: path|null, pages: {id: time}|null}
  *                        (null from an older server; pluginDir is the plugin this app belongs to, for
- *                        `claude --plugin-dir`)
+ *                        `claude --plugin-dir`; pages has the ideas with a write-up and when each was written,
+ *                        "" when the file does not say)
  *   setFocus(id)         -> id     PUT /api/focus: the idea Claude should work on next
  *   clearFocus()         -> null   DELETE /api/focus
+ *   pageUrl(id)          (sync) the address of an idea's full page, for a new tab
+ *   expand(id)           -> id     POST /api/expand: ask Claude for a write-up of the idea
  *
  * Other failures reject with an Error whose `status` is the HTTP status (0 for network errors
  * and timeouts) and whose message is the server's `error` text when it sent one. The memory
@@ -37,6 +40,8 @@
 
   var NODES_PATH = "/api/nodes";
   var FOCUS_PATH = "/api/focus";
+  var EXPAND_PATH = "/api/expand";
+  var PAGE_PATH = "/page/";
   var FOCUS_ID_RE = /^[a-z0-9-]{1,64}$/;
   var TIMEOUT_MS = 10000; // a hung request must not stall polling forever
 
@@ -77,6 +82,12 @@
     return payload;
   }
 
+  /** The `pages` of a node list when it is what the server documents, else null. */
+  function pagesOf(value) {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+    return Object.keys(value).every(function (id) { return typeof value[id] === "string"; }) ? value : null;
+  }
+
   /** The store for `ideamap.py serve`: the folder on disk, through the server's JSON API. */
   function createServerStore(base) {
     var prefix = base || "";
@@ -95,7 +106,8 @@
           warnings: Array.isArray(data.warnings) ? data.warnings : [],
           focus: typeof data.focus === "string" && FOCUS_ID_RE.test(data.focus) ? data.focus : null,
           project: typeof data.project === "string" && data.project !== "" ? data.project : null,
-          pluginDir: typeof data.pluginDir === "string" && data.pluginDir !== "" ? data.pluginDir : null
+          pluginDir: typeof data.pluginDir === "string" && data.pluginDir !== "" ? data.pluginDir : null,
+          pages: pagesOf(data.pages)
         };
       },
 
@@ -132,6 +144,14 @@
         var data = await request("DELETE", prefix + FOCUS_PATH);
         if (!data || data.focus !== null) throw requestError(0, "unexpected answer from the server");
         return null;
+      },
+
+      pageUrl: function (id) { return prefix + PAGE_PATH + encodeURIComponent(id); },
+
+      expand: async function (id) {
+        var data = await request("POST", prefix + EXPAND_PATH, { id: id });
+        if (!data || data.id !== id) throw requestError(0, "unexpected answer from the server");
+        return data.id;
       }
     };
     return store;
