@@ -34,11 +34,11 @@ from ideamap_lib.nodes import SLUG_RE
 
 HISTORY_DIR = "history"
 MAX_BYTES = 200 * 1024  # per file: an append that would pass it is refused; a read takes at most this from the end
-MAX_ENTRY = 300  # characters of entry text, after it was made printable
+MAX_ENTRY = 600  # characters of entry text, after it was made printable
 MAX_ID_LEN = 64
 MAX_SUBJECT = 80  # characters of a commit subject, after it was made printable
 MAX_COMMIT = 160  # characters of the commit part of a line (a hash, a subject, a note), after cleaning
-MAX_LINE = 1024  # a longer line in the file is not an entry (an entry written here is under 500 characters)
+MAX_LINE = 1024  # a longer line in the file is not an entry (an entry written here is under 800 characters)
 SEPARATOR = " · "
 NO_COMMIT = "no commit"
 DIRTY = " (uncommitted changes)"

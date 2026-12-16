@@ -577,7 +577,7 @@ def build_parser() -> argparse.ArgumentParser:
     log = sub.add_parser("log", help="add a dated entry (with the git commit) to an idea's history")
     log.add_argument("folder", help="brainstorm folder")
     log.add_argument("id", help="idea id (the file name without .md)")
-    log.add_argument("entry", nargs="+", help="what was done and found (one short sentence)")
+    log.add_argument("entry", nargs="+", help="what was done and found (one or two short sentences)")
     log.set_defaults(func=cmd_log)
 
     focus = sub.add_parser("focus", help="show, set or clear the idea you are working on (kept outside the project)")

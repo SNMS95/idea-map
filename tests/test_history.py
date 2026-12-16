@@ -67,7 +67,7 @@ class AppendTests(HistoryCase):
     def test_constants(self):
         from ideamap_lib import state
 
-        self.assertEqual((history.HISTORY_DIR, history.MAX_BYTES, history.MAX_ENTRY), ("history", 200 * 1024, 300))
+        self.assertEqual((history.HISTORY_DIR, history.MAX_BYTES, history.MAX_ENTRY), ("history", 200 * 1024, 600))
         self.assertEqual(history.MAX_ID_LEN, state.MAX_ID_LEN)  # the server checks history ids with the latter
 
     def test_append_creates_the_folder_and_the_file_and_returns_the_line(self):

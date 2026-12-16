@@ -1,6 +1,6 @@
 # ideamap
 
-ideamap keeps a live, zoomable, editable map of a brainstorm while it happens. Each idea is its own Markdown file, a local browser app draws the ideas as a tree, and the whole brainstorm can be shared as one self-contained HTML file that opens in any browser.
+ideamap keeps a live, zoomable, editable map of a brainstorm while it happens. Each idea is its own Markdown file, a local browser app draws the ideas as a tree, any idea opens as a full page written in plain words, and the whole brainstorm can be shared as one self-contained HTML file that opens in any browser.
 
 It was made for brainstorming with Claude in the CLI: the chat is linear, but ideas branch, and each fork has several alternatives. As you talk, Claude writes the questions and options to disk, and the map on screen follows. You can also edit the map yourself, and Claude sees your edits on its next reply.
 
@@ -11,11 +11,13 @@ It needs Python 3.9 or newer (standard library only) and a browser. Claude Code 
 The map is a tree that grows from left to right, with an editor panel on the right.
 
 - A card's **colour** shows where its idea stands: not started (grey), in progress (blue, with a half-filled circle: it has a Work log), needs a decision (amber: a question with options, none chosen), decided (teal), chosen (green), rejected (grey title, struck through) and parked (faded, dashed border); the topic is dark. Questions start with "?", and chosen or decided ideas with "✓". A card's tooltip (and what a screen reader says) names its stage and NEW in words.
-- The **legend** at the bottom left of the map (click to open it) counts the ideas of each colour; click a row to highlight those ideas, again or Escape to clear. The **?** button in the header explains the words (Focus, Work log, History, Stage, NEW, proposed options), the colours and every mark on the cards.
+- The **legend** at the bottom left of the map (click to open it) counts the ideas of each colour; click a row to highlight those ideas, again or Escape to clear. The **?** button in the header explains the words (Full page, Focus, Work log, History, Stage, NEW, proposed options), the colours and every mark on the cards.
 - **NEW** marks an idea added since you last opened the map in this browser that you have not opened yet; selecting it, or "Mark all seen" in the legend, clears the badge. The first visit marks nothing. It is kept in the browser's local storage only (without it there are no badges).
 - **Zoom** with the mouse wheel, pinch, or the keys `+` `−` `0` (fit, also the **Fit** button) and `F` (zoom to the selected idea and its children). Cards show their titles (up to two lines); zoomed in, they add the summary in two lines.
 - Every node with children can **fold** its branch with the small `−` / `+` button on its card.
-- Select a node and its card lifts above the others: a peek with up to three lines of title and five of summary. The panel on the right shows the same idea: its title, status and summary, which you edit in place (Enter saves; each stays one line in the file), and buttons to set the focus and to add a child question or option. **Edit text**, closed until you open it, holds the details and your notes as Markdown. The `⋯` menu has the rest: the file name, starting a new terminal on the idea, and **Delete…** (the idea with its descendants).
+- Select a node and its card lifts above the others: a peek with up to three lines of title and five of summary. The panel on the right shows the same idea: its title, status and summary, which you edit in place (Enter saves; each stays one line in the file), and buttons to open its full page, to set the focus and to add a child question or option. **Edit text**, closed until you open it, holds the details and your notes as Markdown. The `⋯` menu has the rest: the file name, starting a new terminal on the idea, and **Delete…** (the idea with its descendants).
+- **Open full page** shows the idea in a new tab, with its work log below (see [Full pages](#full-pages)).
+- **Export** in the header downloads the whole map as one HTML file (see [Sharing](#sharing)).
 
 ## Install
 
@@ -51,7 +53,8 @@ What happens:
 3. **Your edits**: change a status or write a note in the app. At the start of your next turn Claude is told which files you changed (the plugin's hook runs `changes` before every prompt and prints nothing when there is nothing new) and reads them before replying.
 4. **Open or resume**: point Claude at a folder or an exported `.html` file; it runs `import` if needed, starts the server and summarizes the open questions from `outline`.
 5. **Share**: Claude runs `export` and gives you the path of the `.html` file.
-6. **Branches**: mark the branch you are working on in the app, and Claude picks it up from the files instead of from a long chat. It keeps a short Work log in the idea and a dated History of what was done (see [Working in branches](#working-in-branches)).
+6. **Full pages**: say "expand <idea>", or press **Ask Claude to write it up** in the app, and Claude writes that idea out as a page (see [Full pages](#full-pages)).
+7. **Branches**: mark the branch you are working on in the app, and Claude picks it up from the files instead of from a long chat. It keeps a short Work log in the idea and a dated History of what was done (see [Working in branches](#working-in-branches)).
 
 Claude never edits the `## Notes` section of an idea and never deletes an idea (it marks it `rejected`).
 
@@ -71,13 +74,23 @@ python3 skills/ideamap/app/ideamap.py import my-topic.html          # turn an ex
 python3 skills/ideamap/app/ideamap.py context brainstorms/my-topic my-idea  # print the branch card of one idea
 python3 skills/ideamap/app/ideamap.py focus brainstorms/my-topic my-idea    # set the focus (without an id: show it; --clear removes it)
 python3 skills/ideamap/app/ideamap.py log brainstorms/my-topic my-idea -- "ran the check, it passed"  # add a dated entry to the idea's History
-python3 skills/ideamap/app/ideamap.py lint brainstorms/my-topic     # list ideas with missing sections and undecided questions
+python3 skills/ideamap/app/ideamap.py lint brainstorms/my-topic     # list ideas with missing sections, undecided questions and broken full pages
 ```
 
 - `serve` listens on 127.0.0.1 only, on the first free port from 8765 (`--port N` to choose, `--no-browser` to skip opening the browser, `--foreground` to run in the terminal). Running it again for the same folder reuses the running server and does not open another tab.
 - `changes` without a folder checks every folder directly under `./brainstorms/`. `changes <folder>` checks one folder, wherever it is. It prints nothing when there is nothing new.
 - `export` takes `-o <file>` to choose the output file, and `import` takes a folder as second argument (default `brainstorms/<name in the file>`).
-- `context`, `focus` and `log` take an idea's id (its file name without `.md`). `log` joins its words into one entry; put `--` before an entry that starts with `-`. `lint` prints nothing when all is well. See [Working in branches](#working-in-branches).
+- `context`, `focus` and `log` take an idea's id (its file name without `.md`). `log` joins its words into one entry; put `--` before an entry that starts with `-`. `lint` prints nothing when all is well; with an id it looks at that idea only, and also says when it has no full page. See [Working in branches](#working-in-branches).
+
+## Full pages
+
+The map and the panel stay short on purpose. **Open full page** shows an idea in full, in a new tab that prints cleanly: a short research proposal in plain words, with simple diagrams and a table that explains every symbol, and below it the work log, which starts with what is known now and goes on with the dated entries.
+
+- **The write-up is written on demand.** Press **Ask Claude to write it up** in the app: this records a request, and Claude writes the page on your next message, whatever that message says. Or say "expand <idea>" in the chat. Once there is a write-up the button says **Ask Claude to update it**. Without the plugin's hook Claude sees the request when it runs `changes`.
+- **Every idea has a page, also without a write-up.** It then shows the idea's summary and sections, and the work log.
+- **The work log is always current.** It is put together from the idea's `### Work log` and its History each time the page is opened; the line under the title says when the write-up was written and how many log entries came after it.
+- The write-up is a file, `pages/<id>.html` in the brainstorm folder, so commit it with the ideas. It holds only the body of the page; [page-guide.md](skills/ideamap/page-guide.md) says how Claude writes it. Deleting an idea leaves its page file, as it leaves its History.
+- **A page cannot run or load anything.** The folder may come from a repository you cloned, so ideamap keeps only a fixed list of tags and attributes, and tells the browser to run no scripts and load nothing from outside for these pages.
 
 ## Working in branches
 
@@ -108,7 +121,7 @@ The title is cleaned first (no line breaks or hidden characters, `"` becomes `'`
 
 **Which shells run it.** When a title or a path (the project, the plugin or the install path) has characters outside ASCII, a path has a `\` (written as `$'\x5c'`), or a title has a `\`, `$`, backtick or `!` (written as look-alikes), the command uses `$'\xHH'` escapes, which need bash, zsh or ksh: fish and tcsh refuse such a line (nothing runs), and dash passes the text `$\xHH` through unchanged. So for such a title use bash or zsh, or the "Open in new terminal" link.
 
-**History.** After a substantive result on an idea (an experiment run, an analysis finished, a decision reached), Claude records one line with `log <folder> <id> -- "<what was done and found>"`. The line goes to `history/<id>.md` next to the ideas: `- YYYY-MM-DD HH:MM · <commit or "no commit"> · <text>`, with the commit the project is at when it is a git repository (`<short hash> "<subject>"`, usually plus `(uncommitted changes)` when tracked files differ; a partial clone records only the commit hash). Only the `log` command writes there; commit the folder with the ideas to keep the record. An entry is cut at 300 characters, and an entry that would take the file past 200 KiB is refused with an error. History is the dated record and the Work log is the short summary: the branch card prints only `History: <n> entries, latest <YYYY-MM-DD HH:MM>`, never an entry's text, and the shared HTML export leaves History out.
+**History.** After a substantive result on an idea (an experiment run, an analysis finished, a decision reached), Claude records one line with `log <folder> <id> -- "<what was done and found>"`. The line goes to `history/<id>.md` next to the ideas: `- YYYY-MM-DD HH:MM · <commit or "no commit"> · <text>`, with the commit the project is at when it is a git repository (`<short hash> "<subject>"`, usually plus `(uncommitted changes)` when tracked files differ; a partial clone records only the commit hash). Only the `log` command writes there; commit the folder with the ideas to keep the record. An entry is cut at 600 characters, and an entry that would take the file past 200 KiB is refused with an error. History is the dated record and the Work log is the short summary: the branch card prints only `History: <n> entries, latest <YYYY-MM-DD HH:MM>`, never an entry's text. The full page of the idea shows every entry (see [Sharing](#sharing) for what an exported file holds).
 
 **Where the focus lives.** In a small state folder on your machine, never in a project or its repository: `$IDEAMAP_STATE_DIR` if set, else `$XDG_STATE_HOME/ideamap`, else `~/.local/state/ideamap`. It is outside every project, so a cloned repository can never set your focus. Delete the folder to reset it.
 
@@ -120,7 +133,7 @@ The title is cleaned first (no line breaks or hidden characters, `"` becomes `'`
 | question | `### Decision needed`, `### Criteria`, `### Recommendation` |
 | option | `### Hypothesis`, `### For / Against`, `### Cheapest test` |
 
-Any idea, not only an option, gets a `### Work log` (tried, learned, dead ends, next) once work on it starts. An older map calls it `### State of play`: that heading is read as the Work log everywhere, and Claude renames it when it next edits that idea. Claude writes the other sections when it creates an idea, one to three lines each. The shape is soft: ideamap loads and shows ideas without it, and only `lint` asks for it. `lint` lists the ideas that miss a section it asks for (`Problem` for the root; `Decision needed` and `Criteria` for a question; `Hypothesis`, `For / Against` and `Cheapest test` for an option), the questions that have options but none chosen, and the focused idea when it has no Work log (`<id>: focus has no work log`) (see [Review aids](#review-aids)). On a map written before this shape existed it lists every idea, while the map only marks an idea that has started the template. Claude runs `lint` before it calls a branch done.
+Any idea, not only an option, gets a `### Work log` (tried, learned, dead ends, next) once work on it starts. An older map calls it `### State of play`: that heading is read as the Work log everywhere, and Claude renames it when it next edits that idea. Claude writes the other sections when it creates an idea, one to three lines each. The shape is soft: ideamap loads and shows ideas without it, and only `lint` asks for it. `lint` lists the ideas that miss a section it asks for (`Problem` for the root; `Decision needed` and `Criteria` for a question; `Hypothesis`, `For / Against` and `Cheapest test` for an option), the questions that have options but none chosen, and the focused idea when it has no Work log (`<id>: focus has no work log`). On a map written before this shape existed it lists every idea. It also checks the full pages there are: missing sections, a missing diagram or caption, unclosed tags, and anything the app would remove. Claude runs `lint` before it calls a branch done.
 
 ### Good to know
 
@@ -162,20 +175,23 @@ Six more headless runs in three sessions (same client and model, scratch git pro
 
 ## Sharing
 
-`export` writes one file, `<slug>.html`, in the current directory. The slug is the folder name in lowercase letters, digits and hyphens (a folder named `My Ideas` gives `my-ideas.html`). It holds the app and every idea (not their History), so there is nothing else to send. It refuses to replace an existing file unless you pass `--overwrite`, because a copy saved from a browser may hold edits that the folder does not have.
+`export` writes one file, `<slug>.html`, in the current directory. The slug is the folder name in lowercase letters, digits and hyphens (a folder named `My Ideas` gives `my-ideas.html`). It holds the app, every idea and every full page that Claude has written, so there is nothing else to send. **Export** in the app's header downloads the same file. It refuses to replace an existing file unless you pass `--overwrite`, because a copy saved from a browser may hold edits that the folder does not have.
+
+**Before you send it outside your project:** A full page in an exported file includes that idea's work log with its dates and commit messages. The History of an idea without a write-up is left out.
 
 Recipients open the file in any browser. No server, install or network is needed.
 
+- Full pages open in a new tab, as they were when the file was exported. They cannot be changed in the file.
 - Edits are kept in memory, with an "unsaved changes" indicator and a warning before the page is closed.
 - They are also backed up in the browser's local storage; reopening the same file offers to restore them. Two tabs with the same file share one backup.
 - **Save** writes a new copy of the file with the edits embedded. In Chrome and Edge the first Save opens a file dialog and later Saves write into that file, in place; in Safari and Firefox it downloads a new `.html` file.
 - Each Save by download leaves the backup of the file you opened in the browser's local storage (it is offered again if you reopen that file), and pages opened from disk (`file://`) share that storage. When it is full the page says it can't keep a backup; clearing the site data for local files removes the old ones.
 
-To continue with Claude, or to get plain files again, run `import` on the file. `import` never merges: it refuses a folder that already holds any `.md` file unless you pass `--overwrite`, which replaces the idea files (`<id>.md`) in that folder with the ones from the file and leaves other files (a `Readme.md`, the `.ideamap-*` files) alone. Nothing is changed unless the whole file is valid.
+To continue with Claude, or to get plain files again, run `import` on the file. `import` never merges: it refuses a folder that already holds any `.md` file unless you pass `--overwrite`, which replaces the idea files (`<id>.md`) in that folder with the ones from the file and leaves other files (a `Readme.md`, the `.ideamap-*` files) alone. Full pages come back as `pages/<id>.html`; a page in the folder is replaced only if the file brings one for that idea. Nothing is changed unless the whole file is valid.
 
 ## File format
 
-One file per idea, in a flat folder; the file name is the id (`a-z`, `0-9`, `-`). A brainstorm needs exactly one `root.md`.
+One file per idea, in a flat folder; the file name is the id (`a-z`, `0-9`, `-`). Two folders next to the ideas hold their full pages (`pages/<id>.html`) and their dated record (`history/<id>.md`). A brainstorm needs exactly one `root.md`.
 
 ```markdown
 ---

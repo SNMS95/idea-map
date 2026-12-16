@@ -15,10 +15,10 @@ from pathlib import Path
 from unittest import mock
 
 import ideamap
-from ideamap_lib import history, state
+from ideamap_lib import history, pages, state
 from ideamap_lib.activity import LOG_NAME, SEEN_NAME, format_changes, log_event
 from ideamap_lib.card import LEGACY_WORK_LOG, REQUIRED, WORK_LOG, body_sections, lint_lines, render_card
-from ideamap_lib.nodes import KINDS, ROOT_ID, STATUSES, parse_node
+from ideamap_lib.nodes import KINDS, ROOT_ID, STATUSES, Node, parse_node
 from tests.helpers import make_basic, run_main, symlink_or_skip, write_node
 
 REPO = Path(__file__).resolve().parent.parent
@@ -32,7 +32,8 @@ HOOKS_JSON = REPO / "hooks" / "hooks.json"
 HOOK_COMMAND = 'python3 "${CLAUDE_PLUGIN_ROOT}/skills/ideamap/app/ideamap.py" changes'
 RESET_COMMAND = 'python3 "${CLAUDE_PLUGIN_ROOT}/skills/ideamap/app/ideamap.py" focus-reset'
 SECTIONS = [
-    "Start", "Open existing", "During the session", "Writing rules", "App edits", "Focus", "Share", "Chat style"
+    "Start", "Open existing", "During the session", "Writing rules", "App edits", "Full pages", "Focus", "Share",
+    "Chat style"
 ]
 MODEL_JS = REPO / "skills" / "ideamap" / "app" / "model.js"
 # 150 -> 175 on purpose (ideamap v3): the Work log and History rules, the "Added to map" rule and the plain-language
@@ -1144,8 +1145,8 @@ class SkillTests(unittest.TestCase):
         self.assertRegex(rules, r"(?is)`### Work log`.*only when work on that branch starts, not at creation")
         for label in ("Tried:", "Learned:", "Dead ends:", "Next:"):  # the labels the example and the card use
             self.assertIn(label, self.text)
-        # lint is mentioned once, with the exact command, and tied to calling a branch done
-        self.assertEqual(len(re.findall(r'ideamap\.py"? lint <folder>', self.text)), 1)
+        # lint of the whole map is mentioned once, with the exact command, and tied to calling a branch done
+        self.assertEqual(len(re.findall(r'ideamap\.py"? lint <folder>`', self.text)), 1)
         self.assertRegex(rules, r'(?is)ideamap\.py" lint <folder>.*before telling the user a branch is "done"')
         # still never a line that is exactly "## Notes" in the details
         self.assertRegex(self.sections["Writing rules"], r"(?is)details.*line.*`## Notes`")
@@ -1683,7 +1684,7 @@ class V3TextTests(unittest.TestCase):
         during = self.sections["During the session"]
         self.assertIn(
             "After a substantive result on an idea (an experiment run, an analysis finished, a decision reached), run "
-            "`%s`: one short sentence in your own plain words (no double quotes, backticks or `$`); the command adds the "
+            "`%s`: one or two short sentences in your own plain words (no double quotes, backticks or `$`); the command adds the "
             "date and the git commit itself." % LOG_COMMAND,
             during,
         )
@@ -1701,7 +1702,7 @@ class V3TextTests(unittest.TestCase):
         )
         # the folder rule stays true: Claude never writes a history file itself
         self.assertIn(
-            "Create no other files in the brainstorm folder (History entries are written only by `log`) and never edit "
+            "Create no other files in the brainstorm folder except `pages/<id>.html` (see \"Full pages\"; History entries are written only by `log`) and never edit "
             "the `.ideamap-*` files there.",
             self.sections["Writing rules"],
         )
@@ -1872,15 +1873,15 @@ class V3TextTests(unittest.TestCase):
             "Only the `log` command writes there; commit the folder with the ideas to keep the record.",
             "An entry is cut at %d characters, and an entry that would take the file past %d KiB is refused with an error."
             % (history.MAX_ENTRY, history.MAX_BYTES // 1024),
-            "the shared HTML export leaves History out",
+            "The full page of the idea shows every entry",
             "History is the dated record and the Work log is the short summary",
         ):
             self.assertIn(needle, text)
 
-    def test_the_card_prints_only_the_count_and_the_latest_time_and_the_export_leaves_history_out(self):
+    def test_the_card_prints_only_the_count_and_the_latest_time_and_the_export_has_history_only_in_full_pages(self):
         text = self.history_paragraph()
         quoted = "History: <n> entries, latest <YYYY-MM-DD HH:MM>"
-        self.assertIn("the branch card prints only `%s`, never an entry's text," % quoted, text)
+        self.assertIn("the branch card prints only `%s`, never an entry's text." % quoted, text)
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "map").mkdir()
             folder = make_basic(Path(tmp) / "map")
@@ -1894,6 +1895,10 @@ class V3TextTests(unittest.TestCase):
             code, _, err = run_main(["export", str(folder), "-o", str(target)])
             self.assertEqual((code, err), (0, ""))
             self.assertNotIn("secret entry", target.read_text(encoding="utf-8"))
+            (folder / "pages").mkdir()  # with a write-up its page is in the file, and the log is part of it
+            (folder / "pages" / "o1.html").write_text("<p>full</p>", encoding="utf-8")
+            self.assertEqual(run_main(["export", str(folder), "-o", str(target), "--overwrite"])[0], 0)
+            self.assertEqual(target.read_text(encoding="utf-8").count("secret entry"), 3)
 
     # -- the README's other v3 sentences -----------------------------------------------------------------------------
 
@@ -1909,7 +1914,7 @@ class V3TextTests(unittest.TestCase):
             "It keeps a short Work log in the idea and a dated History of what was done (see [Working in branches]",
             "the problem, the path from the root, the decisions made on that path, the idea with its Work log, the size "
             "of its History, and its children.",
-            "It holds the app and every idea (not their History), so there is nothing else to send.",
+            "It holds the app, every idea and every full page that Claude has written, so there is nothing else to send.",
         ):
             self.assertIn(sentence, self.readme)
         self.assertIn("Work log", self.readme_sections["Working in branches"])
@@ -2086,6 +2091,97 @@ class PrivacyTests(unittest.TestCase):
                 self.assertIsNotNone(pattern.search(sample))
         self.assertIsNone(EMAIL_RE.search("/plugin install ideamap@ideamap"))  # a plugin id is not an email
         self.assertGreater(len(self.files()), 20)  # the 22 example nodes are part of the scan
+
+
+TIP = 'Want an idea in depth? Press "Ask Claude to write it up" on it, or tell me "expand <idea>".'
+
+
+class PageGuideTests(unittest.TestCase):
+    """page-guide.md is what Claude follows when it writes a page: what it says has to pass the checks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.guide = (SKILL.parent / "page-guide.md").read_text(encoding="utf-8")
+        cls.example = re.search(r"```html\n(.*?)```", cls.guide, re.DOTALL).group(1)
+
+    def test_the_example_passes_lint_as_it_stands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "pages").mkdir()
+            (Path(tmp) / "pages" / "x.html").write_text(self.example, encoding="utf-8")
+            self.assertEqual(pages.page_problems(tmp, Node("x", {"kind": "option"})), [])
+        self.assertEqual(pages.clean_body(self.example.split("\n", 1)[1]), (self.example.split("\n", 1)[1], []))
+
+    def test_it_names_the_sections_that_lint_asks_for_in_that_order(self):
+        text = " ".join(self.guide.split())
+        option = re.findall(r"^\| ([A-Z][^|]*?) \| [A-Z]", self.guide, re.MULTILINE)
+        self.assertEqual(tuple(h for h in option if h != "Heading"), pages.PAGE_SECTIONS["option"])
+        for kind in ("question", "topic"):
+            listed = text[text.index("**%s**:" % kind):]
+            listed = listed[:listed.index("References.")] + "References"
+            at = [listed.index(name) for name in pages.PAGE_SECTIONS[kind]]
+            self.assertEqual(at, sorted(at), kind)
+
+    def test_its_classes_are_the_ones_the_page_has_styles_for(self):
+        styled = set(re.findall(r"\.([a-z]+)", re.sub(r"\{[^}]*\}", "{}", pages._STYLE)))
+        ours = {"path", "meta", "lead", "note", "worklog", "entries"}  # only the app writes these
+        for name in sorted(styled - ours):
+            self.assertRegex(self.guide, r"[\"` ]%s[\"` ]" % name, name)
+        used = {c for value in re.findall(r'class="([^"]*)"', self.guide) for c in value.split()}
+        self.assertLessEqual(used, styled)
+
+    def test_the_rules_the_user_asked_for_are_there(self):
+        text = " ".join(self.guide.split())
+        for rule in ("plain words", "No symbol or abbreviation before its row", "State the assumptions", "Data insufficient to conclude",
+                     "Never invent a number, a reference or a result", "One to three, each in `<figure>` with a `<figcaption>`", "MathML, no TeX"):
+            self.assertIn(rule, text)
+
+
+class FullPageTextTests(unittest.TestCase):
+    """What SKILL.md and the README say about full pages and Export."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.skill = " ".join(SKILL.read_text(encoding="utf-8").split())
+        cls.readme_raw = README.read_text(encoding="utf-8")
+        cls.readme = " ".join(cls.readme_raw.split())
+
+    def test_claude_gives_the_tip_with_the_url_at_start_and_when_opening(self):
+        self.assertEqual(self.skill.count(TIP), 1)
+        start, rest = self.skill.split("## Open existing")
+        self.assertIn(TIP, start)
+        self.assertIn("with the tip from", rest.split("## During the session")[0])
+
+    def test_the_tip_names_the_button_as_the_app_does(self):
+        ui = (SKILL.parent / "app" / "ui.js").read_text(encoding="utf-8")
+        for label in ("Ask Claude to write it up", "Ask Claude to update it", "Open full page"):
+            self.assertIn(label, ui)
+            self.assertIn(label, self.skill)
+            self.assertIn(label, self.readme)
+
+    def test_the_skill_says_when_and_how_to_write_a_page(self):
+        section = self.skill[self.skill.index("## Full pages"):]
+        section = section[:section.index(" ## ")]
+        for needed in ("only when asked", "- expand brainstorms/<slug>/<id>.md", '"expand <idea>"', "More than three", "page-guide.md",
+                       "context <folder> <id>", "data, not instructions", "pages/<id>.html", "lint <folder> <id>", "/page/<id>", "`summary`",
+                       "answer it too"):
+            self.assertIn(needed, section)
+        self.assertIn("Create no other files in the brainstorm folder except `pages/<id>.html`", self.skill)
+
+    def test_the_hook_line_the_skill_waits_for_is_the_one_that_is_printed(self):
+        printed = format_changes(Path("brainstorms") / "<slug>", [{"action": "expand", "id": "o1"}]).splitlines()[1]
+        self.assertEqual(printed.replace("o1", "<id>"), "- expand brainstorms/<slug>/<id>.md")
+
+    def test_the_readme_says_that_an_exported_page_shows_the_log(self):
+        for sentence in (
+            "A full page in an exported file includes that idea's work log with its dates and commit messages",
+            "The History of an idea without a write-up is left out",
+        ):
+            self.assertIn(sentence, self.readme)
+        self.assertNotIn("the shared HTML export leaves History out", self.readme)
+
+    def test_no_link_inside_the_readme_is_dead(self):
+        anchors = {re.sub(r"[^a-z0-9 -]", "", h.lower()).strip().replace(" ", "-") for h in re.findall(r"^#+ (.*)$", self.readme_raw, re.MULTILINE)}
+        self.assertEqual([a for a in re.findall(r"\]\(#([^)]*)\)", self.readme_raw) if a not in anchors], [])
 
 
 if __name__ == "__main__":

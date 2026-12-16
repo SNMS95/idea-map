@@ -81,7 +81,7 @@ Removing the zoom buttons and moving the marks list go beyond what you picked; s
 
 **Export and import** (`share.py`, `model.js`, `store.js`)
 - The data block gains an optional `pages: {id: {top, body, bottom}}` for ideas with a write-up; `format` stays 1 and older files still import.
-- The shared file opens a page in a new tab inside a fully sandboxed iframe. Saving in the browser keeps the pages.
+- The shared file opens a page in a new tab as a document of its own (a `blob:` address). Every page carries a policy in its head that blocks scripts and all loading, and its body was cleaned at export. (Changed while building: the first plan was a sandboxed iframe, but a browser prints only the visible part of one.) Saving in the browser keeps the pages.
 - `import` checks each body like any untrusted value and restores it through the existing all-or-nothing staging.
 - **Privacy:** an exported full page includes that idea's dated log and commit subjects. Today's export leaves History out. The README and the button's tooltip will say so.
 
