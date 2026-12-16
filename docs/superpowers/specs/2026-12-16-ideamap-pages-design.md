@@ -1,6 +1,6 @@
 # ideamap v4: a full page for each idea, and a cleaner map
 
-Status: approved by the user, 2026-12-16. Builds on v3 (`main`, 653394b) and replaces `2026-12-01-ideamap-explanations-design.md`.
+Status: approved by the user, 2026-12-16. Builds on v3.
 
 ## Context
 
@@ -12,7 +12,7 @@ Opening an idea today shows a one-line summary and three terse sections in a cro
 - **Keep the name** ideamap.
 - **Export** is a button that gives the interactive HTML file, full pages included.
 
-This replaces the unapproved draft `2026-12-01-ideamap-explanations-design.md`. The `2026-12-03` handoff draft (a hook that keeps the Work log current) stays separate. It would be a good next step, because the new page shows that log.
+The `2026-12-03` handoff draft (a hook that keeps the Work log current) stays separate. It would be a good next step, because the new page shows that log.
 
 ## What you will see
 
