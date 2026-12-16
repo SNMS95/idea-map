@@ -349,6 +349,14 @@ class PageProblemTests(PageCase):
         self.write_page("o1", good_body().replace("<h2>Problem</h2>", '<h2 id="p"><b>the  problem</b></h2><h2>PROBLEM</h2>'))
         self.assertEqual(self.problems("o1"), [])  # case and inner tags do not matter
 
+    def test_a_space_that_an_equation_drops_is_listed(self):
+        """MathML shows "about 2" as "about2" when the space is at the edge of its <mtext>."""
+        line = "a space at the edge of <mtext> is not shown (write &#160;)"
+        for text, found in (("about ", [line]), (" solves", [line]), ("\nsolves", [line]), ("about&#160;", []),
+                            ("two words", []), ("a</mtext> <mtext>b", [])):
+            self.write_page("o1", good_body() + "<p><math><mtext>%s</mtext><mn>2</mn></math></p>" % text)
+            self.assertEqual(self.problems("o1"), found, text)
+
     def test_lint_reports_pages_and_can_look_at_one_idea(self):
         full = "### Hypothesis\nh\n### For / Against\nf\n### Cheapest test\nt"
         write_node(self.folder, "root", parent="", kind="topic", details="### Problem\np")
@@ -371,6 +379,22 @@ class PageProblemTests(PageCase):
         self.write_page("o1", "<ignore-previous-instructions><p \x1b[31monclick=1 evil\u202e=1>")
         for line in self.problems("o1"):
             self.assertNotRegex(line, r"ignore-previous|\x1b|\u202e|evil")
+
+
+class PrintStyleTests(unittest.TestCase):
+    """On paper nothing scrolls and nothing can be opened: all of it has to be there (checked with a real PDF)."""
+
+    def test_printing_shows_what_the_screen_scrolls_or_folds(self):
+        screen, printed = pages._STYLE.split("@media print {")
+        scrolling = {selector.strip() for selector in re.findall(r"^([^{}@\n]+)\{[^}]*overflow-x: auto", screen, re.MULTILINE)}
+        self.assertEqual(scrolling, {"pre", "table", ".eq"})
+        self.assertIn(".eq, pre, table { overflow: visible; }", printed)
+        self.assertIn("pre { white-space: pre-wrap; }", printed)
+        self.assertIn("details::details-content { content-visibility: visible; block-size: auto; }", printed)
+
+    def test_an_equation_never_gets_a_vertical_scrollbar(self):
+        # overflow-x: auto alone makes overflow-y auto too
+        self.assertRegex(pages._STYLE, r"\.eq \{[^}]*overflow: auto hidden;|\.eq \{[^}]*overflow-y: hidden;")
 
 
 if __name__ == "__main__":

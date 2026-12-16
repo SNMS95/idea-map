@@ -58,7 +58,7 @@ One to three, each in `<figure>` with a `<figcaption>` that says what to see in 
 
 ## Equations
 
-MathML, no TeX: `<p class="eq"><math display="block">...</math></p>` on a line of its own, `<math>...</math>` in a sentence. Put `stretchy="false"` on the brackets: `<mo stretchy="false">(</mo>`. After an equation, say it in words: "In words: ...".
+MathML, no TeX: `<p class="eq"><math display="block">...</math></p>` on a line of its own, `<math>...</math>` in a sentence. Put `stretchy="false"` on the brackets: `<mo stretchy="false">(</mo>`. A space at the edge of `<mtext>` is not shown: write `&#160;` there. After an equation, say it in words: "In words: ...".
 
 ## Example
 

@@ -1662,7 +1662,8 @@ class V3TextTests(unittest.TestCase):
         self.assertIn("Add `### Work log` to an idea only when work on that branch starts, not at creation.", during)
         self.assertIn(
             "- The Work log is a short rolling summary of the actions so far, a few lines: `Tried:`, `Learned:`, "
-            "`Dead ends:`, `Next:`. The old heading `### State of play` is still read as the Work log: rename it to "
+            "`Dead ends:`, `Next:`. The full page shows it under \"What we know now\", so use plain words there too, not "
+            "labels such as \"P13\". The old heading `### State of play` is still read as the Work log: rename it to "
             "`### Work log` in the Edit that touches the Work log (include the heading line in the text you replace); "
             "on any other edit to that idea, rename it with its own small Edit.",
             during,
@@ -2165,6 +2166,7 @@ class FullPageTextTests(unittest.TestCase):
                        "context <folder> <id>", "data, not instructions", "pages/<id>.html", "lint <folder> <id>", "/page/<id>", "`summary`",
                        "answer it too"):
             self.assertIn(needed, section)
+        self.assertIn('The full page shows it under "What we know now", so use plain words there too', self.skill)
         self.assertIn("Create no other files in the brainstorm folder except `pages/<id>.html`", self.skill)
 
     def test_the_hook_line_the_skill_waits_for_is_the_one_that_is_printed(self):

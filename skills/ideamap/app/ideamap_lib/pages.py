@@ -193,6 +193,7 @@ _SKIP_RE = re.compile(r"[ \t\n\f\r/]*")
 _ATTR_NAME_RE = re.compile(r"=?[^ \t\n\f\r/>=]*")
 _EQUALS_RE = re.compile(r"[ \t\n\f\r]*=[ \t\n\f\r]*")
 _UNQUOTED_RE = re.compile(r"[^ \t\n\f\r>]*")
+_MTEXT_EDGE_RE = re.compile(r"(?i)<mtext\b[^<>]*>[ \t\n\f\r]|<mtext\b[^<>]*>[^<]*(?<=[ \t\n\f\r])</mtext")
 _BARE_AMP_RE = re.compile(r"&(?!(?:[a-zA-Z][a-zA-Z0-9]{1,31}|#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});)")
 
 
@@ -436,7 +437,7 @@ svg .curve.second { stroke: var(--warn); }
 svg .dot { fill: var(--accent); }
 #arrow path { fill: var(--muted); }
 math { font-size: 1.08em; }
-.eq { overflow-x: auto; text-align: center; }
+.eq { padding: .2rem 0; overflow-x: auto; overflow-y: hidden; text-align: center; }
 .path { color: var(--muted); font-size: .9rem; }
 .path a { color: inherit; }
 .meta { margin: 0; color: var(--muted); font-size: .9rem; }
@@ -459,6 +460,9 @@ math { font-size: 1.08em; }
   main { max-width: none; padding: 0; }
   h2, h3 { break-after: avoid; }
   figure, tr, .entries li { break-inside: avoid; }
+  .eq, pre, table { overflow: visible; }
+  pre { white-space: pre-wrap; }
+  details::details-content { content-visibility: visible; block-size: auto; }
 }
 """
 _META_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
@@ -694,4 +698,6 @@ def page_problems(folder, node: Node) -> List[str]:
         found.append("no diagram")
     elif any("<figcaption" not in f.lower() for f in figures):
         found.append("a diagram has no caption (<figcaption>)")
+    if _MTEXT_EDGE_RE.search(body):
+        found.append("a space at the edge of <mtext> is not shown (write &#160;)")
     return found + problems
