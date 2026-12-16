@@ -1,8 +1,7 @@
 """Idea sections, lint and the branch card for ideamap.
 
-An idea file's body is a loose template of ``### `` sections. ``lint_lines`` reports what is missing (and, with
-``needs_review``, what changed since the user reviewed it), and ``render_card`` rebuilds a branch's context from
-the files: the path from the root, the decisions on it, the idea itself with its Work log (the section was called
+An idea file's body is a loose template of ``### `` sections. ``lint_lines`` reports what is missing, and
+``render_card`` rebuilds a branch's context from the files: the path from the root, the decisions on it, the idea itself with its Work log (the section was called
 State of play before, and that heading is still read everywhere), the size of its History, and its children.
 
 The text in an idea file can come from anyone (a cloned repository, a shared file), and the card is printed
@@ -10,11 +9,9 @@ in front of Claude, so every piece of it is untrusted data: control, format and 
 dropped (``safe_line`` / ``safe_block``), every part has a size cap, the whole card has one budget, and it
 is framed by two lines carrying a random nonce that no file text can know or repeat.
 """
-import math
 import os
 import re
 import unicodedata
-from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -28,11 +25,6 @@ REQUIRED = {
 }  # type: Dict[str, Tuple[str, ...]]
 WORK_LOG = "Work log"  # a template section, but never required
 LEGACY_WORK_LOG = "State of play"  # its old name: a section under either heading is the Work log
-CONFIDENCES = ("low", "medium", "high")  # the values of the optional `confidence` field the card shows
-REVIEW_TOLERANCE = 5.0  # seconds: a save writes `reviewed` (whole seconds) just before the file's mtime
-_STAMP_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\Z")
-_STAMP_FORMAT = "%Y-%m-%dT%H:%M:%S"
-STAMP_YEARS = (1970, 9998)  # the years a `reviewed` or `created` stamp may have (inclusive); see `_stamp_seconds`
 
 DEFAULT_BUDGET = 6000  # characters in a whole card, frame lines included
 DETAILS_LIMIT = 1500
@@ -254,8 +246,8 @@ def render_card(
 ) -> str:
     """The branch card of idea `node_id`: its context, rebuilt from the files, as one block of text.
 
-    Layout: the problem (root), the path from the root, the decisions made on that path, the idea (with its
-    confidence when that is low, medium or high), its details and Work log, one line with the number of History
+    Layout: the problem (root), the path from the root, the decisions made on that path, the idea, its details and
+    Work log, one line with the number of History
     entries and the time of the latest (never their text; no line without entries), its children, and where its file
     is; between two frame lines with a random nonce. Free text (the details and the Work log) is indented, so that
     only the frame lines and the fixed labels start at column 0. The whole card costs at most `budget`, closing
@@ -317,8 +309,6 @@ def render_card(
     kids = tree.children[node_id]
     header = "ideamap branch card: %s / %s" % (_shown_path(Path(folder)), safe_line(node_id, ID_LIMIT))
     idea = "Idea: " + describe(node, IDEA_LINE_LIMIT, with_summary=False)
-    # only one of three fixed words is ever printed, never the field's own text
-    confidence = "Confidence: " + node.fields["confidence"] if node.fields.get("confidence") in CONFIDENCES else ""
 
     def build(children_shown: int, details_limit: int, short_path: bool, with_decisions: bool) -> List[str]:
         lines = [header, problem, "Path (root to this idea):"]
@@ -328,8 +318,6 @@ def render_card(
             lines.append("Decisions on this path:")
             lines.extend(decisions)
         lines.append(idea)
-        if confidence:
-            lines.append(confidence)
         if details_limit > 0:
             if details_limit not in details_by_limit:
                 details_by_limit[details_limit] = _indent(safe_block(details_rest, details_limit))
@@ -372,54 +360,12 @@ def render_card(
     return "\n".join([first] + ([kept] if kept else []) + [marker, last])
 
 
-def _stamp_seconds(value: str) -> Optional[float]:
-    """The epoch seconds of a local ``YYYY-MM-DDTHH:MM:SS`` stamp, or None for anything else.
-
-    Only the years `STAMP_YEARS` count (as in model.js): outside them ``datetime.timestamp()`` fails in some
-    time zones (year 1, or 9999 east of UTC), and the browser would read the stamp when lint does not. Inside
-    them it converts on platforms where naive local times do, which is not every one: on Windows, east of UTC,
-    the first hours of 1970 fail (OSError), and such a stamp counts as missing.
-    """
-    if not _STAMP_RE.match(value) or not STAMP_YEARS[0] <= int(value[:4]) <= STAMP_YEARS[1]:
-        return None
-    try:
-        return datetime.strptime(value, _STAMP_FORMAT).timestamp()
-    except (ValueError, OverflowError, OSError):
-        return None
-
-
-def needs_review(node: Node, root: Optional[Node]) -> bool:
-    """Whether the user should look at `node` again (a mirror of model.js's needsReview; see its rules).
-
-    `reviewed` is when the user last looked at an idea (set by the app, never by Claude); the root's is the
-    brainstorm's baseline ("Mark all reviewed"). Flagged when (a) the file changed (``Node.mtime``) more than
-    `REVIEW_TOLERANCE` seconds after the later of the idea's own and the root's `reviewed`, or (b) the idea
-    has no `reviewed` and was `created` after the root's. An invalid own `reviewed` never flags; without any
-    `reviewed` (an older brainstorm) nothing is flagged. A node without a file time (mtime 0) only has (b).
-    """
-    own = node.fields.get("reviewed", "")
-    own_at = _stamp_seconds(own) if own else None
-    if own and own_at is None:
-        return False
-    base_at = _stamp_seconds(root.fields.get("reviewed", "")) if root is not None else None
-    known = [t for t in (own_at, base_at) if t is not None]
-    if not known:
-        return False
-    mtime = node.mtime
-    if isinstance(mtime, (int, float)) and math.isfinite(mtime) and mtime > 0 and mtime > max(known) + REVIEW_TOLERANCE:
-        return True
-    if own or base_at is None:
-        return False
-    created_at = _stamp_seconds(node.created)
-    return created_at is not None and created_at > base_at
-
-
 SETTLED_STATUSES = ("chosen", "rejected", "parked")  # a question with one of these is no longer waiting for a decision
 
 
 def is_pending_decision(node: Node, kids: List[Node]) -> bool:
     """Whether `node` is a decision still to make: a question whose own status is open (a missing or unknown status
-    counts as open), with children, none of them chosen. The same rule as the app's pendingDecisions and its
+    counts as open), with children, none of them chosen. The same rule as the app's
     "Needs a decision" stage (both are held to tests/fixtures/pending_cases.json)."""
     return (node.kind == "question" and node.status not in SETTLED_STATUSES and bool(kids)
             and not any(kid.status == "chosen" for kid in kids))
@@ -428,10 +374,9 @@ def is_pending_decision(node: Node, kids: List[Node]) -> bool:
 def lint_lines(nodes: List[Node], focus_id: Optional[str] = None) -> List[str]:
     """What is incomplete in the brainstorm, one ``- <id>: <what>`` line each (nothing when all is well).
 
-    Missing template sections, open questions that have options but no chosen one (`is_pending_decision`), for
-    the focused idea only a missing Work log (`split_work_log`: either heading), and ideas changed since the user
-    reviewed them (`needs_review`, with the file times the loader read). Within each kind of line the order is by id. Raises
-    `NoRootError` when there is no root.
+    Missing template sections, open questions that have options but no chosen one (`is_pending_decision`), and for
+    the focused idea only a missing Work log (`split_work_log`: either heading). Within each kind of line the order
+    is by id. Raises `NoRootError` when there is no root.
     """
     by_id = {n.id: n for n in nodes}
     tree = build_tree(nodes)
@@ -446,8 +391,4 @@ def lint_lines(nodes: List[Node], focus_id: Optional[str] = None) -> List[str]:
             lines.append("- %s: decision pending (no chosen option)" % safe_line(node_id, ID_LIMIT))
     if focus_id is not None and focus_id in by_id and not split_work_log(by_id[focus_id].details)[0]:
         lines.append("- %s: focus has no work log" % safe_line(focus_id, ID_LIMIT))
-    root = by_id[tree.root]
-    for node_id in ids:
-        if needs_review(by_id[node_id], root):
-            lines.append("- %s: changed since reviewed" % safe_line(node_id, ID_LIMIT))
     return lines

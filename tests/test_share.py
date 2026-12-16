@@ -24,7 +24,7 @@ SKELETON = (
     '%s\n</body></html>\n'
 )
 APP_ROOT = Path(__file__).resolve().parent.parent / "skills" / "ideamap" / "app"
-SCRIPTS = ["vendor/d3.min.js", "vendor/marked.min.js", "model.js", "store.js", "ui.js"]
+SCRIPTS = ["vendor/d3.min.js", "model.js", "store.js", "ui.js"]
 DOUBLE_ESCAPE = re.compile(r"<!--(?:(?!-->).)*?<script[\s/>]", re.IGNORECASE | re.DOTALL)
 
 
@@ -184,11 +184,11 @@ class ExportTests(ExportCase):
         parser = PageParser()
         parser.feed(self.export_text())
         parser.close()
-        self.assertEqual((parser.script_starts, parser.script_ends), (6, 6))  # d3, marked, model, store, ui, data
+        self.assertEqual((parser.script_starts, parser.script_ends), (5, 5))  # d3, model, store, ui, data
         data_block, bodies = parser.bodies[0], parser.bodies[1:]
         self.assertNotIn("<", data_block)
         self.assertIn("hostile", data_block)
-        self.assertEqual(len(bodies), 5)
+        self.assertEqual(len(bodies), 4)
         for name, body in zip(SCRIPTS, bodies):
             self.assertIsNone(DOUBLE_ESCAPE.search(body), name + ": a '<!--' + '<script' would swallow </script>")
             self.assertIsNone(re.search(r"</script", body, re.IGNORECASE), name)

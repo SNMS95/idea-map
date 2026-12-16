@@ -3,16 +3,14 @@
  * A mirror of skills/ideamap/app/ideamap_lib/nodes.py (build_tree, descendants,
  * slugify_unique, clean_value, now_iso), needed because the standalone (shared-file)
  * mode has no server. Keep both sides in step: tests/js/model.test.js and
- * tests/test_nodes.py pin the same cases. missingSections mirrors card.py's missing_sections
- * (both are held to tests/fixtures/sections_cases.json), needsReview mirrors card.py's needs_review (both
- * are held to tests/fixtures/review_cases.json). The start-command helpers quote the
+ * tests/test_nodes.py pin the same cases. The start-command helpers quote the
  * project path for the "Open in new terminal" / "Copy start command" actions. The map helpers
  * (detailLevel, wheelDelta, wrapText, fitView, placePeek, the zoom constants and the card geometry) are
  * ui.js's layout math. workLogOf mirrors card.py's split_work_log (both are held to
- * tests/fixtures/worklog_cases.json); stageOf, confidenceOf and the STAGES / CONFIDENCES / MARKS / HELP
- * tables are what the map's colours, its legend and its help panel show; unseenIds / parseSeen /
- * rememberSeen are the NEW badge's bookkeeping. splitDetails / joinDetails (byte-exact: join(split(x)) === x),
- * trimParts, workLogIndex, appendWorkLog and sectionHint are what the editor's section boxes are built on.
+ * tests/fixtures/worklog_cases.json); stageOf and the STAGES / MARKS / HELP tables are what the map's
+ * colours, its legend and its help panel show; unseenIds / parseSeen / rememberSeen are the NEW badge's
+ * bookkeeping. splitDetails / joinDetails (byte-exact: join(split(x)) === x) are what the save-conflict
+ * merge (mergeDetailsReport) is built on.
  *
  * Works as a plain <script src="model.js"> (window.IdeamapModel) and under Node
  * (module.exports). A node is {id, fields: {...}, details, notes, mtime?}.
@@ -136,7 +134,6 @@
   var FIT_MAX = 2.2;               // fit-to-view never zooms a small map in further than this
   var SELECT_SCALE = 1.6;          // "zoom to the selected idea" (F): a summary-level close-up
   var SUMMARY_SCALE = 1.1;         // from here cards show two lines of summary
-  var NOTES_SCALE = 2.2;           // from here they also show the notes count and the incomplete mark
 
   function freeze(value) {
     if (value && typeof value === "object" && !Object.isFrozen(value)) {
@@ -148,7 +145,7 @@
 
   // The card geometry ui.js draws with (map units). One card height per detail level, the same for every
   // card (so the layout never moves on zoom): up to TITLE_LINES title lines, plus `summaryRows` summary lines
-  // at the "summary" and "notes" levels. The tallest card is MIN_GAP shorter than the vertical step, so
+  // at the "summary" level. The tallest card is MIN_GAP shorter than the vertical step, so
   // siblings never touch; tests/js/model.test.js holds these relations.
   var NODE_SIZE = freeze([82, 240]);   // [vertical step between siblings, horizontal step per depth]
   var CARD_W = 200;
@@ -168,9 +165,7 @@
 
   /** Zoom scale -> how much of a node the map shows. */
   function detailLevel(k) {
-    if (k < SUMMARY_SCALE) return "titles";
-    if (k < NOTES_SCALE) return "summary";
-    return "notes";
+    return k < SUMMARY_SCALE ? "titles" : "summary";
   }
 
   /**
@@ -388,11 +383,6 @@
    * Unicode-aware trim()/\s/toLowerCase(): only ASCII blanks are stripped and only A-Z lowercased.
    */
 
-  var SECTION_REQUIRED = new Map([ // a Map: a kind such as "constructor" is not a lookup of Object.prototype
-    ["option", ["Hypothesis", "For / Against", "Cheapest test"]],
-    ["question", ["Decision needed", "Criteria"]],
-    ["topic", ["Problem"]]
-  ]);
   var FENCE = "```";
 
   function asciiStrip(text) {
@@ -429,101 +419,10 @@
     return node && typeof node.details === "string" ? node.details : "";
   }
 
-  /** Whether the idea uses the template at all (has at least one "### " section). */
-  function hasTemplateSections(node) {
-    return sectionsOf(nodeDetails(node)).length > 0;
-  }
-
-  /** The required sections of the idea's kind that are absent or empty, in order (as card.missing_sections). */
-  function missingSections(node) {
-    var fields = node && node.fields;
-    var kind = fields && typeof fields === "object" && hasOwn.call(fields, "kind") ? fields.kind : "";
-    var required = typeof kind === "string" && SECTION_REQUIRED.has(kind) ? SECTION_REQUIRED.get(kind) : [];
-    if (!required.length) return [];
-    var filled = new Set();
-    sectionsOf(nodeDetails(node)).forEach(function (s) {
-      if (s.body !== "") filled.add(headingKey(s.heading));
-    });
-    return required.filter(function (heading) { return !filled.has(headingKey(heading)); });
-  }
-
-  /**
-   * What the map flags as incomplete: the missing sections of an idea that started the template (has
-   * at least one "### " section), else []. An unstructured idea (every v1 idea) is never flagged.
-   */
-  function incompleteSections(node) {
-    return hasTemplateSections(node) ? missingSections(node) : [];
-  }
-
-  /* -- review aids: a mirror of ideamap_lib/card.py (needs_review); both are held to
-   * tests/fixtures/review_cases.json --
-   * `reviewed` (optional) is when the user last looked at an idea, as local "YYYY-MM-DDTHH:MM:SS" (like
-   * `created`); the app sets it, Claude never does. The root's `reviewed` is the brainstorm's baseline
-   * ("Mark all reviewed"): everything that existed and was unchanged then counts as reviewed. A map whose
-   * root has no `reviewed` never flags an idea that lacks its own, so an older map is not flagged wholesale.
-   */
-
-  var REVIEW_TOLERANCE_MS = 5000; // a save writes `reviewed` (whole seconds) just before the file's mtime
-  var STAMP_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$/;
-
-  var STAMP_YEARS = [1970, 9998]; // as card.py: the years datetime.timestamp() converts wherever naive local times do (not Windows east of UTC early on 1970-01-01)
-
-  /**
-   * The local time of a "YYYY-MM-DDTHH:MM:SS" stamp in ms, or NaN for anything else: a day that does not
-   * exist, or a year outside 1970..9998.
-   */
-  function reviewStampMs(value) {
-    var m = typeof value === "string" ? STAMP_RE.exec(value) : null;
-    if (!m || Number(m[1]) < STAMP_YEARS[0] || Number(m[1]) > STAMP_YEARS[1]) return NaN;
-    var ms = Date.parse(value); // a date-time without an offset is local time
-    var d = new Date(ms);
-    if (!isFinite(ms) || d.getFullYear() !== Number(m[1]) || d.getMonth() + 1 !== Number(m[2]) || d.getDate() !== Number(m[3])) {
-      return NaN; // Date.parse rolls 2026-02-31 over into March
-    }
-    return ms;
-  }
-
   function ownField(node, key) {
     var fields = node && typeof node === "object" ? node.fields : null;
     if (!fields || typeof fields !== "object" || !hasOwn.call(fields, key)) return "";
     return typeof fields[key] === "string" ? fields[key] : "";
-  }
-
-  /** The file time of `node` in ms, or NaN when it has none (a shared file's memory store). */
-  function fileMs(node) {
-    var mtime = node && typeof node === "object" ? node.mtime : undefined;
-    return typeof mtime === "number" && isFinite(mtime) && mtime > 0 ? mtime * 1000 : NaN;
-  }
-
-  /**
-   * Whether the user should look at `node` again: it changed or appeared since they last reviewed it.
-   *  (a) Its file changed (server mode: `node.mtime`, epoch seconds) more than 5 s after the later of its own
-   *      `reviewed` and the root's `reviewed`.
-   *  (b) It has no `reviewed` of its own and was `created` after the root's `reviewed` (this works without
-   *      file times, so in a shared file too).
-   * A `reviewed` that is present but not a valid stamp never flags its idea; an invalid root `reviewed` is
-   * no baseline. `root` is the root node (`node` itself for the root). `nowMs` is part of the planned
-   * interface; no rule depends on the clock, so it is not read.
-   */
-  function needsReview(node, root, nowMs) {
-    if (!node || typeof node !== "object") return false;
-    var own = ownField(node, "reviewed");
-    var ownMs = own === "" ? NaN : reviewStampMs(own);
-    if (own !== "" && !isFinite(ownMs)) return false; // garbage: never flagged
-    var baseMs = reviewStampMs(ownField(root, "reviewed"));
-    var since = Math.max(isFinite(ownMs) ? ownMs : -Infinity, isFinite(baseMs) ? baseMs : -Infinity);
-    if (since === -Infinity) return false; // nothing has been reviewed yet
-    var changedMs = fileMs(node);
-    if (isFinite(changedMs) && changedMs > since + REVIEW_TOLERANCE_MS) return true;
-    if (own !== "" || !isFinite(baseMs)) return false;
-    var createdMs = reviewStampMs(ownField(node, "created"));
-    return isFinite(createdMs) && createdMs > baseMs;
-  }
-
-  /** The ids of tree `tree`'s nodes in preorder from the root (loop-safe), or []. */
-  function mapOrder(tree) {
-    if (!tree || typeof tree.root !== "string") return [];
-    return [tree.root].concat(descendants(tree, tree.root));
   }
 
   function nodeMap(nodes) {
@@ -534,7 +433,7 @@
     return byId;
   }
 
-  /* -- stage, confidence and NEW: what the map's colours and badges show (ui.js draws, the legend explains) -- */
+  /* -- stage and NEW: what the map's colours and badges show (ui.js draws, the legend explains) -- */
 
   var WORK_LOG_KEYS = new Set(["work log", "state of play"]); // headingKey of "Work log" and its old name
 
@@ -550,7 +449,7 @@
     return "";
   }
 
-  /* -- the editor's section boxes: details cut into a preamble and "### " sections, and put back byte for byte -- */
+  /* -- details cut into a preamble and "### " sections, and put back byte for byte -- */
 
   var WORK_LOG = "Work log";
   var LINE_RE = /[^\r\n]*(?:\r\n|\n|\r)?/y; // one line with its own ending (\r\n, \n or a lone \r, as sectionsOf)
@@ -606,64 +505,6 @@
       out += body;
     });
     return out;
-  }
-
-  /**
-   * A section body as a box shows it -> {lead, text, trail} with lead + text + trail === body: `lead` is the
-   * whole blank lines it starts with, `trail` the blanks and line endings it ends with, `text` what is between.
-   */
-  function trimParts(body) {
-    var value = typeof body === "string" ? body : "";
-    var lead = /^(?:[ \t]*(?:\r\n|\n|\r))*/.exec(value)[0];
-    var end = value.length;
-    while (end > lead.length && " \t\r\n".indexOf(value.charAt(end - 1)) >= 0) end--; // a loop: no regex backtracking on 1 MB
-    return { lead: lead, text: value.slice(lead.length, end), trail: value.slice(end) };
-  }
-
-  /**
-   * Which of `sections` (splitDetails's) the Work log box shows: the first non-blank "Work log" or (its old
-   * name) "State of play" section, as workLogOf reads it; else the first such section; else -1.
-   */
-  function workLogIndex(sections) {
-    var first = -1;
-    var list = Array.isArray(sections) ? sections : [];
-    for (var i = 0; i < list.length; i++) {
-      if (!list[i] || typeof list[i].heading !== "string" || !WORK_LOG_KEYS.has(headingKey(list[i].heading))) continue;
-      if (asciiStrip(String(list[i].body)) !== "") return i;
-      if (first < 0) first = i;
-    }
-    return first;
-  }
-
-  /**
-   * `details` with a new "### Work log" section holding `text` at its end, for an idea that has none yet and
-   * whose (new) Work log box the user typed into; `details` unchanged when `text` is blank (an untouched box).
-   */
-  function appendWorkLog(details, text) {
-    var base = typeof details === "string" ? details : "";
-    var body = typeof text === "string" ? text : "";
-    if (asciiStrip(body) === "") return base;
-    var gap = "";
-    if (base !== "" && !endsWithBlankLine(base)) gap = ENDS_LINE_RE.test(base) ? "\n" : "\n\n";
-    return base + gap + "### " + WORK_LOG + "\n" + body;
-  }
-
-  /**
-   * Whether `details` ends inside a fenced block that is never closed (the fence rule of splitDetails and
-   * sectionsOf: a line starting with ``` after ASCII blanks; ~~~ does not count). A heading added after
-   * such text would be inside the fence, so the editor does not offer to append a Work log there.
-   */
-  function endsInOpenFence(details) {
-    var text = typeof details === "string" ? details : "";
-    var fenced = false;
-    var at = 0;
-    while (at < text.length) {
-      LINE_RE.lastIndex = at;
-      var line = LINE_RE.exec(text)[0];
-      at += line.length;
-      if (line.replace(ENDS_LINE_RE, "").replace(/^[ \t\n\r\f\v]+/, "").indexOf(FENCE) === 0) fenced = !fenced;
-    }
-    return fenced;
   }
 
   /** `text` as a merge compares it: line endings as \n, no trailing blanks or line endings. */
@@ -808,27 +649,6 @@
     return end > 0 && (text.charAt(end - 1) === "\n" || text.charAt(end - 1) === "\r");
   }
 
-  var WORK_LOG_HINT = "A short summary of what was tried, learned and what is next. Claude keeps it current.";
-  // The hint under a section box, by heading (as the skill's templates describe each section).
-  var SECTION_HINTS = freeze({
-    "problem": "What is being decided and why.",
-    "constraints": "The limits any answer must respect.",
-    "solved when": "How you will know it is solved.",
-    "hypothesis": "What you expect to be true if this works.",
-    "for / against": "The main reason for and the main reason against.",
-    "cheapest test": "The smallest check that would tell.",
-    "decision needed": "The choice to make, as one question.",
-    "criteria": "What decides the choice.",
-    "recommendation": "The current lean and why, or none yet."
-  });
-
-  /** The plain-language hint for a section box headed `heading` ("" for an unknown heading). */
-  function sectionHint(heading) {
-    var key = headingKey(typeof heading === "string" ? heading : "");
-    if (WORK_LOG_KEYS.has(key)) return WORK_LOG_HINT;
-    return hasOwn.call(SECTION_HINTS, key) ? SECTION_HINTS[key] : "";
-  }
-
   // One source for the legend, the help panel and the CSS tokens (tests/test_app_files.py reads the ids).
   var STAGES = freeze([
     { id: "topic", label: "Topic", meaning: "The problem the whole map is about (the root idea)." },
@@ -841,30 +661,19 @@
     { id: "parked", label: "Parked", meaning: "Set aside for now. Its card is faded, with a dashed border." }
   ]);
 
-  var CONFIDENCES = freeze([
-    { id: "high", label: "High", meaning: "You are confident in this idea." },
-    { id: "medium", label: "Medium", meaning: "You are fairly sure, with some doubts." },
-    { id: "low", label: "Low", meaning: "You doubt this idea." },
-    { id: "none", label: "Not set", meaning: "No confidence set yet. Only you set it, in the editor." }
-  ]);
-
   var MARKS = freeze([
     { id: "selected", symbol: "Blue outline and soft glow", meaning: "The idea open in the editor, raised with up to three lines of title and five of summary." },
     { id: "focus", symbol: "Solid purple ring", meaning: "The focus: the idea you are working on now." },
     { id: "on-path", symbol: "Dashed purple ring, purple links", meaning: "The ideas on the path from the root to the focus." },
-    { id: "in-progress", symbol: "Half-filled circle, bottom edge", meaning: "Colour by Stage: in progress (it has a Work log), so it shows without colour too." },
-    { id: "confidence-level", symbol: "Three small bars, bottom edge", meaning: "Colour by Confidence: one filled bar is low, two medium, three high; no bars means not set." },
+    { id: "in-progress", symbol: "Half-filled circle, bottom edge", meaning: "In progress: it has a Work log." },
     { id: "new", symbol: "NEW", meaning: "Added since you last looked, and not opened yet. Selecting it clears the badge." },
-    { id: "review", symbol: "Filled dot, top left", meaning: "New or changed since you last marked it reviewed." },
-    { id: "incomplete", symbol: "Dotted circle, top right", meaning: "A template section is still empty (shown when zoomed in close)." },
     { id: "changed", symbol: "Amber glow", meaning: "The file just changed on disk (shown for two seconds)." },
     { id: "chosen", symbol: "Check mark ✓ before the title", meaning: "Chosen (an option) or decided (a question)." },
     { id: "rejected", symbol: "Struck-through title", meaning: "Rejected: an idea you dropped." },
     { id: "parked", symbol: "Faded card, dashed border", meaning: "Parked: set aside for now, not dropped." },
     { id: "question", symbol: "? before the title", meaning: "A question: a decision between the options under it." },
     { id: "orphan", symbol: "⚠ and a dashed orange border", meaning: "Its parent is missing (or part of a loop), so it hangs under the root." },
-    { id: "fold", symbol: "− / + on the right edge", meaning: "Fold or unfold the ideas under it; a folded card shows how many are hidden." },
-    { id: "notes", symbol: "“notes: n” at the bottom right", meaning: "How many lines of your own notes it has (shown when zoomed in close)." }
+    { id: "fold", symbol: "− / + on the right edge", meaning: "Fold or unfold the ideas under it; a folded card shows how many are hidden." }
   ]);
 
   var HELP = freeze([
@@ -873,18 +682,14 @@
     { title: "Work log", text: "A short summary of what was tried, what was learned and what is next for an idea. " +
       "Claude keeps it current, and it is what lets a fresh chat pick up where you left off." },
     { title: "History", text: "A dated list of what was done on an idea, with the git commit when the project is a git repository. " +
-      "Claude's log command writes it; it is shown under the idea's editor (History) when the app runs from a server, " +
-      "and it is not shared in the exported page." },
+      "Claude's log command writes it." },
     { title: "Stage", text: "Where an idea stands, worked out from its status, its Work log and, for a question, its options. " +
-      "Colour by Stage shows it; the legend lists the stages." },
-    { title: "Confidence", text: "How sure you are of an idea: high, medium or low. Only you set it, in the editor; Claude never sets it. " +
-      "Colour by Confidence shows it." },
+      "The card colours show it; the legend lists the stages." },
     { title: "NEW", text: "Claude (or someone) added this idea and you have not opened it yet. Selecting it clears the badge; " +
       "this is remembered in this browser only." },
-    { title: "Review", text: "The dot marks an idea that is new or changed since you last marked it reviewed. " +
-      "Use Mark reviewed in the editor, or Mark all reviewed in the Review list." },
     { title: "Proposed options", text: "Every alternative Claude proposes in the chat is added to the map as an open option. " +
-      "Claude says so in one line that starts with \"Added to map:\"." }
+      "Claude says so in one line that starts with \"Added to map:\"." },
+    { title: "Keys", text: "Zoom with the mouse wheel, a pinch, or + and −. Press 0 to fit the whole map, F to zoom to the selected idea." }
   ]);
 
   function labelOf(table, id, fallback) {
@@ -893,23 +698,19 @@
   }
 
   /**
-   * A card's stage, confidence and NEW in words, for its tooltip (and, after its title, its aria-label), so
-   * none of them is told by colour alone: "Stage: In progress · Confidence: Low · NEW (not opened yet)".
-   * The topic is never coloured by confidence, so it has no confidence part.
+   * A card's stage and NEW in words, for its tooltip (and, after its title, its aria-label), so neither is told
+   * by colour alone: "Stage: In progress · NEW (not opened yet)".
    */
-  function cardFacts(stage, confidence, isNew) {
-    var parts = ["Stage: " + labelOf(STAGES, stage, "Not started")];
-    if (stage !== "topic") parts.push("Confidence: " + labelOf(CONFIDENCES, confidence, "Not set"));
-    if (isNew) parts.push("NEW (not opened yet)");
-    return parts.join(" · ");
+  function cardFacts(stage, isNew) {
+    return "Stage: " + labelOf(STAGES, stage, "Not started") + (isNew ? " · NEW (not opened yet)" : "");
   }
 
   /** "<title>. <cardFacts>" (the title with its whitespace collapsed, else the id): a card's aria-label. */
-  function cardDescription(node, stage, confidence, isNew) {
+  function cardDescription(node, stage, isNew) {
     var title = ownField(node, "title").replace(/\s+/g, " ").trim();
     if (!title && node && typeof node.id === "string") title = node.id;
     var stop = /[.?!…:]$/.test(title) ? " " : ". "; // "Which one? Stage: …", not "Which one?. Stage: …"
-    return (title ? title + stop : "") + cardFacts(stage, confidence, isNew);
+    return (title ? title + stop : "") + cardFacts(stage, isNew);
   }
 
   var nodeMaps = new WeakMap(); // nodes array -> nodeMap(nodes): stageOf is called once per idea
@@ -927,8 +728,8 @@
   /**
    * Where `node` stands (a STAGES id). The root and a topic are "topic"; status rejected/parked wins next.
    * A question is "decided" when it or one of its children is chosen, "needs-decision" when it has children
-   * but none chosen (as pendingDecisions), else "not-started". Anything else is "chosen" by its status, else
-   * "in-progress" with a Work log, else "not-started". `tree`/`nodes` as pendingDecisions takes them; fields,
+   * but none chosen (as card.py's lint "decision pending"), else "not-started". Anything else is "chosen" by its status, else
+   * "in-progress" with a Work log, else "not-started". `tree` is buildTree's, `nodes` the list; fields,
    * children and nodes are read by own property only, so any id is safe.
    */
   function stageOf(node, tree, nodes) {
@@ -946,12 +747,6 @@
     }
     if (status === "chosen") return "chosen";
     return workLogOf(nodeDetails(node)) !== "" ? "in-progress" : "not-started";
-  }
-
-  /** The idea's confidence: "high", "medium" or "low" (ASCII blanks and case ignored), else "none". */
-  function confidenceOf(node) {
-    var value = headingKey(ownField(node, "confidence"));
-    return value === "high" || value === "medium" || value === "low" ? value : "none";
   }
 
   var SEEN_CAP = 2000; // ids kept in localStorage["ideamap:seen:<slug>"]
@@ -1016,39 +811,6 @@
       });
     }
     return list.length > limit ? list.slice(list.length - limit) : list;
-  }
-
-  /**
-   * The decisions still to make, in map order: questions whose own status is open (a missing or unknown status
-   * counts as open) that have children, none of them `chosen`. One rule with stageOf's "needs-decision" and
-   * card.py's lint "decision pending" (all held to tests/fixtures/pending_cases.json).
-   */
-  function pendingDecisions(tree, nodes) {
-    var byId = nodeMap(nodes);
-    return mapOrder(tree).filter(function (id) {
-      if (!byId.has(id) || ownField(byId.get(id), "kind") !== "question") return false;
-      var status = ownField(byId.get(id), "status");
-      if (status === "chosen" || status === "rejected" || status === "parked") return false;
-      var kids = kidsOf(tree, id).filter(function (kid) { return byId.has(kid); });
-      return kids.length > 0 && !kids.some(function (kid) { return ownField(byId.get(kid), "status") === "chosen"; });
-    });
-  }
-
-  /**
-   * What the review queue lists, in map order: {pending: questions to decide, changed: ideas to look at}.
-   * File times only count with `options.useMtime` (server mode); without it, only (b) of needsReview applies.
-   */
-  function reviewQueue(nodes, tree, options) {
-    var useMtime = !!(options && options.useMtime);
-    var byId = nodeMap(nodes);
-    var root = tree && typeof tree.root === "string" && byId.has(tree.root) ? byId.get(tree.root) : null;
-    var now = Date.now();
-    var changed = mapOrder(tree).filter(function (id) {
-      if (!byId.has(id)) return false;
-      var node = byId.get(id);
-      return needsReview(useMtime ? node : { id: node.id, fields: node.fields }, root, now);
-    });
-    return { pending: pendingDecisions(tree, nodes), changed: changed };
   }
 
   /* -- starting Claude on a branch (the "Open in new terminal" and "Copy start command" actions) -- */
@@ -1247,7 +1009,6 @@
     FIT_MAX: FIT_MAX,
     SELECT_SCALE: SELECT_SCALE,
     SUMMARY_SCALE: SUMMARY_SCALE,
-    NOTES_SCALE: NOTES_SCALE,
     wheelDelta: wheelDelta,
     wrapText: wrapText,
     fitView: fitView,
@@ -1267,18 +1028,10 @@
     WORK_LOG: WORK_LOG,
     splitDetails: splitDetails,
     joinDetails: joinDetails,
-    trimParts: trimParts,
-    workLogIndex: workLogIndex,
-    appendWorkLog: appendWorkLog,
-    endsInOpenFence: endsInOpenFence,
     mergeDetails: mergeDetails,
     mergeDetailsReport: mergeDetailsReport,
-    SECTION_HINTS: SECTION_HINTS,
-    sectionHint: sectionHint,
     stageOf: stageOf,
-    confidenceOf: confidenceOf,
     STAGES: STAGES,
-    CONFIDENCES: CONFIDENCES,
     MARKS: MARKS,
     HELP: HELP,
     SEEN_CAP: SEEN_CAP,
@@ -1294,13 +1047,6 @@
     dataBlockText: dataBlockText,
     pathTo: pathTo,
     sectionsOf: sectionsOf,
-    hasTemplateSections: hasTemplateSections,
-    missingSections: missingSections,
-    incompleteSections: incompleteSections,
-    reviewStampMs: reviewStampMs,
-    needsReview: needsReview,
-    pendingDecisions: pendingDecisions,
-    reviewQueue: reviewQueue,
     starterPrompt: starterPrompt,
     TITLE_MAX: TITLE_MAX,
     sanitizeTitle: sanitizeTitle,

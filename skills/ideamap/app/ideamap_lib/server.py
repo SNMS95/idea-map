@@ -141,19 +141,6 @@ def _installed_copy(root: Path) -> bool:
     return any(a == "plugins" and b in ("cache", "marketplaces") for a, b in zip(names, names[1:]))
 
 
-def only_reviewed_differs(old: Node, new: Node) -> bool:
-    """Are `old` and `new` the same idea apart from their ``reviewed`` stamp (set, changed, cleared or absent)?
-
-    Compares what the files parse to (id, every other field, details, notes), so a save that changes nothing but the
-    stamp, which is what "Mark reviewed" does, is told apart from any change to the idea's content.
-    """
-    def content(node: Node) -> tuple:
-        fields = {key: value for key, value in node.fields.items() if key != "reviewed"}
-        return node.id, fields, node.details, node.notes
-
-    return content(old) == content(new)
-
-
 class Handler(BaseHTTPRequestHandler):
     server: IdeamapServer
 
@@ -313,8 +300,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(409, "the file changed on disk since you loaded it",
                                {"current": stored.to_json()})
             saved = self._write_node(updated)
-            if not only_reviewed_differs(stored, saved):  # a review mark is not news to Claude: no re-read for it
-                log_event(self.server.folder, "updated", node_id)
+            log_event(self.server.folder, "updated", node_id)
         self._send_json(200, saved.to_json())
 
     def _post_node(self) -> None:

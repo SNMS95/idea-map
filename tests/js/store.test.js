@@ -31,8 +31,7 @@ test("list() GETs /api/nodes, sets slug and returns nodes + warnings", async (t)
   const calls = stubFetch(t, () => ({ json: { slug: "demo", nodes: [NODE], warnings: ["x.md: bad"] } }));
   const store = S.createServerStore("http://h:1");
   const result = await store.list();
-  assert.deepEqual(result, { nodes: [NODE], warnings: ["x.md: bad"], focus: null, project: null, pluginDir: null,
-    historyRoute: false }); // an older server
+  assert.deepEqual(result, { nodes: [NODE], warnings: ["x.md: bad"], focus: null, project: null, pluginDir: null }); // an older server
   assert.equal(store.slug, "demo");
   assert.equal(calls[0].url, "http://h:1/api/nodes");
   assert.equal(calls[0].init.method, "GET");
@@ -103,8 +102,7 @@ test("server list passes focus and project through; setFocus/clearFocus hit /api
   const store = S.createServerStore();
   assert.equal(typeof store.setFocus, "function");
   assert.equal(typeof store.clearFocus, "function");
-  assert.deepEqual(await store.list(), { nodes: [NODE], warnings: [], focus: "a", project: "/p/My Project's", pluginDir: null,
-    historyRoute: false });
+  assert.deepEqual(await store.list(), { nodes: [NODE], warnings: [], focus: "a", project: "/p/My Project's", pluginDir: null });
   reply.json.pluginDir = "/opt/idea map's";
   assert.equal((await store.list()).pluginDir, "/opt/idea map's");
   // anything that is not a slug id or a non-empty path is no focus / no project / no plugin folder
@@ -152,19 +150,6 @@ test("server list passes focus and project through; setFocus/clearFocus hit /api
   await assert.rejects(store.clearFocus(), (err) => err.status === 0);
 });
 
-test("server list says whether the server has the history route: it sends pluginDir, even as null", async (t) => {
-  let reply = { json: { slug: "demo", nodes: [NODE], warnings: [] } };
-  stubFetch(t, () => reply);
-  const store = S.createServerStore();
-  assert.equal((await store.list()).historyRoute, false); // an older server: no pluginDir key at all
-  reply = { json: { slug: "demo", nodes: [NODE], warnings: [], pluginDir: null } };
-  assert.equal((await store.list()).historyRoute, true); // a newer server, from an installed copy or a plain skill
-  reply = { json: { slug: "demo", nodes: [NODE], warnings: [], pluginDir: "/opt/p" } };
-  assert.equal((await store.list()).historyRoute, true);
-  reply = { json: { slug: "demo", nodes: [NODE], warnings: [], pluginDir: undefined } };
-  assert.equal((await store.list()).historyRoute, false); // JSON has no undefined: as if absent
-});
-
 test("memory store has no setFocus/clearFocus and list() has no focus", async () => {
   const store = S.createMemoryStore([{ id: "root", fields: { kind: "topic" }, details: "", notes: "" }], "demo");
   assert.equal(store.setFocus, undefined);
@@ -174,64 +159,6 @@ test("memory store has no setFocus/clearFocus and list() has no focus", async ()
   assert.equal("focus" in result, false);
   assert.equal("project" in result, false);
   assert.equal("pluginDir" in result, false);
-  assert.equal("historyRoute" in result, false);
-});
-
-test("server history(id) GETs /api/history/<id> through the guarded request and returns {entries, total}", async (t) => {
-  const entries = [
-    { time: "2026-11-28 10:00", commit: 'abc1234 "subject"', text: "newest" },
-    { time: "2026-11-27 09:00", commit: "", text: "older" }
-  ];
-  let reply = { json: { entries, total: 7 } };
-  const calls = stubFetch(t, () => reply);
-  const store = S.createServerStore("http://h:1");
-  assert.equal(typeof store.history, "function");
-  assert.deepEqual(await store.history("my-idea"), { entries, total: 7 });
-  assert.equal(calls[0].url, "http://h:1/api/history/my-idea");
-  assert.equal(calls[0].init.method, "GET");
-  assert.equal(calls[0].init.cache, "no-store");
-  assert.equal(calls[0].body, undefined);
-  assert.ok(calls[0].init.signal, "the request has the timeout's abort signal");
-  // odd entries are dropped, not shown; a missing or odd total is the number of entries
-  reply = { json: { entries: [entries[0], null, 5, { time: 1, commit: "", text: "x" }, { time: "t", text: "no commit" }], total: "9" } };
-  assert.deepEqual(await store.history("my-idea"), { entries: [entries[0], { time: "t", commit: "", text: "no commit" }], total: 2 });
-  // only the three known keys are kept
-  reply = { json: { entries: [Object.assign({ extra: "<b>" }, entries[1])], total: 1 } };
-  assert.deepEqual((await store.history("my-idea")).entries, [entries[1]]);
-  // a 200 that is not the documented answer
-  for (const odd of [null, {}, { entries: "x" }, ["a"]]) {
-    reply = { json: odd };
-    await assert.rejects(store.history("my-idea"), (err) => err.status === 0 && err.message === "unexpected answer from the server");
-  }
-  // an id that is not a slug never reaches the network
-  const before = calls.length;
-  for (const bad of ["../x", "", "A", "a".repeat(65), 5, null, "a/b", "a b"]) {
-    await assert.rejects(store.history(bad), (err) => err.status === 400);
-  }
-  assert.equal(calls.length, before);
-});
-
-test("server history(id) surfaces a server error as a rejected promise with its message and status", async (t) => {
-  let reply;
-  stubFetch(t, () => reply);
-  const store = S.createServerStore();
-  for (const [status, error] of [[404, "no such idea: a"], [404, "not found"], [400, "invalid id"],
-    [403, "forbidden: unexpected Host header"], [500, "internal error"]]) {
-    reply = { status, json: { error } };
-    await assert.rejects(store.history("a"), (err) => {
-      assert.equal(err.status, status);
-      assert.equal(err.message, error);
-      return true;
-    });
-  }
-  reply = { status: 404, json: null }; // an answer with no JSON body
-  await assert.rejects(store.history("a"), (err) => err.status === 404 && err.message === "HTTP 404");
-});
-
-test("memory store has no history (the editor then hides History)", () => {
-  const store = S.createMemoryStore([{ id: "root", fields: { kind: "topic" }, details: "", notes: "" }], "demo");
-  assert.equal(store.history, undefined);
-  assert.equal("history" in store, false);
 });
 
 test("a network failure rejects with status 0", async (t) => {

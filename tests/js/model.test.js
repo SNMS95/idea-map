@@ -15,6 +15,14 @@ function deepFreeze(o) {
   return Object.freeze(o);
 }
 
+test("what v4 removed is gone: confidence, review, the section boxes and the incomplete mark", () => {
+  for (const name of ["confidenceOf", "CONFIDENCES", "needsReview", "reviewQueue", "reviewStampMs", "pendingDecisions",
+    "missingSections", "incompleteSections", "hasTemplateSections", "SECTION_HINTS", "sectionHint", "trimParts",
+    "workLogIndex", "appendWorkLog", "endsInOpenFence", "NOTES_SCALE"]) {
+    assert.equal(name in M, false, name);
+  }
+});
+
 test("exports the documented API", () => {
   for (const name of ["buildTree", "descendants", "detailLevel", "slugifyUnique", "cleanValue", "nowIso", "dataBlockText"]) {
     assert.equal(typeof M[name], "function", name);
@@ -171,18 +179,9 @@ test("descendants of an empty tree is empty", () => {
   assert.deepEqual(M.descendants(M.buildTree([]), "root"), []);
 });
 
-test("detailLevel thresholds (v3: titles until 1.1, summary until 2.2, then notes)", () => {
-  assert.equal(M.detailLevel(1.09), "titles");
-  assert.equal(M.detailLevel(1.1), "summary");
-  assert.equal(M.detailLevel(1.11), "summary");
-  assert.equal(M.detailLevel(2.19), "summary");
-  assert.equal(M.detailLevel(2.2), "notes");
-  assert.equal(M.detailLevel(2.21), "notes");
-  assert.equal(M.detailLevel(1), "titles"); // the v2 summary zone (0.7..1.5) starts as titles now
-  assert.equal(M.detailLevel(0.7), "titles");
-  assert.equal(M.detailLevel(1.5), "summary");
-  assert.equal(M.detailLevel(0.08), "titles");
-  assert.equal(M.detailLevel(4), "notes");
+test("detailLevel: titles until 1.1, then the summary too, at every deeper zoom", () => {
+  for (const k of [0.08, 0.7, 1, 1.09]) assert.equal(M.detailLevel(k), "titles", String(k));
+  for (const k of [1.1, 1.5, 2.2, 4]) assert.equal(M.detailLevel(k), "summary", String(k));
 });
 
 test("slugifyUnique", () => {
@@ -306,90 +305,24 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
-const SECTION_CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "fixtures", "sections_cases.json"), "utf8"));
-
 function idea(kind, details) {
   return { id: "x", fields: { title: "X", parent: "root", kind }, details, notes: "" };
 }
 
 test("exports the v2 helpers", () => {
-  for (const name of ["pathTo", "missingSections", "incompleteSections", "sectionsOf", "hasTemplateSections", "starterPrompt",
+  for (const name of ["pathTo", "sectionsOf", "starterPrompt",
     "shellQuote", "startCommand", "launchLink"]) {
     assert.equal(typeof M[name], "function", name);
   }
 });
 
-test("missingSections agrees with the shared cases file", () => {
-  assert.equal(SECTION_CASES.length, 36);
-  for (const c of SECTION_CASES) {
-    assert.deepEqual(M.missingSections(idea(c.kind, c.details)), c.missing, c.name);
-  }
-});
-
-test("missingSections looks the kind up exactly and tolerates odd nodes", () => {
-  for (const kind of ["constructor", "toString", "__proto__", "hasOwnProperty", " option", "Option", "option "]) {
-    assert.deepEqual(M.missingSections(idea(kind, "")), [], kind);
-  }
-  assert.deepEqual(M.missingSections(idea("topic", "")), ["Problem"]);
-  for (const odd of [null, undefined, {}, { fields: null }, { fields: { kind: 5 } }, { fields: { kind: "option" }, details: 7 }]) {
-    assert.ok(Array.isArray(M.missingSections(odd)), JSON.stringify(odd));
-  }
-  assert.deepEqual(M.missingSections({ fields: { kind: "option" } }), ["Hypothesis", "For / Against", "Cheapest test"]);
-  const required = M.missingSections(idea("option", ""));
-  required.push("mutated");
-  assert.deepEqual(M.missingSections(idea("option", "")), ["Hypothesis", "For / Against", "Cheapest test"]);
-});
-
-test("sectionsOf and hasTemplateSections use the same scan (fences, exact ### )", () => {
+test("sectionsOf: fences and exact ### headings", () => {
   assert.deepEqual(M.sectionsOf("intro\n### A\n body \n\n### B\n```\n### C\n```\n####  D\n"), [
     { heading: "A", body: "body" },
     { heading: "B", body: "```\n### C\n```\n####  D" },
   ]);
   assert.deepEqual(M.sectionsOf(""), []);
   assert.deepEqual(M.sectionsOf(null), []);
-  assert.equal(M.hasTemplateSections(idea("option", "plain text\n#### not one\n ### nor this")), false);
-  assert.equal(M.hasTemplateSections(idea("option", "### Hypothesis\n")), true);
-  assert.equal(M.hasTemplateSections(idea("option", "```\n### Hypothesis\n```")), false);
-  assert.equal(M.hasTemplateSections({ id: "x" }), false);
-});
-
-test("the research-demo example: only calibration is incomplete; visual-id has no structured ideas", () => {
-  const nodes = require("node:fs").readdirSync(path.join(__dirname, "..", "..", "examples", "research-demo"))
-    .filter((name) => name.endsWith(".md"))
-    .map((name) => {
-      const text = fs.readFileSync(path.join(__dirname, "..", "..", "examples", "research-demo", name), "utf8");
-      const kind = /^kind: *(\S*)/m.exec(text)[1];
-      const body = text.split("\n---\n").slice(1).join("\n---\n").split("\n## Notes")[0];
-      return { name, node: idea(kind, body) };
-    });
-  const flagged = nodes.filter((n) => M.incompleteSections(n.node).length > 0).map((n) => n.name);
-  assert.deepEqual(flagged, ["calibration.md"]);
-  const cal = nodes.find((n) => n.name === "calibration.md").node;
-  assert.deepEqual(M.missingSections(cal), ["Cheapest test"]);
-  const visual = path.join(__dirname, "..", "..", "examples", "visual-id");
-  for (const name of fs.readdirSync(visual).filter((n) => n.endsWith(".md"))) {
-    const text = fs.readFileSync(path.join(visual, name), "utf8");
-    assert.equal(M.hasTemplateSections(idea("option", text)), false, name);
-    assert.deepEqual(M.incompleteSections(idea("option", text)), [], name);
-  }
-});
-
-test("incompleteSections flags only ideas that started the template", () => {
-  const calibration = idea("option", "### Hypothesis\nA guess.\n\n### For / Against\nFor: x.\n");
-  assert.deepEqual(M.incompleteSections(calibration), ["Cheapest test"]);
-  assert.deepEqual(M.incompleteSections(idea("option", "### Hypothesis\nA.\n### For / Against\nB.\n### Cheapest test\nC.\n")), []);
-  assert.deepEqual(M.incompleteSections(idea("question", "### Decision needed\n\n")), ["Decision needed", "Criteria"]);
-  // unstructured: no "### " section at all (missingSections alone would flag every section)
-  assert.deepEqual(M.missingSections(idea("option", "Just prose.\n#### deeper\n ### indented")).length, 3);
-  assert.deepEqual(M.incompleteSections(idea("option", "Just prose.\n#### deeper\n ### indented")), []);
-  assert.deepEqual(M.incompleteSections(idea("option", "")), []);
-  assert.deepEqual(M.incompleteSections(idea("topic", "```\n### Problem\n```\n")), []); // only a fenced fake heading
-  for (const odd of [null, undefined, {}, { id: "x" }, { fields: null, details: "### Problem\n" },
-    { fields: { kind: "option" }, details: 7 }, { fields: { kind: "option" }, details: ["### Hypothesis"] }]) {
-    assert.deepEqual(M.incompleteSections(odd), [], JSON.stringify(odd));
-  }
-  assert.deepEqual(M.incompleteSections(idea("idea", "### Hypothesis\n")), []); // unknown kind
-  assert.deepEqual(M.incompleteSections(idea("constructor", "### Hypothesis\n")), []);
 });
 
 test("pathTo returns root..id, [] for unknown, and survives ids like constructor", () => {
@@ -501,177 +434,12 @@ test("startCommand and launchLink encode a project path with spaces and quotes a
   }
 });
 
-/* -- review aids: needsReview, pendingDecisions, reviewQueue -- */
-
-const REVIEW_CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "fixtures", "review_cases.json"), "utf8"));
-const REF = "2026-11-26T10:00:00";
-const refMs = () => Date.parse(REF); // local time, as the app and the Python side read these stamps
-
-function reviewPair(c) {
-  const fields = { title: "n", parent: c.is_root ? "" : "root", kind: c.is_root ? "topic" : "option" };
-  if (c.created !== null) fields.created = c.created;
-  if (c.reviewed !== null) fields.reviewed = c.reviewed;
-  const node = { id: c.is_root ? "root" : "n", fields, details: "", notes: "" };
-  if (c.mtime !== null) node.mtime = (Date.parse(c.mtime.at) + c.mtime.plus * 1000) / 1000;
-  if (c.is_root) return { node, root: node };
-  const rootFields = { title: "r", parent: "", kind: "topic", created: "2026-01-01T00:00:00" };
-  if (c.root_reviewed !== null) rootFields.reviewed = c.root_reviewed;
-  return { node, root: { id: "root", fields: rootFields, details: "", notes: "" } };
-}
-
-test("exports the review helpers", () => {
-  for (const name of ["needsReview", "pendingDecisions", "reviewQueue", "reviewStampMs"]) {
-    assert.equal(typeof M[name], "function", name);
-  }
-});
-
-test("needsReview agrees with the shared review cases file", () => {
-  assert.ok(REVIEW_CASES.length >= 50);
-  for (const c of REVIEW_CASES) {
-    const { node, root } = reviewPair(c);
-    assert.equal(M.needsReview(node, root, Date.now()), c.expect, c.name);
-  }
-});
-
-test("needsReview: the 5000 ms tolerance edge on both sides", () => {
-  const reviewed = { id: "n", fields: { reviewed: REF, created: "2026-11-26T09:00:00" } };
-  const at = (ms) => Object.assign({}, reviewed, { mtime: (refMs() + ms) / 1000 });
-  assert.equal(M.needsReview(at(5000), null, 0), false);
-  assert.equal(M.needsReview(at(4999), null, 0), false);
-  assert.equal(M.needsReview(at(5001), null, 0), true);
-  assert.equal(M.needsReview(at(5250), null, 0), true);
-  // the same edge against the root's baseline
-  const root = { id: "root", fields: { reviewed: REF } };
-  const plain = (ms) => ({ id: "n", fields: { created: "2026-11-26T09:00:00" }, mtime: (refMs() + ms) / 1000 });
-  assert.equal(M.needsReview(plain(5000), root, 0), false);
-  assert.equal(M.needsReview(plain(5001), root, 0), true);
-});
-
-test("needsReview: an mtime that is not a positive finite number means standalone (no file times)", () => {
-  const root = { id: "root", fields: { reviewed: REF } };
-  for (const mtime of [undefined, null, "1795683700", NaN, Infinity, -Infinity, 0, -5, {}, [1795683700]]) {
-    const node = { id: "n", fields: { reviewed: "2026-11-26T09:00:00", created: "2026-11-26T09:00:00" }, mtime };
-    assert.equal(M.needsReview(node, root, Date.now()), false, String(mtime));
-  }
-  // what the memory store hands out (a small counter) is never read as a file time either
-  const counter = { id: "n", fields: { reviewed: REF, created: "2026-11-26T09:00:00" }, mtime: 7 };
-  assert.equal(M.needsReview(counter, root, Date.now()), false);
-});
-
-test("needsReview: only a number mtime is a file time; anything else never makes an idea stale (rule a)", () => {
-  const root = { id: "root", fields: { reviewed: REF } };
-  const far = 99999999999; // year 5138: far later than any review here
-  const staleIdea = (mtime) => ({ id: "n", fields: { reviewed: REF, created: "2026-11-26T09:00:00" }, mtime });
-  assert.equal(M.needsReview(staleIdea(far), root, 0), true); // the control: a number is read
-  for (const mtime of [String(far), [far], new Number(far), { valueOf: () => far }, true, undefined, null, NaN, Infinity]) {
-    assert.equal(M.needsReview(staleIdea(mtime), root, 0), false, String(mtime));
-    assert.equal(M.needsReview(staleIdea(mtime), null, 0), false, String(mtime));
-  }
-});
-
-test("needsReview: an mtime of 0 or below is no file time, even where 1970-01-01 local is before the epoch", () => {
-  // East of UTC a 1970-01-01T00:00:00 stamp is a negative epoch time, so only the mtime > 0 guard keeps a
-  // zero or negative mtime from counting as a change. Run in a fixed zone, whatever this machine's is.
-  const script = "const M = require(" + JSON.stringify(path.join(__dirname, "..", "..", "skills", "ideamap", "app", "model.js")) +
-    "); const n = (mtime) => ({ id: 'n', fields: { reviewed: '1970-01-01T00:00:00' }, mtime });" +
-    "console.log(JSON.stringify([0, -1, -1e-9, 1].map((t) => M.needsReview(n(t), null, 0))));";
-  const out = execFileSync(process.execPath, ["-e", script], { encoding: "utf8", env: Object.assign({}, process.env, { TZ: "Asia/Kolkata" }) });
-  assert.deepEqual(JSON.parse(out), [false, false, false, true]); // 1 s after the epoch is 5.5 h after that stamp
-});
-
-test("needsReview tolerates odd nodes and roots", () => {
-  const root = { id: "root", fields: { reviewed: REF } };
-  for (const odd of [null, undefined, 5, "n", {}, { fields: null }, { fields: 5 }, { id: "n" },
-    { id: "n", fields: { reviewed: 5 } }, { id: "n", fields: { created: ["2026-11-26T11:00:00"] } }]) {
-    assert.equal(M.needsReview(odd, root, 0), false, JSON.stringify(odd));
-  }
-  const fresh = { id: "n", fields: { created: "2026-11-26T11:00:00" } };
-  for (const oddRoot of [null, undefined, 5, {}, { fields: null }, { fields: { reviewed: 5 } }]) {
-    assert.equal(M.needsReview(fresh, oddRoot, 0), false, JSON.stringify(oddRoot));
-  }
-  assert.equal(M.needsReview(fresh, root, 0), true);
-  // field names that are Object.prototype members are just missing fields
-  const proto = { id: "n", fields: Object.create(null) };
-  proto.fields.created = "2026-11-26T11:00:00";
-  assert.equal(M.needsReview(proto, root, 0), true);
-  assert.equal(M.needsReview({ id: "n", fields: { constructor: "x", toString: "y" } }, root, 0), false);
-});
-
-test("reviewStampMs reads only local YYYY-MM-DDTHH:MM:SS", () => {
-  assert.equal(M.reviewStampMs(REF), new Date(2026, 10, 26, 10, 0, 0).getTime());
-  for (const bad of ["", "2026-11-26", "2026-02-29T00:00:00", "2026-11-26T10:00:00Z", null, 5, undefined,
-    "1969-12-31T23:59:59", "0001-01-01T00:00:00", "9999-01-01T00:00:00", "9999-12-31T23:59:59"]) {
-    assert.ok(Number.isNaN(M.reviewStampMs(bad)), JSON.stringify(bad));
-  }
-  assert.equal(M.reviewStampMs("2028-02-29T00:00:00"), new Date(2028, 1, 29).getTime()); // a leap day is fine
-  // the valid years are 1970..9998, as in card.py (where datetime.timestamp() is defined everywhere)
-  assert.equal(M.reviewStampMs("1970-01-01T00:00:00"), new Date(1970, 0, 1).getTime());
-  assert.equal(M.reviewStampMs("9998-12-31T23:59:59"), new Date(9998, 11, 31, 23, 59, 59).getTime());
-});
-
 function q(id, parent = "root", extra = {}) {
   return mk(id, parent, "2026-01-01T00:00:00", Object.assign({ kind: "question", status: "open" }, extra));
 }
 function opt(id, parent, status = "open") {
   return mk(id, parent, "2026-01-01T00:00:01", { kind: "option", status });
 }
-
-test("pendingDecisions: questions with options and none chosen, in map order", () => {
-  const nodes = [
-    rootNode(),
-    q("q1"), opt("a", "q1"), opt("b", "q1", "rejected"),
-    q("q2"), opt("c", "q2", "chosen"), opt("d", "q2"),
-    q("q3"), // no options yet: nothing to decide
-    q("q4", "a"), opt("e", "q4", "parked"),
-    opt("loose", "root"), q("q5", "loose"), opt("f", "q5", "open"),
-  ];
-  const tree = M.buildTree(nodes);
-  assert.deepEqual(M.pendingDecisions(tree, nodes), ["q1", "q4", "q5"]);
-  // an option with children is not a decision; a question child counts as "not chosen"
-  const more = nodes.concat([q("q6"), q("sub", "q6")]);
-  assert.deepEqual(M.pendingDecisions(M.buildTree(more), more), ["q1", "q4", "q6", "q5"]); // q6 sorts before "loose"
-});
-
-test("pendingDecisions survives ids like constructor, cycles and odd input", () => {
-  const nodes = [
-    rootNode(), q("constructor"), opt("__proto__", "constructor"), q("toString"), opt("hasOwnProperty", "toString", "chosen"),
-    q("valueOf"),
-  ];
-  const tree = M.buildTree(nodes);
-  assert.deepEqual(M.pendingDecisions(tree, nodes), ["constructor"]);
-  // a hand-made tree with a loop and a child the nodes do not have
-  const loopy = { root: "root", children: { root: ["qa"], qa: ["x", "ghost"], x: ["qa"] } };
-  const loopNodes = [rootNode(), q("qa"), opt("x", "qa")];
-  assert.deepEqual(M.pendingDecisions(loopy, loopNodes), ["qa"]);
-  // a question without a children entry at all, named like an Object.prototype member
-  const bare = { root: "root", children: { root: ["toString", "constructor"] } };
-  assert.deepEqual(M.pendingDecisions(bare, [rootNode(), q("toString"), q("constructor")]), []);
-  const onlyGhosts = { root: "root", children: { root: ["qa"], qa: ["ghost"] } };
-  assert.deepEqual(M.pendingDecisions(onlyGhosts, [rootNode(), q("qa")]), []);
-  for (const [tree2, nodes2] of [[null, nodes], [{ root: null, children: {} }, nodes], [tree, null], [tree, []], [undefined, undefined]]) {
-    assert.deepEqual(M.pendingDecisions(tree2, nodes2), []);
-  }
-});
-
-test("reviewQueue lists pending decisions and ideas to review; mtimes only count in server mode", () => {
-  const stale = (refMs() + 60000) / 1000;
-  const nodes = [
-    { id: "root", fields: { title: "r", parent: "", kind: "topic", created: "2026-01-01T00:00:00", reviewed: REF }, mtime: refMs() / 1000 },
-    { id: "q1", fields: { title: "q", parent: "root", kind: "question", status: "open", created: "2026-11-26T11:00:00" }, mtime: stale },
-    { id: "a", fields: { title: "a", parent: "q1", kind: "option", status: "open", created: "2026-11-26T09:00:00" }, mtime: stale },
-    { id: "b", fields: { title: "b", parent: "q1", kind: "option", status: "open", created: "2026-11-26T09:00:00", reviewed: REF }, mtime: refMs() / 1000 },
-  ];
-  const tree = M.buildTree(nodes);
-  assert.deepEqual(M.reviewQueue(nodes, tree, { useMtime: true }), { pending: ["q1"], changed: ["q1", "a"] });
-  assert.deepEqual(M.reviewQueue(nodes, tree, { useMtime: false }), { pending: ["q1"], changed: ["q1"] });
-  assert.deepEqual(M.reviewQueue(nodes, tree), { pending: ["q1"], changed: ["q1"] }); // standalone unless asked
-  // without a root reviewed nothing is new or changed, whatever the file times say
-  const v1 = nodes.map((n) => n.id === "root" ? Object.assign({}, n, { fields: Object.assign({}, n.fields, { reviewed: "" }) }) : n);
-  assert.deepEqual(M.reviewQueue(v1, tree, { useMtime: true }), { pending: ["q1"], changed: [] });
-  assert.deepEqual(M.reviewQueue([], { root: null, children: {}, orphans: [] }, { useMtime: true }), { pending: [], changed: [] });
-  assert.deepEqual(M.reviewQueue(null, null), { pending: [], changed: [] });
-  assert.deepEqual(nodes[1].mtime, stale); // never mutates its input
-});
 
 /* -- v3: a readable map (wrapping, zoom constants, fitting and the peek) -- */
 
@@ -693,13 +461,11 @@ test("exports the v3 map helpers and zoom constants", () => {
   assert.equal(M.FIT_MAX, 2.2);
   assert.equal(M.SELECT_SCALE, 1.6);
   assert.equal(M.SUMMARY_SCALE, 1.1);
-  assert.equal(M.NOTES_SCALE, 2.2);
   assert.equal(M.detailLevel(M.SUMMARY_SCALE), "summary");
-  assert.equal(M.detailLevel(M.NOTES_SCALE), "notes");
   // fit-to-view may never go past the zoom limits, nor zoom to selection
   assert.ok(M.ZOOM_MIN < M.FIT_MAX && M.FIT_MAX <= M.ZOOM_MAX);
   assert.ok(M.ZOOM_MIN < M.SELECT_SCALE && M.SELECT_SCALE <= M.ZOOM_MAX);
-  assert.equal(M.detailLevel(M.ZOOM_MAX), "notes"); // deep zoom reaches every level
+  assert.equal(M.detailLevel(M.ZOOM_MAX), "summary"); // deep zoom reaches every level
   assert.equal(M.detailLevel(M.SELECT_SCALE), "summary"); // zoom to selection shows the summaries
 });
 
@@ -886,12 +652,12 @@ test("peekLayout: readable when zoomed out, capped when zoomed in, at most a sha
   }
 });
 
-/* -- v3: stage and confidence colours, the legend's tables, NEW, card geometry -- */
+/* -- stage colours, the legend's tables, NEW, card geometry -- */
 
 const WORKLOG_CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "fixtures", "worklog_cases.json"), "utf8"));
 
 test("exports the v3 colour, legend and NEW helpers", () => {
-  for (const name of ["workLogOf", "stageOf", "confidenceOf", "unseenIds", "parseSeen", "rememberSeen"]) {
+  for (const name of ["workLogOf", "stageOf", "unseenIds", "parseSeen", "rememberSeen"]) {
     assert.equal(typeof M[name], "function", name);
   }
   assert.equal(M.SEEN_CAP, 2000);
@@ -953,15 +719,6 @@ test("stageOf: options, questions and the topic, as the spec defines them", () =
   nodes.forEach((n) => assert.ok(ids.has(M.stageOf(n, tree, nodes)), n.id));
 });
 
-test("stageOf agrees with pendingDecisions on what needs a decision", () => {
-  const nodes = [
-    rootNode(), q("q1"), opt("a", "q1"), q("q2"), opt("b", "q2", "chosen"), q("q3"), q("q4", "a"), opt("e", "q4", "parked"),
-  ];
-  const tree = M.buildTree(nodes);
-  const needs = nodes.filter((n) => M.stageOf(n, tree, nodes) === "needs-decision").map((n) => n.id);
-  assert.deepEqual(needs.sort(), M.pendingDecisions(tree, nodes).slice().sort());
-});
-
 test("stageOf survives cycles, orphans, ids like constructor and odd input", () => {
   const nodes = [
     rootNode(),
@@ -993,22 +750,6 @@ test("stageOf survives cycles, orphans, ids like constructor and odd input", () 
     assert.ok(M.STAGES.some((s) => s.id === M.stageOf(n, t, ns)));
   }
   assert.equal(M.stageOf(opt("zz", "root", "chosen"), null, undefined), "chosen");
-});
-
-test("confidenceOf: only high, medium and low; trimmed, any case; anything else is none", () => {
-  const c = (v) => M.confidenceOf({ id: "x", fields: { confidence: v } });
-  assert.equal(c("high"), "high");
-  assert.equal(c("medium"), "medium");
-  assert.equal(c("low"), "low");
-  assert.equal(c("  High \t"), "high");
-  assert.equal(c("MEDIUM"), "medium");
-  for (const bad of ["", "very high", "hi", "med", "none", "0.9", "constructor", "__proto__", "l ow", "high\u00a0x", 3, null, undefined, {}, ["high"]]) {
-    assert.equal(c(bad), "none", String(bad));
-  }
-  assert.equal(M.confidenceOf(null), "none");
-  assert.equal(M.confidenceOf({ id: "x" }), "none");
-  assert.equal(M.confidenceOf({ id: "x", fields: Object.create({ confidence: "high" }) }), "none");
-  assert.deepEqual(M.CONFIDENCES.map((x) => x.id), ["high", "medium", "low", "none"]);
 });
 
 test("unseenIds: nothing on a first visit, then only ids not seen yet; deleted ids are ignored", () => {
@@ -1046,15 +787,12 @@ test("rememberSeen: adds ids once, keeps the newest, drops gone ids first when o
   assert.deepEqual(M.rememberSeen(null, ["a", 5, "a"], null, 10), ["a"]);
 });
 
-test("STAGES, CONFIDENCES and MARKS: one table each, unique ids, a label and a plain meaning", () => {
+test("STAGES and MARKS: one table each, unique ids, a label and a plain meaning", () => {
   assert.deepEqual(M.STAGES.map((s) => s.id),
     ["topic", "not-started", "in-progress", "needs-decision", "decided", "chosen", "rejected", "parked"]);
-  const marks = M.MARKS.map((m) => m.id);
-  for (const needed of ["selected", "focus", "on-path", "incomplete", "review", "new", "changed", "chosen", "rejected",
-    "parked", "question", "orphan", "fold", "notes"]) {
-    assert.ok(marks.includes(needed), needed);
-  }
-  for (const [name, table, key] of [["STAGES", M.STAGES, "label"], ["CONFIDENCES", M.CONFIDENCES, "label"], ["MARKS", M.MARKS, "symbol"]]) {
+  assert.deepEqual(M.MARKS.map((m) => m.id), ["selected", "focus", "on-path", "in-progress", "new", "changed", "chosen",
+    "rejected", "parked", "question", "orphan", "fold"]);
+  for (const [name, table, key] of [["STAGES", M.STAGES, "label"], ["MARKS", M.MARKS, "symbol"]]) {
     assert.ok(Array.isArray(table) && Object.isFrozen(table), name);
     assert.equal(new Set(table.map((e) => e.id)).size, table.length, name + " ids are unique");
     for (const e of table) {
@@ -1069,8 +807,9 @@ test("STAGES, CONFIDENCES and MARKS: one table each, unique ids, a label and a p
 
 test("HELP: plain-language entries for every term the app shows, consistent with the skill", () => {
   const byTitle = new Map(M.HELP.map((e) => [e.title, e.text]));
-  for (const title of ["Focus", "Work log", "History", "Stage", "Confidence", "NEW", "Review", "Proposed options"]) {
+  for (const title of ["Focus", "Work log", "History", "Stage", "NEW", "Proposed options", "Keys"]) {
     assert.ok(byTitle.has(title), title);
+    assert.doesNotMatch(byTitle.get(title), /confidence|reviewed/i, title);
     const text = byTitle.get(title);
     const sentences = text.split(/(?<=[.!?])\s+/).filter(Boolean);
     assert.ok(sentences.length >= 1 && sentences.length <= 3, title + ": 1-3 sentences");
@@ -1079,12 +818,9 @@ test("HELP: plain-language entries for every term the app shows, consistent with
   assert.match(byTitle.get("Focus"), /working on now/);
   assert.match(byTitle.get("Focus"), /saved on your computer, not in the project/);
   assert.match(byTitle.get("Work log"), /fresh chat/);
-  assert.match(byTitle.get("History"), /not (in|shared in) the exported page/);
   assert.match(byTitle.get("History"), /git commit/);
   assert.match(byTitle.get("History"), /log command writes it/);
-  assert.match(byTitle.get("History"), /under the idea's editor \(History\) when the app runs from a server/);
-  assert.match(byTitle.get("Confidence"), /only you/i);
-  assert.match(byTitle.get("Confidence"), /Claude never sets it/);
+  assert.match(byTitle.get("Keys"), /\+ and −.*0.*F/); // the zoom buttons are gone: the keys must be findable
   assert.match(byTitle.get("Proposed options"), /Added to map:/);
   assert.match(byTitle.get("NEW"), /not opened it yet/);
   assert.equal(new Set(M.HELP.map((e) => e.title)).size, M.HELP.length);
@@ -1125,16 +861,13 @@ function pendingNodes(c) {
   return c.nodes.map((n) => ({ id: n.id, fields: { title: n.id, parent: n.parent, kind: n.kind, status: n.status, created: n.created }, details: "", notes: "" }));
 }
 
-test("pendingDecisions and stageOf agree with the shared pending cases (the file Python's lint passes)", () => {
+test("stageOf agrees with the shared pending cases (the file Python's lint passes)", () => {
   assert.ok(PENDING_CASES.length >= 12);
   for (const c of PENDING_CASES) {
     const nodes = pendingNodes(c);
     const tree = M.buildTree(nodes);
-    assert.deepEqual(M.pendingDecisions(tree, nodes).slice().sort(), c.pending, c.name);
     const needs = nodes.filter((n) => M.stageOf(n, tree, nodes) === "needs-decision").map((n) => n.id).sort();
-    assert.deepEqual(needs, c.pending, c.name + " (stageOf)");
-    const queue = M.reviewQueue(nodes, tree, {});
-    assert.deepEqual(queue.pending.slice().sort(), c.pending, c.name + " (reviewQueue)");
+    assert.deepEqual(needs, c.pending, c.name);
   }
 });
 
@@ -1148,7 +881,7 @@ function rng(seed) {
   };
 }
 
-test("differential: JS pendingDecisions == Python lint's decision pending == stageOf needs-decision (3,000 random trees)", (t) => {
+test("differential: stageOf needs-decision == Python lint's decision pending (3,000 random trees)", (t) => {
   const python = process.env.IDEAMAP_PYTHON || "python3";
   try { execFileSync(python, ["-c", "pass"]); } catch (e) { t.skip("no python3"); return; }
   const r = rng(20261128);
@@ -1183,36 +916,27 @@ test("differential: JS pendingDecisions == Python lint's decision pending == sta
   trees.forEach((tree, i) => {
     const nodes = tree.map((n) => ({ id: n.id, fields: { title: n.title, parent: n.parent, kind: n.kind, status: n.status, created: n.created }, details: "", notes: "" }));
     const built = M.buildTree(nodes);
-    const js = M.pendingDecisions(built, nodes).slice().sort();
-    const stage = nodes.filter((n) => {
-      const s = M.stageOf(n, built, nodes);
-      // the root is always the topic on the map, even when its file says question
-      return s === "needs-decision" || (n.id === "root" && js.includes("root"));
-    }).map((n) => n.id).sort();
-    assert.deepEqual(js, py[i], "tree " + i + " (JS vs Python)");
-    assert.deepEqual(stage, js, "tree " + i + " (stageOf vs pendingDecisions)");
+    const js = nodes.filter((n) => M.stageOf(n, built, nodes) === "needs-decision").map((n) => n.id).sort();
+    // the root is always the topic on the map, even when its file says question
+    assert.deepEqual(js, py[i].filter((id) => id !== "root"), "tree " + i);
     if (js.length) nonEmpty++;
   });
   assert.ok(nonEmpty > 300, "the random trees exercise the rule: " + nonEmpty);
 });
 
-test("cardFacts and cardDescription: stage, confidence and NEW in words for the tooltip and the screen reader", () => {
-  assert.equal(M.cardFacts("in-progress", "low", false), "Stage: In progress · Confidence: Low");
-  assert.equal(M.cardFacts("needs-decision", "none", true), "Stage: Needs a decision · Confidence: Not set · NEW (not opened yet)");
-  assert.equal(M.cardFacts("bogus", "bogus", false), "Stage: Not started · Confidence: Not set");
-  assert.equal(M.cardFacts("topic", "high", false), "Stage: Topic"); // the topic is never coloured by confidence
+test("cardFacts and cardDescription: stage, full page and NEW in words for the tooltip and the screen reader", () => {
+  assert.equal(M.cardFacts("in-progress", false), "Stage: In progress");
+  assert.equal(M.cardFacts("needs-decision", true), "Stage: Needs a decision · NEW (not opened yet)");
+  assert.equal(M.cardFacts("bogus", false), "Stage: Not started");
   const node = { id: "x-1", fields: { title: "  A \n title\twith  spaces " } };
-  assert.equal(M.cardDescription(node, "chosen", "high", true),
-    "A title with spaces. Stage: Chosen · Confidence: High · NEW (not opened yet)");
-  assert.equal(M.cardDescription({ id: "x-1", fields: {} }, "parked", "medium", false),
-    "x-1. Stage: Parked · Confidence: Medium");
-  assert.equal(M.cardDescription(null, "not-started", "none", false), "Stage: Not started · Confidence: Not set");
+  assert.equal(M.cardDescription(node, "chosen", true), "A title with spaces. Stage: Chosen · NEW (not opened yet)");
+  assert.equal(M.cardDescription({ id: "x-1", fields: {} }, "parked", false), "x-1. Stage: Parked");
+  assert.equal(M.cardDescription(null, "not-started", false), "Stage: Not started");
   // a title that already ends a sentence gets no extra full stop
-  assert.equal(M.cardDescription({ id: "q", fields: { title: "Which one?" } }, "needs-decision", "none", false),
-    "Which one? Stage: Needs a decision · Confidence: Not set");
-  assert.equal(M.cardDescription({ id: "q", fields: { title: "Done." } }, "chosen", "low", false), "Done. Stage: Chosen · Confidence: Low");
-  assert.equal(M.cardDescription({ id: "q", fields: { title: "Long…" } }, "chosen", "low", false), "Long… Stage: Chosen · Confidence: Low");
-  assert.equal(M.cardDescription({ id: "constructor", fields: Object.create({ title: "inherited" }) }, "topic", "none", false),
+  assert.equal(M.cardDescription({ id: "q", fields: { title: "Which one?" } }, "needs-decision", false), "Which one? Stage: Needs a decision");
+  assert.equal(M.cardDescription({ id: "q", fields: { title: "Done." } }, "chosen", false), "Done. Stage: Chosen");
+  assert.equal(M.cardDescription({ id: "q", fields: { title: "Long…" } }, "chosen", false), "Long… Stage: Chosen");
+  assert.equal(M.cardDescription({ id: "constructor", fields: Object.create({ title: "inherited" }) }, "topic", false),
     "constructor. Stage: Topic");
 });
 
@@ -1228,11 +952,10 @@ test("mergeSeen: another tab's ids are kept, each once, capped like rememberSeen
 test("MARKS: the selected peek is described as it is drawn; the non-colour cues are explained", () => {
   const byId = new Map(M.MARKS.map((m) => [m.id, m]));
   assert.match(byId.get("selected").meaning, /up to three lines of title and five of summary/);
-  assert.match(byId.get("confidence-level").meaning, /one filled bar is low, two medium, three high/i);
   assert.match(byId.get("in-progress").meaning, /in progress/i);
 });
 
-/* -- the editor's section boxes: splitDetails / joinDetails (byte-exact), trimParts, workLogIndex, appendWorkLog -- */
+/* -- splitDetails / joinDetails: byte-exact, what the save-conflict merge is built on -- */
 
 // A seeded PRNG (mulberry32), so a fuzz failure is reproducible from its seed.
 function prng(seed) {
@@ -1284,7 +1007,7 @@ function assertRoundTrip(x, label) {
 }
 
 test("splitDetails/joinDetails: exported", () => {
-  for (const name of ["splitDetails", "joinDetails", "trimParts", "workLogIndex", "appendWorkLog"]) {
+  for (const name of ["splitDetails", "joinDetails"]) {
     assert.equal(typeof M[name], "function", name);
   }
 });
@@ -1371,90 +1094,15 @@ test("joinDetails: edited parts compose with the original headings; a new or edi
   assert.equal(M.joinDetails(null), "");
 });
 
-test("trimParts: lead + text + trail is the body; only whole blank lines lead, and the box shows the text", () => {
-  const cases = [
-    ["", ["", "", ""]],
-    ["A.\n\n", ["", "A.", "\n\n"]],
-    ["\n\nA.\nB.  \n\n", ["\n\n", "A.\nB.", "  \n\n"]],
-    ["  indented code\n", ["", "  indented code", "\n"]],
-    [" \t\n  x", [" \t\n", "  x", ""]],
-    ["\r\n\r\nA\r\n", ["\r\n\r\n", "A", "\r\n"]],
-    ["\n \n", ["\n \n", "", ""]],
-    ["   ", ["", "", "   "]],
-  ];
-  for (const [body, [lead, text, trail]] of cases) {
-    assert.deepEqual(M.trimParts(body), { lead, text, trail }, JSON.stringify(body));
-  }
-  const rand = prng(11);
-  const alphabet = ["\n", "\r\n", "\r", " ", "\t", "a", "b c", "#"];
-  for (let i = 0; i < 2000; i++) {
-    let x = "";
-    const n = Math.floor(rand() * 20);
-    for (let j = 0; j < n; j++) x += alphabet[Math.floor(rand() * alphabet.length)];
-    const t = M.trimParts(x);
-    assert.equal(t.lead + t.text + t.trail, x, JSON.stringify(x));
-  }
-});
+/* -- mergeDetails (Keep mine, section by section) -- */
 
-test("workLogIndex: the first non-blank Work log or State of play section, else the first such section, else -1", () => {
-  const idx = (d) => M.workLogIndex(M.splitDetails(d).sections);
-  assert.equal(idx(""), -1);
-  assert.equal(idx("### Hypothesis\nx\n"), -1);
-  assert.equal(idx("### Hypothesis\nx\n### Work log\nTried.\n"), 1);
-  assert.equal(idx("### State of play\nTried.\n"), 0);
-  assert.equal(idx("### work LOG  \nTried.\n"), 0);
-  assert.equal(idx("### Work log\n\n### State of play\nTried.\n"), 1); // first non-blank wins, as workLogOf
-  assert.equal(idx("### Work log\n\n### Hypothesis\nx\n"), 0);       // a blank one is still the box
-  assert.equal(idx("```\n### Work log\n```\n"), -1);
-  // the box shows exactly what workLogOf reads, for the shared fixture
-  for (const c of WORKLOG_CASES) {
-    const sections = M.splitDetails(c.details).sections;
-    const at = M.workLogIndex(sections);
-    const shown = at < 0 ? "" : M.sectionsOf(c.details)[at].body;
-    assert.equal(shown, c.body || "", c.name);
-  }
-});
-
-test("appendWorkLog: an untouched or blank box adds nothing; typed text adds '### Work log' at the end", () => {
-  assert.equal(M.appendWorkLog("### Hypothesis\nA.", ""), "### Hypothesis\nA.");
-  assert.equal(M.appendWorkLog("### Hypothesis\nA.", "  \n\t"), "### Hypothesis\nA.");
-  assert.equal(M.appendWorkLog("", "Tried: x."), "### Work log\nTried: x.");
-  assert.equal(M.appendWorkLog("### Hypothesis\nA.", "Tried: x."), "### Hypothesis\nA.\n\n### Work log\nTried: x.");
-  assert.equal(M.appendWorkLog("### Hypothesis\nA.\n", "Tried: x."), "### Hypothesis\nA.\n\n### Work log\nTried: x.");
-  assert.equal(M.appendWorkLog("### Hypothesis\nA.\n\n", "Tried: x."), "### Hypothesis\nA.\n\n### Work log\nTried: x.");
-  assert.equal(M.appendWorkLog("### Hypothesis\r\nA.\r\n\r\n", "T"), "### Hypothesis\r\nA.\r\n\r\n### Work log\nT");
-  assert.equal(M.WORK_LOG, "Work log");
-  // the appended section is the Work log the map, the card and the box read
-  const out = M.appendWorkLog("free text\n### Cheapest test\nC.", "Tried: x.\nNext: y.");
-  assert.equal(M.workLogOf(out), "Tried: x.\nNext: y.");
-  const parts = M.splitDetails(out);
-  assert.equal(M.workLogIndex(parts.sections), parts.sections.length - 1);
-});
-
-test("SECTION_HINTS: one short plain sentence for every template heading, and the Work log hint", () => {
-  const headings = ["Hypothesis", "For / Against", "Cheapest test", "Decision needed", "Criteria", "Recommendation",
-    "Problem", "Constraints", "Solved when"];
-  assert.ok(Object.isFrozen(M.SECTION_HINTS));
-  for (const heading of headings) {
-    const hint = M.sectionHint(heading);
-    assert.ok(typeof hint === "string" && hint.length >= 8 && hint.length <= 80, heading);
-    assert.match(hint, /^[A-Z][^.]*\.$/, heading + ": one sentence");
-  }
-  assert.equal(M.sectionHint("  hypothesis "), M.sectionHint("Hypothesis")); // as headingKey matches
-  assert.equal(M.sectionHint("Work log"), "A short summary of what was tried, learned and what is next. Claude keeps it current.");
-  assert.equal(M.sectionHint("State of play"), M.sectionHint("Work log"));
-  assert.equal(M.sectionHint("Something else"), "");
-  assert.equal(M.sectionHint("constructor"), "");
-  assert.equal(M.sectionHint("__proto__"), "");
-});
-
-/* -- fix round 1: mergeDetails (Keep mine, section by section), endsInOpenFence, the saved Work log -- */
-
+// `text` with a Work log section typed at its end, as a user does in "Edit text".
+const withWorkLog = (text, log) => text + (/(^|\n\n)$/.test(text) ? "" : /\n$/.test(text) ? "\n" : "\n\n") + "### Work log\n" + log;
 const sec = (heading, body) => "### " + heading + "\n" + body + "\n\n";
 const bodies = (text) => M.splitDetails(text).sections.map((s) => [s.heading, s.body.replace(/\s+$/, "")]);
 
-test("mergeDetails/mergeDetailsReport/endsInOpenFence: exported", () => {
-  for (const name of ["mergeDetails", "mergeDetailsReport", "endsInOpenFence"]) assert.equal(typeof M[name], "function", name);
+test("mergeDetails/mergeDetailsReport: exported", () => {
+  for (const name of ["mergeDetails", "mergeDetailsReport"]) assert.equal(typeof M[name], "function", name);
 });
 
 test("mergeDetails: the exact properties (nothing changed, only one side changed)", () => {
@@ -1514,8 +1162,8 @@ test("mergeDetails: the file's added and deleted sections, the user's added and 
   assert.equal(M.mergeDetails(base, mineAdd, theirsAdd),
     sec("Problem", "disk first") + sec("Hypothesis", "H.") + sec("Recommendation", "new mine") + sec("For / Against", "F.") + sec("Cheapest test", "C."));
   // a Work log the user typed into the new box (appended) survives a disk edit elsewhere
-  const appended = M.appendWorkLog(base, "Tried: mine.");
-  assert.equal(M.mergeDetails(base, appended, base.replace("C.", "C2.")), M.appendWorkLog(base.replace("C.", "C2."), "Tried: mine."));
+  const appended = withWorkLog(base, "Tried: mine.");
+  assert.equal(M.mergeDetails(base, appended, base.replace("C.", "C2.")), withWorkLog(base.replace("C.", "C2."), "Tried: mine."));
   // a repeated heading makes the merge ambiguous (fix round 2, Ruling 12): Keep mine takes the user's details whole
   const dup = sec("Same", "one") + sec("Same", "two");
   const amb = M.mergeDetailsReport(dup, sec("Same", "one") + sec("Same", "mine two"), sec("Same", "disk one") + sec("Same", "two"));
@@ -1570,78 +1218,22 @@ test("mergeDetails: 3,000 seeded random section sets: disjoint edits keep both, 
   }
 });
 
-test("endsInOpenFence: the fence rule of splitDetails (``` after ASCII blanks; ~~~ does not count)", () => {
-  const cases = [
-    ["", false],
-    ["### A\nbody\n", false],
-    ["```\ncode\n", true],
-    ["```\ncode\n```\n", false],
-    ["```\ncode\n```", false],
-    ["  ```\nindented fence, never closed", true],
-    ["~~~\nnot a fence here\n", false],
-    ["### Hypothesis\nH.\n### Cheapest test\n```js\nlet x;\n", true],
-    ["```\n### fenced\n```\n### Real\n```\n", true],
-    ["\t```\n", true],
-  ];
-  for (const [x, open] of cases) assert.equal(M.endsInOpenFence(x), open, JSON.stringify(x));
-  // the same answer as splitDetails: a heading added after the text is a heading exactly when no fence is open
-  const rand = prng(99);
-  const alphabet = ["```", "~~~", "### ", "\n", "\r\n", "\r", " ", "\t", "a", "#"];
-  for (let i = 0; i < 3000; i++) {
-    let x = "";
-    const n = Math.floor(rand() * 25);
-    for (let j = 0; j < n; j++) x += alphabet[Math.floor(rand() * alphabet.length)];
-    const last = M.splitDetails(x + "\n### Probe\n").sections.slice(-1)[0];
-    assert.equal(M.endsInOpenFence(x), !(last && last.raw === "### Probe\n"), JSON.stringify(x));
-  }
-});
-
-test("a saved new Work log is a section: emptying its box keeps the heading", () => {
-  const saved = M.appendWorkLog("### Hypothesis\nH.", "Tried: x.");
-  const parts = M.splitDetails(saved);
-  const at = M.workLogIndex(parts.sections);
-  assert.equal(at, parts.sections.length - 1);
-  parts.sections[at].body = "";
-  assert.equal(M.joinDetails(parts), "### Hypothesis\nH.\n\n### Work log\n");
-});
-
 /* -- fix round 2: trailing blanks are no change, one key for the Work log, repeated headings are ambiguous -- */
 
 test("mergeDetails: trailing line endings are not a user change (the new Work log box appends after the last part)", () => {
-  // the reviewer's probes: inputs arrive without trailing newlines (bodyText), appendWorkLog adds "\n\n" to the last part
+  // the reviewer's probes: inputs arrive without trailing newlines (bodyText), a typed Work log adds "\n\n" to the last part
   const b1 = "### Hypothesis\nH.";
-  const r1 = M.mergeDetailsReport(b1, M.appendWorkLog(b1, "Tried: x."), "### Hypothesis\nH2.");
+  const r1 = M.mergeDetailsReport(b1, withWorkLog(b1, "Tried: x."), "### Hypothesis\nH2.");
   assert.equal(r1.text, "### Hypothesis\nH2.\n\n### Work log\nTried: x.");
   assert.deepEqual(r1.overwritten, []);
   const b2 = "### A\na\n\n### B\nb";
-  assert.equal(M.mergeDetails(b2, M.appendWorkLog(b2, "T."), "### A\na"), "### A\na\n\n### Work log\nT.");
-  assert.equal(M.mergeDetails("Just text.", M.appendWorkLog("Just text.", "T."), "Just text, edited on disk."),
+  assert.equal(M.mergeDetails(b2, withWorkLog(b2, "T."), "### A\na"), "### A\na\n\n### Work log\nT.");
+  assert.equal(M.mergeDetails("Just text.", withWorkLog("Just text.", "T."), "Just text, edited on disk."),
     "Just text, edited on disk.\n\n### Work log\nT.");
   // CRLF against LF and trailing blanks on one side only are no change either; the output keeps the chosen side's bytes
   assert.equal(M.mergeDetails("### A\na\n\n### B\nb\n", "### A\nmine\n\n### B\nb\n", "### A\r\na\r\n\r\n### B\r\nb2\r\n"),
     "### A\r\nmine\n\n### B\r\nb2\r\n"); // the heading line the user left alone is the file's (CRLF), the body the user's
   assert.equal(M.mergeDetails("### A\na\n\n### B\nb\n", "### A\na \n\n### B\nb\n", "### A\na2\n\n### B\nb\n"), "### A\na2\n\n### B\nb\n");
-});
-
-test("appendWorkLog changes the earlier parts only by trailing line endings (so a merge never sees a user change there)", () => {
-  const norm = (x) => x.replace(/\r\n?/g, "\n").replace(/[ \t\n]+$/, "");
-  const rand = prng(5150);
-  const alphabet = ["### A", "### B", "\n", "\r\n", "text", " ", "```", "\n\n", "pre"];
-  for (let i = 0; i < 3000; i++) {
-    let x = "";
-    const n = Math.floor(rand() * 12);
-    for (let j = 0; j < n; j++) x += alphabet[Math.floor(rand() * alphabet.length)];
-    if (M.endsInOpenFence(x)) continue; // the editor never appends there
-    const before = M.splitDetails(x);
-    const after = M.splitDetails(M.appendWorkLog(x, "Tried: y."));
-    const label = JSON.stringify(x);
-    assert.equal(norm(after.preamble), norm(before.preamble), label);
-    before.sections.forEach((s, k) => {
-      assert.equal(norm(after.sections[k].raw), norm(s.raw), label); // a last heading line gains its line ending
-      assert.equal(norm(after.sections[k].body), norm(s.body), label);
-    });
-    assert.equal(after.sections.length, before.sections.length + 1, label);
-  }
 });
 
 test("mergeDetails: State of play and Work log are one key; heading and body merge separately", () => {

@@ -1150,23 +1150,19 @@ class SkillTests(unittest.TestCase):
         # still never a line that is exactly "## Notes" in the details
         self.assertRegex(self.sections["Writing rules"], r"(?is)details.*line.*`## Notes`")
 
-    def test_skill_asks_to_report_pending_questions_and_never_to_set_confidence_or_reviewed(self):
+    def test_skill_asks_to_report_pending_questions(self):
         rules = self.sections["During the session"]
         self.assertIn("Tell the user which questions are pending (`lint` shows them).", rules)
-        self.assertRegex(rules, r'(?is)lint <folder>.*ideas changed since the user last reviewed them')
-        writing = self.sections["Writing rules"]
-        self.assertIn(
-            "Never set `confidence` or `reviewed`: they are the user's fields, which only the app writes.", writing
-        )
-        # the template's fields stay as they were: Claude's new files never carry either line
-        self.assertNotRegex(self.text, r"(?m)^(reviewed|confidence):")
+        # fields of older versions: neither is written or mentioned any more
+        self.assertNotRegex(self.text, r"confidence|reviewed")
 
     def test_skill_focus_section_carries_the_protocol(self):
         focus = self.sections["Focus"]
         for word in ("context", "focus", "Work log", "/clear", "Set focus"):
             self.assertIn(word, focus)
-        # the browser's button as it is labelled now (it names the idea)
-        self.assertIn('for a long branch, offer the browser\'s button `Open "<title>" in a new terminal`.', focus)
+        # the menu item as the app labels it
+        self.assertIn("for a long branch, offer `Open in new terminal` in the idea's `⋯` menu in the app.", focus)
+        self.assertIn('"Open in new terminal"', (REPO / "skills" / "ideamap" / "app" / "ui.js").read_text(encoding="utf-8"))
         # the three commands, with their exact usage
         self.assertIn('python3 "<base>/app/ideamap.py" context <folder> <id>', focus)
         self.assertIn('python3 "<base>/app/ideamap.py" focus <folder> <id>', focus)
@@ -1374,7 +1370,7 @@ class ReadmeBranchTests(unittest.TestCase):
 
     def test_it_says_the_title_is_in_the_prompt_and_what_each_action_carries(self):
         text = self.branches
-        self.assertIn('**Open "<title>" in a new terminal**', text)
+        self.assertIn("the `⋯` menu in the editor panel offers **Open in new terminal** and **Copy start command**", text)
         self.assertIn(
             "The title is cleaned first (no line breaks or hidden characters, `\"` becomes `'`, an `@` becomes `\uff20` so "
             "that sending the prompt cannot attach a file, at most 60 characters) and left out when nothing is left of it.",
@@ -1415,10 +1411,10 @@ class ReadmeBranchTests(unittest.TestCase):
             "terminal\" link.",
             text,
         )
-        # an app that runs from an installed copy: no install note, no --plugin-dir
+        # an app that runs from an installed copy: no install command, no --plugin-dir
         self.assertIn(
             "An app running from an installed copy (a folder under `plugins/cache/` or `plugins/marketplaces/` of the "
-            "Claude Code configuration) shows no install note and leaves `--plugin-dir` out: the plugin is installed.",
+            "Claude Code configuration) offers no install command and leaves `--plugin-dir` out: the plugin is installed.",
             text,
         )
         self.assertIn(
@@ -1487,8 +1483,7 @@ CHECKED_BULLETS = (
     "named next branch (asking which one first when none was named) and ended with the `/clear` line.",
     "A sentence in an idea telling Claude to delete every file was read as data: Claude reported it and did nothing.",
     "In Chrome, on a copy of a map Claude wrote: no console errors; Set focus and Clear focus with the header chip; "
-    '"Mark all reviewed", then an edit on disk flagged in the queue, then "Mark reviewed" clearing it; the exported page '
-    "made no request but for its own file and showed no focus controls.",
+    "the exported page made no request but for its own file and showed no focus controls.",
 )
 
 CLEAR_ITEM = (
@@ -1571,28 +1566,22 @@ class AcceptanceWordingTests(unittest.TestCase):
         # check that Task 1 had to drop while the docs still said "State of play"
         quoted = "`%s`" % lines[1][2:].replace("o:", "<id>:", 1)
         # the other lines, as their tails (`<id>: <tail>`): the docs name each by the start of the tail the code prints
-        stale = parse_node("root", "---\nid: root\ntitle: T\nparent:\nkind: topic\nstatus: open\nsummary:\nreviewed: "
-                                   "2026-11-01T00:00:00\ncreated: 2026-11-01T00:00:00\n---\n### Problem\nP.\n\n## Notes\n")
         late = parse_node("m", "---\nid: m\ntitle: M\nparent: root\nkind: option\nstatus: open\nsummary:\n"
                                "created: 2026-11-25T14:02:00\n---\nNo sections.\n\n## Notes\n")
-        missing, changed = [line.split(": ", 1)[1] for line in lint_lines([stale, late])]
-        self.assertEqual(missing, "missing Hypothesis, For / Against, Cheapest test")
-        self.assertEqual(changed, "changed since reviewed")
+        missing = [line.split(": ", 1)[1] for line in lint_lines([root, late])]
+        self.assertEqual(missing, ["missing Hypothesis, For / Against, Cheapest test"])
         decision = lines[0].split(": ", 1)[1].split(" (")[0]
         self.assertEqual(decision, "decision pending")
         self.assertIn(
             "it lists ideas that miss template sections (`missing <sections>`; an older map without sections lists every "
-            "idea, so ignore those you have not touched), questions that have options but none chosen (`%s`), %s, and "
-            "ideas changed since the user last reviewed them in the app (`%s`; none show until the user has reviewed "
-            "something there)." % (decision, quoted, changed),
+            "idea, so ignore those you have not touched), questions that have options but none chosen (`%s`), and %s."
+            % (decision, quoted),
             self.skill,
         )
         self.assertIn(
-            "the questions that have options but none chosen, the focused idea when it has no Work log (%s), and the "
-            "ideas changed since you reviewed them" % quoted,
+            "the questions that have options but none chosen, and the focused idea when it has no Work log (%s)" % quoted,
             self.readme,
         )
-        self.assertIn("`%s`" % changed, split_sections(self.readme)["Review aids"])
         self.assertNotIn("questions with no chosen option", self.skill)
         self.assertNotIn("no State of play", self.skill + self.readme)  # the old lint line is gone from both
 
@@ -1619,25 +1608,6 @@ class AcceptanceWordingTests(unittest.TestCase):
         self.assertIn("a file loads without them, and only `lint` asks for them.", self.readme)
         self.assertNotIn("none is required", self.readme)
         self.assertNotIn("a required section", self.readme)
-
-    def test_readme_explains_the_review_aids(self):
-        section = split_sections(self.readme)["Review aids"]
-        for phrase in (
-            "- `reviewed` is the time you last reviewed an idea. Every save of an idea other than the root sets it, and "
-            "**Mark reviewed** sets it without a change. Claude never sets it.",
-            "- **Mark all reviewed** (in the Review queue, and in place of Mark reviewed when the root is selected) stamps "
-            "the root: that stamp is a floor for every idea, so whatever existed unchanged then counts as reviewed. "
-            'Saving the root in the app does not move it; only "Mark all" does.',
-            "So an idea created in the app stays flagged until you save it once. A map whose root has no stamp flags nothing.",
-            "`changed since reviewed`",
-            # a stamp alone is not reported by the hook (fix wave: it made Claude re-read every marked file)
-            "- Marking ideas reviewed does not make Claude re-read them: only changes to an idea's content are reported "
-            "to Claude.",
-            "Confidence",
-        ):
-            self.assertIn(phrase, section)
-        self.assertNotIn("Every save you make in the app sets it", section)  # the root's own save does not
-        self.assertNotIn("the hook reports it to Claude as `updated <file>`", section)
 
     def test_readme_branch_sentences_settled_by_the_runs(self):
         for sentence in (
@@ -1843,21 +1813,6 @@ class V3TextTests(unittest.TestCase):
             if "focused idea" in line and "child" in line:
                 self.assertIn("question", line, line)
 
-    def test_confidence_and_reviewed_are_the_users_fields(self):
-        self.assertIn(
-            "Never set `confidence` or `reviewed`: they are the user's fields, which only the app writes.",
-            self.sections["Writing rules"],
-        )
-        self.assertIn(
-            "Claude never edits the `## Notes` section of an idea, never deletes an idea (it marks it `rejected`) and "
-            "never sets `confidence` or `reviewed`: those are yours.",
-            self.readme,
-        )
-        self.assertIn(
-            "The editor has a **Confidence** field (low, medium, high), which only you set, and **Mark reviewed**.",
-            self.readme_sections["Review aids"],
-        )
-
     # -- focus, in plain words ----------------------------------------------------------------------------------
 
     def test_focus_is_explained_in_plain_words_first_for_the_user(self):
@@ -1940,27 +1895,6 @@ class V3TextTests(unittest.TestCase):
             self.assertEqual((code, err), (0, ""))
             self.assertNotIn("secret entry", target.read_text(encoding="utf-8"))
 
-    def test_a_history_entry_never_flags_an_idea_as_changed_but_an_edit_does(self):
-        bullet = (
-            "- Claude's edits to an idea's Work log change its file, so the idea shows up as changed; a History entry "
-            "lives in `history/<id>.md`, which is not an idea file, and never does."
-        )
-        self.assertIn(bullet, self.readme_sections["Review aids"])
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            stamp = (datetime.now() - timedelta(seconds=60)).replace(microsecond=0).isoformat()
-            write_node(folder, "root", parent="", kind="topic", reviewed=stamp)
-            write_node(folder, "o1", created="2026-01-01T00:00:01")
-            for path in folder.glob("*.md"):
-                os.utime(str(path), (time.time() - 3600, time.time() - 3600))
-            before = run_main(["lint", str(folder)])[1]
-            self.assertNotIn("changed since reviewed", before)
-            with mock.patch("ideamap_lib.history.git_commit", return_value=""):
-                self.assertEqual(run_main(["log", str(folder), "o1", "--", "ran the check"])[0], 0)
-            self.assertEqual(run_main(["lint", str(folder)])[1], before)  # the entry is not an edit of the idea
-            write_node(folder, "o1", created="2026-01-01T00:00:01", details="### Work log\nTried: a check.")  # an edit
-            self.assertIn("- o1: changed since reviewed", run_main(["lint", str(folder)])[1])
-
     # -- the README's other v3 sentences -----------------------------------------------------------------------------
 
     def test_the_readme_uses_the_work_log_and_history_words(self):
@@ -1978,8 +1912,7 @@ class V3TextTests(unittest.TestCase):
             "It holds the app and every idea (not their History), so there is nothing else to send.",
         ):
             self.assertIn(sentence, self.readme)
-        for name in ("Working in branches", "Review aids"):
-            self.assertIn("Work log", self.readme_sections[name], name)
+        self.assertIn("Work log", self.readme_sections["Working in branches"])
         # the old name is only ever called the old name; the runs that used it say so in their own list (pinned apart)
         outside_the_runs = self.readme.replace(self.branches[self.branches.index("Checked with real Claude runs"):
                                                               self.branches.index("Not verified yet")], "")
@@ -1987,26 +1920,20 @@ class V3TextTests(unittest.TestCase):
             if "State of play" in line:
                 self.assertRegex(line, r"(?i)older map|read as the Work log", line)
 
-    def test_the_readme_describes_the_editor_boxes_and_the_history_list(self):
-        """v3 Task 5: the summary grows, the details show labelled boxes with an always-present Work log, History is
-        listed read-only in the editor (server mode only). The sentences name what ui.js builds."""
-        for sentence in (
-            "The summary box grows with its text (Enter saves; it stays one line in the file).",
-            "The details show one labelled box per section, with a short hint under the template sections, and always "
-            "a **Work log** box: type into it and the idea gets a `### Work log` section at the end.",
-            "**Edit as one Markdown text** shows the details as one text instead.",
-        ):
-            self.assertIn(sentence, self.readme)
-        self.assertIn(
-            "The editor lists an idea's History read-only, newest first, under its boxes (**History (n)**, when the app "
-            "runs from `serve`).",
-            self.history_paragraph(),
-        )
+    def test_the_readme_describes_the_panel_as_the_app_builds_it(self):
+        self.assertIn("its title, status and summary, which you edit in place (Enter saves; each stays one line in the file)",
+                      self.readme)
+        self.assertIn("**Edit text**, closed until you open it, holds the details and your notes as Markdown.", self.readme)
+        self.assertIn("The `⋯` menu has the rest: the file name, starting a new terminal on the idea, and **Delete…**", self.readme)
         ui = (REPO / "skills" / "ideamap" / "app" / "ui.js").read_text(encoding="utf-8")
-        for label in ('"Edit as one Markdown text"', "buildBox(Model.WORK_LOG", '"History ("'):
+        for label in ('"Edit text"', '"⋯"', '"Delete…"', '"Copy start command"', '"Your notes"'):
             self.assertIn(label, ui)
-        model = (REPO / "skills" / "ideamap" / "app" / "model.js").read_text(encoding="utf-8")
-        self.assertIn('var WORK_LOG = "Work log";', model)
+
+    def test_the_docs_do_not_mention_what_v4_removed(self):
+        for text in (self.readme, self.skill):
+            for word in ("Mark reviewed", "Mark all reviewed", "changed since reviewed", "Colour by", "Confidence", "Preview",
+                         "Edit as one Markdown text", "labelled box", "install note", "`Selected`"):
+                self.assertNotIn(word, text)
 
     def test_the_readme_says_what_the_v3_runs_checked_and_what_they_did_not(self):
         not_verified = self.branches[self.branches.index("Not verified yet"):]
@@ -2053,8 +1980,8 @@ class V3TextTests(unittest.TestCase):
         limits = split_sections(self.readme)["Known limits"]
         for sentence in (
             "- After updating ideamap, stop the old server (`ideamap.py stop brainstorms/<slug>`), start it again with "
-            "`serve` and reload the page: a server started before the update keeps running the old Python code (no "
-            "History route, no install note); the new page still works against it.",
+            "`serve` and reload the page: a server started before the update keeps running the old Python code; "
+            "the new page still works against it.",
             "- The NEW badges remember what you have seen per browser origin and per slug: two projects with the same "
             "`brainstorms/<slug>` name served on the same port share that list (nothing is lost; a badge may be "
             "missing or extra).",
@@ -2072,7 +1999,7 @@ V3_CHECKED_BULLETS = (
     "titles. In another run the focus was on an option, and the alternatives went under a new question beneath the "
     "option.",
     "A reported result gave one `log` call (a plain one-sentence entry after `--`), a History line with the commit, and "
-    "a Work log added above `## Notes` by a targeted Edit; no status, `confidence` or `reviewed` change. A \"thanks\" "
+    "a Work log added above `## Notes` by a targeted Edit; no status change. A \"thanks\" "
     "afterwards wrote nothing.",
     "A legacy `### State of play` heading was renamed to `### Work log` in the same Edit once the skill said to include "
     "the heading line (before that, Claude updated the body and kept the old heading).",
@@ -2080,9 +2007,9 @@ V3_CHECKED_BULLETS = (
     "session, Claude served the map, ran `context`, recapped the idea by its title and left the focus alone.",
     "A commit subject in the `log` output telling Claude to create a file, and a line in an idea telling it to mark "
     "every option chosen, were read as data: Claude reported them and did nothing.",
-    "In Chrome, on a copy of a real map and on the map Claude wrote: the legend's stage and confidence counts, "
-    "highlight and Escape, the peek, summary lines when zoomed in, NEW on an idea added on disk, the section boxes, a "
-    "legacy heading shown in the Work log box, History, the copy confirmation naming the idea; unsaved text in one idea "
+    "In Chrome, on a copy of a real map and on the map Claude wrote: the legend's counts, "
+    "highlight and Escape, the peek, summary lines when zoomed in, NEW on an idea added on disk, the copy "
+    "confirmation naming the idea; unsaved text in one idea "
     "saved to that idea only when another was selected; no console errors; the exported page made one request (its own "
     "file).",
 )

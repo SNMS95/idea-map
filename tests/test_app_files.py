@@ -1,6 +1,6 @@
-"""The browser app's colour tokens: every stage and confidence value has its colours in both themes.
+"""The browser app's files: colour tokens for every stage in both themes, and what v4 took out stays out.
 
-The ids are read from model.js (`STAGES` / `CONFIDENCES`), so a new stage cannot ship without a light and a
+The ids are read from model.js (`STAGES`), so a new stage cannot ship without a light and a
 dark colour in index.html.
 """
 import re
@@ -44,7 +44,6 @@ class ColourTokenTests(unittest.TestCase):
     def setUpClass(cls):
         source = MODEL_JS.read_text(encoding="utf-8")
         cls.stages = table_ids(source, "STAGES")
-        cls.confidences = table_ids(source, "CONFIDENCES")
         html = INDEX_HTML.read_text(encoding="utf-8")
         style = html[html.index("<style>"):html.index("</style>")]
         cls.light = tokens(block_after(style, ":root {"))
@@ -55,7 +54,6 @@ class ColourTokenTests(unittest.TestCase):
     def test_the_tables_are_read(self):
         self.assertEqual(self.stages, ["topic", "not-started", "in-progress", "needs-decision", "decided", "chosen",
                                        "rejected", "parked"])
-        self.assertEqual(self.confidences, ["high", "medium", "low", "none"])
         self.assertEqual(self.style.count("@media (prefers-color-scheme: dark)"), 1)
 
     def test_every_stage_has_its_colours_in_both_themes(self):
@@ -66,25 +64,39 @@ class ColourTokenTests(unittest.TestCase):
                     self.assertIn(name, self.light, "light theme")
                     self.assertIn(name, self.dark, "dark theme")
 
-    def test_every_confidence_has_its_colours_in_both_themes(self):
-        for value in self.confidences:
-            for part in PARTS:
-                name = "--conf-%s-%s" % (value, part)
-                with self.subTest(token=name):
-                    self.assertIn(name, self.light, "light theme")
-                    self.assertIn(name, self.dark, "dark theme")
-
-    def test_every_stage_and_confidence_has_a_colour_rule(self):
+    def test_every_stage_has_a_colour_rule(self):
         for stage in self.stages:
             with self.subTest(stage=stage):
-                self.assertIn('[data-color-by="stage"] [data-stage="%s"]' % stage, self.style)
-        for value in self.confidences:
-            with self.subTest(confidence=value):
-                self.assertIn('[data-color-by="confidence"] [data-confidence="%s"]' % value, self.style)
+                self.assertIn('[data-stage="%s"]' % stage, self.style)
 
     def test_no_stage_token_is_only_in_one_theme(self):
-        ours = re.compile(r"^--(stage|conf)-")
+        ours = re.compile(r"^--stage-")
         self.assertEqual({t for t in self.light if ours.match(t)}, {t for t in self.dark if ours.match(t)})
+
+
+class RemovedInV4Tests(unittest.TestCase):
+    """The review aids, confidence, the section boxes, Preview and the zoom buttons are gone, with their styling."""
+
+    def test_no_trace_is_left_in_the_app(self):
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        ui = (APP / "ui.js").read_text(encoding="utf-8")
+        for word in ("confidence", "reviewed", "review-", "incomplete", "marked.min", "window.marked", "preview", "color-by", "colorBy", "--conf-",
+                     "zoomSel", "NOTES_SCALE", "section-box", "history-list"):
+            with self.subTest(word=word):
+                self.assertNotIn(word, html)
+                self.assertNotIn(word, ui)
+
+    def test_every_id_and_class_in_the_stylesheet_is_used(self):
+        """A rule for something ui.js no longer draws is left-over styling."""
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        style = re.sub(r"/\*.*?\*/", "", html[html.index("<style>"):html.index("</style>")], flags=re.DOTALL)
+        body = html[html.index("</style>"):] + (APP / "ui.js").read_text(encoding="utf-8")
+        names = set()
+        for selector in re.findall(r"([^{}]+)\{", style):
+            names.update(re.findall(r"[.#]([a-z][a-z0-9-]*)", selector))
+        self.assertGreater(len(names), 40)
+        unused = sorted(n for n in names if not re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(n), body))
+        self.assertEqual(unused, [])
 
 
 class MapBackgroundTests(unittest.TestCase):
