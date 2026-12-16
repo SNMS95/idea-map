@@ -157,6 +157,9 @@
     var wrap = main.append("div").attr("class", "map-wrap");
     dom.svg = wrap.append("svg").attr("id", "map").attr("role", "tree").attr("aria-label", "Idea map")
       .attr("data-color-by", state.colorBy);
+    // Safari sends a wheel event to an SVG only where SVG content is under the pointer (WebKit bugs 226683 and
+    // 309779): this shape fills the map, so the wheel zooms over empty space too. It stays put when the map pans.
+    dom.bg = dom.svg.append("rect").attr("class", "map-bg").attr("width", "100%").attr("height", "100%");
     dom.viewport = dom.svg.append("g").attr("class", "viewport");
     dom.links = dom.viewport.append("g").attr("class", "links");
     dom.nodes = dom.viewport.append("g").attr("class", "nodes");
@@ -171,7 +174,7 @@
     dom.svg.on("click.select", function (event) {
       // a click on empty map space; the peek lets clicks through to the cards below it, but a click on
       // its own text over empty space is not a request to close it
-      if (event.target === dom.svg.node() && !overPeek(event)) select(null);
+      if ((event.target === dom.svg.node() || event.target === dom.bg.node()) && !overPeek(event)) select(null);
     });
     document.addEventListener("keydown", onZoomKey);
     window.addEventListener("resize", positionPeek); // the peek's share of the map and its place in view

@@ -87,5 +87,30 @@ class ColourTokenTests(unittest.TestCase):
         self.assertEqual({t for t in self.light if ours.match(t)}, {t for t in self.dark if ours.match(t)})
 
 
+class MapBackgroundTests(unittest.TestCase):
+    """Safari sends wheel events to an SVG only where SVG content is under the pointer (WebKit bugs 226683 and
+    309779): over empty map space the wheel did nothing. A background shape fills the whole map, so the wheel
+    zooms everywhere. It sits outside the panned viewport, is painted in the page colour and counts as empty
+    space for a click that clears the selection."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ui = (APP / "ui.js").read_text(encoding="utf-8")
+        cls.style = INDEX_HTML.read_text(encoding="utf-8")
+
+    def test_the_map_has_a_full_size_background_before_the_viewport(self):
+        bg = re.search(r'dom\.bg = dom\.svg\.append\("rect"\)\.attr\("class", "map-bg"\)'
+                       r'\.attr\("width", "100%"\)\.attr\("height", "100%"\)', self.ui)
+        self.assertIsNotNone(bg, "ui.js no longer builds the map's background the way this test reads it")
+        self.assertLess(bg.start(), self.ui.index('dom.viewport = dom.svg.append("g")'))
+
+    def test_the_background_is_painted_in_the_page_colour(self):
+        self.assertIn("#map .map-bg { fill: var(--bg); }", self.style)
+
+    def test_a_click_on_the_background_clears_the_selection(self):
+        self.assertIn("(event.target === dom.svg.node() || event.target === dom.bg.node()) && !overPeek(event)",
+                      self.ui)
+
+
 if __name__ == "__main__":
     unittest.main()
